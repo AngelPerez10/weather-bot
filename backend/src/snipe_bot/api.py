@@ -24,6 +24,8 @@ _DASH = "—"
 
 def _position_payload(position: Position) -> dict[str, Any]:
     last_entry_ts = position.fills[-1].ts if position.fills else position.opened_ts
+    mark = position.mark if position.mark is not None else position.avg_price
+    unrealized_pnl = (mark - position.avg_price) * position.shares
     return {
         "market_id": position.market_id,
         "title": position.title,
@@ -33,8 +35,8 @@ def _position_payload(position: Position) -> dict[str, Any]:
         "outcome": position.outcome,
         "shares": position.shares,
         "avg_price": position.avg_price,
-        "mark": position.avg_price,
-        "unrealized_pnl": 0.0,
+        "mark": mark,
+        "unrealized_pnl": unrealized_pnl,
         "usd_deployed": position.cost_basis_usd,
         "entries": len(position.fills),
         "exits": 0,

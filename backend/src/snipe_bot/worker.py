@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 import httpx
 
@@ -66,6 +69,7 @@ class Worker:
                 try:
                     result = await run_cycle(self.store, self.settings, client)
                 except Exception:
+                    logger.exception("Worker cycle failed")
                     result = CycleResult()
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 self._last_cycle = _cycle_payload(result, elapsed_ms)

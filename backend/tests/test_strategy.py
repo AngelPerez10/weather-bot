@@ -61,6 +61,10 @@ def test_run_entries_buys_qualified_candidate(tmp_path: Path):
     assert result.considered == 1
     assert store.open_positions()
     assert store.deployed_usd() == pytest.approx(25.0)
+    signals = store.recent_signals(limit=10)
+    assert len(signals) == 1
+    assert signals[0].qualified is True
+    assert signals[0].ask == pytest.approx(0.99)
 
 
 def test_run_entries_skips_deploy_cap(tmp_path: Path):

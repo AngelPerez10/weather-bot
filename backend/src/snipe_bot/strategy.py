@@ -7,6 +7,7 @@ from typing import Any, Mapping
 import httpx
 
 from snipe_bot.config import Settings
+from snipe_bot.models import SignalRow
 from snipe_bot.polymarket import MarketCandidate, fetch_active_markets, fetch_best_ask, fetch_resolution
 from snipe_bot.store import PaperStore
 
@@ -80,24 +81,40 @@ def run_entries(
 
         market_id = str(_candidate_field(candidate, "market_id"))
         outcome = str(_candidate_field(candidate, "outcome"))
+        title = str(_candidate_field(candidate, "title"))
+        category = str(_candidate_field(candidate, "category"))
+
+        skip_reason: str | None = None
         if (market_id, outcome) in store.positions and store.positions[(market_id, outcome)].status == "open":
-            _record_skip(result.skipped_reasons, "duplicate_position")
-            continue
+            skip_reason = "duplicate_position"
+        elif store.deployed_usd() + notional > settings.max_deploy_usd:
+            skip_reason = "deploy_cap"
+        elif store.equity_metrics()["cash_available"] < notional:
+            skip_reason = "insufficient_cash"
 
-        if store.deployed_usd() + notional > settings.max_deploy_usd:
-            _record_skip(result.skipped_reasons, "deploy_cap")
-            continue
+        store.record_signal(
+            SignalRow(
+                market_id=market_id,
+                title=title,
+                outcome=outcome,
+                category=category,
+                ask=ask,
+                size_usd=notional,
+                qualified=skip_reason is None,
+                ts=now,
+            )
+        )
 
-        if store.equity_metrics()["cash_available"] < notional:
-            _record_skip(result.skipped_reasons, "insufficient_cash")
+        if skip_reason is not None:
+            _record_skip(result.skipped_reasons, skip_reason)
             continue
 
         store.record_buy(
             market_id=market_id,
             token_id=str(_candidate_field(candidate, "token_id")),
             outcome=outcome,
-            title=str(_candidate_field(candidate, "title")),
-            category=str(_candidate_field(candidate, "category")),
+            title=title,
+            category=category,
             price=ask,
             notional_usd=notional,
             ts=now,

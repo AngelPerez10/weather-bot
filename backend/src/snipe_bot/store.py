@@ -72,8 +72,12 @@ class PaperStore:
             return []
         return list(reversed(self._signals[-limit:]))
 
+    def _position_unrealized(self, position: Position) -> float:
+        mark = position.mark if position.mark is not None else position.avg_price
+        return (mark - position.avg_price) * position.shares
+
     def equity_metrics(self) -> dict[str, float]:
-        unrealized_pnl = 0.0
+        unrealized_pnl = sum(self._position_unrealized(position) for position in self.open_positions())
         deployed = self.deployed_usd()
         equity = self.bank_usd + self.realized_pnl + unrealized_pnl
         drawdown_usd = max(0.0, self.equity_high_water - equity)
@@ -132,6 +136,7 @@ class PaperStore:
                 fills=[fill],
                 opened_ts=ts,
                 status="open",
+                mark=price,
             )
             self.positions[key] = position
         else:
@@ -140,6 +145,7 @@ class PaperStore:
             position.shares = total_shares
             position.cost_basis_usd = total_cost
             position.avg_price = total_cost / total_shares if total_shares else price
+            position.mark = price
             position.fees_usd += fee_usd
             position.fills.append(fill)
 

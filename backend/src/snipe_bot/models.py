@@ -37,6 +37,7 @@ class Position:
     fills: list[Fill] = field(default_factory=list)
     opened_ts: int = 0
     status: Literal["open", "closed"] = "open"
+    mark: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
