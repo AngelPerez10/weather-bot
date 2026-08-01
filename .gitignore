@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+venv/
+.venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# State (ephemeral)
+state/
+*.db
+*.sqlite
+*.sqlite3
+data/local/
+backend/data/
+.local-logs/
+
+# Frontend
+node_modules/
+.pnpm-store/
+.next/
+dist/
+out/
+*.tsbuildinfo
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+.superpowers/
+
