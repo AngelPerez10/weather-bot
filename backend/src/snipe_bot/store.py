@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from snipe_bot.models import ClosedTrip, Fill, Position
+from snipe_bot.models import ClosedTrip, Fill, Position, SignalRow
 
 
 def _day_key(ts: int) -> str:
@@ -31,6 +31,8 @@ class PaperStore:
         self.wins = 0
         self.losses = 0
         self.sells = 0
+        self._signals: list[SignalRow] = []
+        self._signals_max = 200
 
         if self.path.exists():
             self._load()
@@ -59,6 +61,16 @@ class PaperStore:
             "last_ts": self.last_ts,
             "curve": list(self.curve),
         }
+
+    def record_signal(self, signal: SignalRow) -> None:
+        self._signals.append(signal)
+        if len(self._signals) > self._signals_max:
+            self._signals = self._signals[-self._signals_max :]
+
+    def recent_signals(self, limit: int = 40) -> list[SignalRow]:
+        if limit <= 0:
+            return []
+        return list(reversed(self._signals[-limit:]))
 
     def equity_metrics(self) -> dict[str, float]:
         unrealized_pnl = 0.0
