@@ -1,0 +1,45 @@
+[Unit]
+Description=Polymarket Certainty Snipe paper bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=snipebot
+Group=snipebot
+WorkingDirectory=/opt/certainty-snipe-bot/backend
+EnvironmentFile=/etc/certainty-snipe-bot.env
+Environment=HOME=/var/lib/certainty-snipe-bot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/certainty-snipe-bot/venv/bin/python -m snipe_bot
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/certainty-snipe-bot /var/log/certainty-snipe-bot
+
+[Install]
+WantedBy=multi-user.target

@@ -44,3 +44,7 @@ Thumbs.db
 
 .superpowers/
 
+
+# Local frontend logs
+pnpm-dev*.log
+frontend/pnpm-dev*.log

@@ -16,7 +16,10 @@ def main() -> None:
     worker = Worker(store, settings)
     app = create_app(store, worker, settings)
     port = int(os.environ.get("PORT", settings.port))
-    uvicorn.run(app, host=settings.host, port=port)
+    # The local dashboard polls several read endpoints every second. Access
+    # logging those successful reads adds needless journal I/O; application
+    # warnings/errors remain enabled for operational diagnosis.
+    uvicorn.run(app, host=settings.host, port=port, access_log=False)
 
 
 if __name__ == "__main__":

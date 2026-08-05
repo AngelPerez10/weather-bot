@@ -38,6 +38,10 @@ class Position:
     opened_ts: int = 0
     status: Literal["open", "closed"] = "open"
     mark: float | None = None
+    # Persisting the event slug lets settlement resolve the exact nested
+    # Gamma event even when `/markets?condition_ids=` is eventually
+    # consistent (which is common for short-lived sports windows).
+    event_slug: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,7 +67,8 @@ class ClosedTrip:
     entry_avg: float
     exit_price: float
     pnl: float
-    result: Literal["win", "loss"]
+    # A flat settlement is kept in history but excluded from wins/losses.
+    result: Literal["win", "loss", "flat"]
     opened_ts: int
     closed_ts: int
     fees_usd: float
@@ -87,6 +92,8 @@ class SignalRow:
     size_usd: float
     qualified: bool
     ts: int
+    external_direction: str | None = None
+    external_return_bps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -1,0 +1,292 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  /* Pixel CRT: Press Start for brand, VT323 for tape */
+  --font-mono: "VT323", "Courier New", monospace;
+  --font-display: "Press Start 2P", "VT323", monospace;
+  --font-sans: "VT323", "Courier New", monospace;
+
+  /* Day: pixel pitch greens · Night: true void (not green wash) */
+  --color-sky-day-top: #34854c;
+  --color-sky-day-mid: #2f7a45;
+  --color-sky-day-bot: #246338;
+  --color-sky-night-top: #020304;
+  --color-sky-night-mid: #050607;
+  --color-sky-night-bot: #080a0c;
+
+  --color-ink: #14241c;
+  --color-ink-inv: #e6fff2;
+  --color-muted: #3d5c4c;
+  --color-muted-inv: #6d8f7c;
+  --color-frost: #eaf6ef;
+  --color-frost-dark: #0a0c0e;
+
+  --color-cold: #b8860b;
+  --color-cold-dark: #ffc933;
+  --color-warm: #e04545;
+  --color-warm-dark: #ff6b6b;
+  --color-edge: #1a8f5a;
+  --color-edge-dark: #3dff9a;
+  --color-star: #b8ffd4;
+
+  --animate-twinkle: twinkle 2.8s ease-in-out infinite;
+  --animate-drift: drift 28s linear infinite;
+  --animate-rise: rise 0.55s steps(6, end) both;
+  --animate-live: live-pulse 1.8s steps(2, end) infinite;
+  --animate-aurora: aurora 12s ease-in-out infinite;
+  --animate-float: float-y 6s ease-in-out infinite;
+  --animate-scan: crt-scan 7s linear infinite;
+  --animate-flicker: crt-flicker 5s steps(1, end) infinite;
+  --animate-goal-burst: goal-burst 1.15s steps(8, end) forwards;
+
+  @keyframes twinkle {
+    0%,
+    100% {
+      opacity: 0.2;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+
+  @keyframes drift {
+    from {
+      transform: translateX(-6%);
+    }
+    to {
+      transform: translateX(6%);
+    }
+  }
+
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes live-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+
+  @keyframes aurora {
+    0%,
+    100% {
+      opacity: 0.1;
+    }
+    50% {
+      opacity: 0.22;
+    }
+  }
+
+  @keyframes float-y {
+    0%,
+    100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-2px);
+    }
+  }
+
+  @keyframes crt-scan {
+    from {
+      transform: translateY(-35%);
+    }
+    to {
+      transform: translateY(135%);
+    }
+  }
+
+  @keyframes crt-flicker {
+    0%,
+    94%,
+    100% {
+      opacity: 1;
+    }
+    95% {
+      opacity: 0.94;
+    }
+    97% {
+      opacity: 1;
+    }
+  }
+
+  /* Short pixel burst for goal celebrations — not a continuous loop. */
+  @keyframes goal-burst {
+    0% {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(var(--gx), var(--gy), 0) scale(0.55) rotate(220deg);
+    }
+  }
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+    min-width: 0;
+    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+  }
+  html.dark {
+    color-scheme: dark;
+    background-color: #020304;
+  }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    min-width: 0;
+    overflow-x: hidden;
+    font-family: var(--font-mono);
+    font-size: clamp(1.1rem, 1.02rem + 0.45vw, 1.3rem);
+    line-height: 1.4;
+    color: var(--color-ink);
+    background-color: var(--color-sky-day-mid);
+    background-image: linear-gradient(
+      180deg,
+      var(--color-sky-day-top) 0%,
+      var(--color-sky-day-mid) 48%,
+      var(--color-sky-day-bot) 100%
+    );
+    background-attachment: fixed;
+  }
+  html.dark body {
+    color: var(--color-ink-inv);
+    background-color: #020304;
+    background-image: linear-gradient(
+      180deg,
+      #020304 0%,
+      #050607 55%,
+      #080a0c 100%
+    );
+  }
+  #root {
+    min-width: 0;
+    min-height: 100dvh;
+  }
+  img,
+  svg {
+    max-width: 100%;
+  }
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+  *:focus-visible {
+    outline: 2px solid var(--color-cold);
+    outline-offset: 2px;
+  }
+}
+
+@layer utilities {
+  .font-display {
+    font-family: var(--font-display);
+    font-weight: 400;
+    letter-spacing: 0.04em;
+    line-height: 1.45;
+    word-break: break-word;
+  }
+  .font-tape {
+    font-family: var(--font-mono);
+    font-weight: 400;
+    letter-spacing: 0.02em;
+    line-height: 1;
+  }
+  .station-panel {
+    @apply min-w-0 max-w-full overflow-hidden rounded-none border-2 border-ink/20 bg-frost/90 shadow-[3px_3px_0_rgba(20,36,28,0.2)] dark:border-white/12 dark:bg-frost-dark/92 dark:shadow-[3px_3px_0_rgba(0,0,0,0.65)];
+  }
+  .desk-shell {
+    width: 100%;
+    max-width: 1440px;
+    margin-inline: auto;
+    min-width: 0;
+    padding-inline: max(0.75rem, env(safe-area-inset-left))
+      max(0.75rem, env(safe-area-inset-right));
+    padding-block: max(1rem, env(safe-area-inset-top))
+      max(1.25rem, env(safe-area-inset-bottom));
+  }
+  @media (min-width: 640px) {
+    .desk-shell {
+      padding-inline: max(1.5rem, env(safe-area-inset-left))
+        max(1.5rem, env(safe-area-inset-right));
+      padding-block: 1.75rem 2rem;
+    }
+  }
+  @media (min-width: 768px) {
+    .desk-shell {
+      padding-inline: max(2rem, env(safe-area-inset-left))
+        max(2rem, env(safe-area-inset-right));
+      padding-block: 2rem 2.5rem;
+    }
+  }
+  .label-mono {
+    @apply text-[0.95rem] font-normal uppercase tracking-[0.1em] text-muted sm:text-[1.05rem] sm:tracking-[0.12em] dark:text-muted-inv;
+  }
+  .plain {
+    @apply text-[1.05rem] leading-snug text-muted sm:text-[1.15rem] dark:text-muted-inv;
+  }
+  /* Secondary copy floor — never smaller than ~14px */
+  .meta {
+    @apply text-[0.9rem] leading-snug text-muted sm:text-[1rem] dark:text-muted-inv;
+  }
+  .section-title {
+    font-family: var(--font-mono);
+    font-weight: 400;
+    letter-spacing: 0.02em;
+    @apply m-0 text-xl leading-tight sm:text-2xl;
+  }
+  .chip {
+    @apply text-[0.85rem] font-semibold uppercase tracking-[0.08em] sm:text-[0.9rem];
+  }
+  .pixel-btn-rail {
+    @apply grid grid-cols-1 gap-px overflow-hidden border-2 border-ink/15 bg-ink/15 min-[360px]:grid-cols-2 dark:border-white/15 dark:bg-white/10;
+  }
+  .goal-confetti {
+    @apply pointer-events-none absolute inset-0 z-10 overflow-hidden;
+  }
+  .goal-confetti__bit {
+    position: absolute;
+    top: 42%;
+    left: 50%;
+    width: 5px;
+    height: 5px;
+    margin-left: -2px;
+    background: var(--gc);
+    animation: var(--animate-goal-burst);
+    will-change: transform, opacity;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .motion-safe\:animate-scan,
+  .motion-safe\:animate-flicker,
+  .motion-safe\:animate-live,
+  .motion-safe\:animate-float,
+  .motion-safe\:animate-rise {
+    animation: none !important;
+  }
+  .goal-confetti {
+    display: none !important;
+  }
+}

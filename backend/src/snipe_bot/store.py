@@ -2,15 +2,33 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from snipe_bot.models import ClosedTrip, Fill, Position, SignalRow
 
 
+# Treat amounts that round to $0.00 as flat rather than a win/loss.
+FLAT_PNL_EPS_USD = 0.005
+
+# Calendar / daily PnL follows Mexico local days (es-MX dashboard), not UTC.
+try:
+    PNL_TZ = ZoneInfo("America/Mexico_City")
+except Exception:  # pragma: no cover - Windows without tzdata
+    PNL_TZ = timezone(timedelta(hours=-6))
+
+
 def _day_key(ts: int) -> str:
-    return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(ts, tz=PNL_TZ).strftime("%Y-%m-%d")
+
+
+def _result_for_pnl(pnl: float) -> Literal["win", "loss", "flat"]:
+    if abs(pnl) < FLAT_PNL_EPS_USD:
+        return "flat"
+    return "win" if pnl > 0 else "loss"
 
 
 class PaperStore:
@@ -33,6 +51,10 @@ class PaperStore:
         self.sells = 0
         self._signals: list[SignalRow] = []
         self._signals_max = 200
+        self._revision = 0
+        self._file_revision = 0
+        self._deferred_writes = False
+        self._change_callback: Callable[[], None] | None = None
 
         if self.path.exists():
             self._load()
@@ -55,6 +77,9 @@ class PaperStore:
         return {"wins": self.wins, "losses": self.losses, "sells": self.sells}
 
     def pnl_history(self) -> dict[str, Any]:
+        # Always derive day buckets from trip timestamps so calendar days stay
+        # aligned with Mexico local time even if persisted maps are stale.
+        self._rebuild_daily_buckets()
         return {
             "daily": dict(self.daily_realized),
             "at": dict(self.daily_at),
@@ -107,9 +132,15 @@ class PaperStore:
         price: float,
         notional_usd: float,
         ts: int,
+        event_slug: str | None = None,
+        fee_usd: float | None = None,
     ) -> Position:
         shares = notional_usd / price
-        fee_usd = notional_usd * self.fee_bps / 10_000.0
+        applied_fee_usd = (
+            max(0.0, float(fee_usd))
+            if fee_usd is not None
+            else notional_usd * self.fee_bps / 10_000.0
+        )
         fill = Fill(
             market_id=market_id,
             token_id=token_id,
@@ -117,7 +148,7 @@ class PaperStore:
             price=price,
             shares=shares,
             notional_usd=notional_usd,
-            fee_usd=fee_usd,
+            fee_usd=applied_fee_usd,
             ts=ts,
         )
         key = self._position_key(market_id, outcome)
@@ -132,11 +163,12 @@ class PaperStore:
                 shares=shares,
                 avg_price=price,
                 cost_basis_usd=notional_usd,
-                fees_usd=fee_usd,
+                fees_usd=applied_fee_usd,
                 fills=[fill],
                 opened_ts=ts,
                 status="open",
                 mark=price,
+                event_slug=event_slug,
             )
             self.positions[key] = position
         else:
@@ -146,10 +178,12 @@ class PaperStore:
             position.cost_basis_usd = total_cost
             position.avg_price = total_cost / total_shares if total_shares else price
             position.mark = price
-            position.fees_usd += fee_usd
+            if event_slug:
+                position.event_slug = event_slug
+            position.fees_usd += applied_fee_usd
             position.fills.append(fill)
 
-        self.fees_paid += fee_usd
+        self.fees_paid += applied_fee_usd
         self.last_ts = max(self.last_ts, ts)
         self.save()
         return position
@@ -169,7 +203,7 @@ class PaperStore:
 
         proceeds = position.shares * payout
         pnl = proceeds - position.cost_basis_usd - position.fees_usd
-        result: Literal["win", "loss"] = "win" if payout > 0 else "loss"
+        result = _result_for_pnl(pnl)
         trip = ClosedTrip(
             market_id=position.market_id,
             token_id=position.token_id,
@@ -193,7 +227,7 @@ class PaperStore:
         self.sells += 1
         if result == "win":
             self.wins += 1
-        else:
+        elif result == "loss":
             self.losses += 1
 
         day = _day_key(ts)
@@ -216,8 +250,8 @@ class PaperStore:
         self.save()
         return trip.to_dict()
 
-    def save(self) -> None:
-        payload = {
+    def _payload(self) -> dict[str, Any]:
+        return {
             "bank_usd": self.bank_usd,
             "status": self.status,
             "fee_bps": self.fee_bps,
@@ -234,13 +268,53 @@ class PaperStore:
             "losses": self.losses,
             "sells": self.sells,
         }
+
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    @property
+    def file_revision(self) -> int:
+        return self._file_revision
+
+    @property
+    def persistence_dirty(self) -> bool:
+        return self._revision > self._file_revision
+
+    def set_deferred_writes(self, enabled: bool) -> None:
+        self._deferred_writes = enabled
+
+    def set_change_callback(self, callback: Callable[[], None] | None) -> None:
+        self._change_callback = callback
+
+    def persistence_snapshot(self) -> tuple[int, str]:
+        return self._revision, json.dumps(self._payload(), separators=(",", ":"))
+
+    def flush_serialized(self, revision: int, serialized: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = self.path.with_suffix(self.path.suffix + ".tmp")
         with temp_path.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
+            handle.write(serialized)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, self.path)
+        self._file_revision = max(self._file_revision, revision)
+
+    def flush(self) -> None:
+        if not self.persistence_dirty:
+            return
+        revision, serialized = self.persistence_snapshot()
+        self.flush_serialized(revision, serialized)
+
+    def save(self) -> None:
+        self._revision += 1
+        callback = self._change_callback
+        if callback is not None:
+            callback()
+        if self._deferred_writes:
+            return
+        revision, serialized = self.persistence_snapshot()
+        self.flush_serialized(revision, serialized)
 
     def _load(self) -> None:
         with self.path.open(encoding="utf-8") as handle:
@@ -267,3 +341,56 @@ class PaperStore:
             self.positions[(market_id, outcome)] = position
 
         self.closed_trips_list = [ClosedTrip.from_dict(trip) for trip in payload.get("closed_trips", [])]
+
+        # Rebuild counters from realized PnL so older state files that marked
+        # every positive payout as a win are corrected on load.
+        wins = 0
+        losses = 0
+        changed = False
+        for trip in self.closed_trips_list:
+            result = _result_for_pnl(trip.pnl)
+            if trip.result != result:
+                trip.result = result
+                changed = True
+            if result == "win":
+                wins += 1
+            elif result == "loss":
+                losses += 1
+        if (self.wins, self.losses) != (wins, losses):
+            self.wins = wins
+            self.losses = losses
+            changed = True
+        if self._rebuild_daily_buckets():
+            changed = True
+        if changed:
+            self.save()
+
+    def _rebuild_daily_buckets(self) -> bool:
+        """Recompute day keys in Mexico time (fixes legacy UTC buckets)."""
+
+        daily: dict[str, float] = {}
+        daily_at: dict[str, int] = {}
+        for trip in self.closed_trips_list:
+            day = _day_key(int(trip.closed_ts))
+            daily[day] = daily.get(day, 0.0) + float(trip.pnl)
+            daily_at[day] = max(daily_at.get(day, 0), int(trip.closed_ts))
+
+        curve_changed = False
+        for point in self.curve:
+            ts = int(point.get("ts") or 0)
+            if not ts:
+                continue
+            day = _day_key(ts)
+            if point.get("day") != day:
+                point["day"] = day
+                curve_changed = True
+
+        if (
+            not curve_changed
+            and daily == self.daily_realized
+            and daily_at == self.daily_at
+        ):
+            return False
+        self.daily_realized = daily
+        self.daily_at = daily_at
+        return True
