@@ -84,6 +84,8 @@ def _position_payload(position: Position) -> dict[str, Any]:
     return {
         "market_id": position.market_id,
         "title": position.title,
+        "category": position.category,
+        "event_slug": position.event_slug,
         "city": _DASH,
         "day": _DASH,
         "token_id": position.token_id,

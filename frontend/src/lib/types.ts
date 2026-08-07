@@ -332,6 +332,34 @@ export interface ArbitrageMonitorStats {
   exhaustive_events_last_scan: number;
   positive_events_last_scan: number;
   positive_event_scans: number;
+  parity_hits_last_scan?: number;
+  parity_near_miss_last_scan?: number;
+  neg_risk_hits_last_scan?: number;
+  neg_risk_near_miss_last_scan?: number;
+  mlb_daily?: {
+    enabled: boolean;
+    events: number;
+    binary_markets: number;
+    candidate_legs: number;
+    last_refresh_ts: number;
+    last_error?: string | null;
+  };
+  paper_execution_enabled?: boolean;
+  paper_packages?: number;
+  paper_legs?: number;
+  paper_notional_usd?: number;
+  paper_fees_usd?: number;
+  paper_skips?: Record<string, number>;
+  last_execution?: {
+    ts: number;
+    kind: string;
+    title: string;
+    slug?: string | null;
+    edge: number;
+    notional_usd: number;
+    fees_usd: number;
+    legs: number;
+  } | null;
 }
 
 export interface ExecutionAttribution {
@@ -420,6 +448,8 @@ export interface ProfileMetrics {
 export interface Position {
   market_id: string;
   title: string;
+  category?: string;
+  event_slug?: string | null;
   city: string;
   day: string;
   station_id?: string | null;

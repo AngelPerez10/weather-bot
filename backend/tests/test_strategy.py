@@ -754,6 +754,21 @@ def test_goal_market_uses_newly_locked_lines_for_score_and_scoring_team():
     assert not _is_goal_market("Both Teams to Score?", "Yes", "Vancouver Whitecaps FC", "2H", "0-2", "Vancouver Whitecaps FC", "Los Angeles FC", "0-1")
 
 
+def test_goal_market_rejects_extra_time_score_changes():
+    title = "FerencvÃ¡rosi TC vs. PAOK WF: O/U 4.5"
+    for period in ("overtime", "extra_time", "ET", "AET", "penalty_shootout"):
+        assert not _is_goal_market(
+            title,
+            "Over",
+            "PAOK WF",
+            period,
+            "2-3",
+            "FerencvÃ¡rosi TC",
+            "PAOK WF",
+            "2-2",
+        )
+
+
 @pytest.mark.parametrize(
     "title",
     [

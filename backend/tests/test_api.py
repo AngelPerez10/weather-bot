@@ -129,6 +129,29 @@ def test_positions_trades_and_pnl(client: TestClient, tmp_path: Path):
     assert pnl["last_ts"] == 1_700_000_100
 
 
+def test_positions_expose_strategy_metadata(tmp_path: Path):
+    store = PaperStore(tmp_path / "open.json", bank_usd=1000.0)
+    store.record_buy(
+        market_id="condition-1",
+        token_id="yes-token",
+        outcome="YES",
+        title="Will Alpha win?",
+        category="arb_parity",
+        price=0.48,
+        notional_usd=12.5,
+        ts=1_700_000_000,
+        event_slug="alpha-event",
+    )
+    settings = Settings()
+    worker = Worker(store, settings, client=AsyncMock())
+    api_client = TestClient(create_app(store, worker, settings))
+
+    positions = api_client.get("/api/positions").json()
+    assert len(positions) == 1
+    assert positions[0]["category"] == "arb_parity"
+    assert positions[0]["event_slug"] == "alpha-event"
+
+
 def test_signals_and_stubs(client: TestClient, tmp_path: Path):
     store = PaperStore(tmp_path / "s2.json", bank_usd=1000.0)
     store.record_signal(

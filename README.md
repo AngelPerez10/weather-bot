@@ -59,10 +59,18 @@ simulates paper fills when high-confidence asks appear after confirmed goals.
 The **Crypto Up/Down lane was removed** entirely (not disabled). Bitcoin,
 Ethereum, and similar short-window markets are no longer classified or traded.
 
-**Underround sombra** is a shadow-only monitor that scans the full Polymarket
-discovery universe for YES+NO parity and multi-outcome neg-risk underrounds.
-It scores edge after estimated taker fees and publishes counters on
-`/api/state.arbitrage_monitor`. It never places paper or live orders.
+**Underround** scans only the automatic MLB slate for binary complementary
+outcome underrounds. The manual soccer fixtures are isolated in the confirmed-
+goal strategy and never enter this monitor. It scores edge after estimated
+taker fees and publishes counters on `/api/state.arbitrage_monitor`. Binary
+hits can create an atomic two-leg paper package after a simulated 150 ms order
+latency and a fresh-book validation. It never places live orders.
+
+The underround universe also discovers every canonical MLB game in the current
+US Eastern slate automatically (`series_id=3`). It includes game moneyline,
+spreads/run line, full-game totals and team totals, while excluding First-5,
+NRFI, extra-innings props, other leagues and season futures. This MLB lane is
+independent from the operator-managed soccer goal watchlist.
 
 Configure the shadow monitor with these environment variables (see
 `backend/.env.example`):
@@ -74,6 +82,8 @@ SNIPE_ARB_EDGE_BUFFER=0.005
 SNIPE_ARB_NEAR_MISS_SLACK=0.01
 SNIPE_ARB_SHADOW_NOTIONAL_USD=25
 SNIPE_ARB_SCAN_EVERY_SEC=2.5
+SNIPE_ARB_MLB_DAILY_ENABLED=true
+SNIPE_ARB_MLB_REFRESH_SEC=60
 ```
 
 The project is not live-ready yet: the execution mode is paper-only, the

@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import httpx
@@ -13,6 +14,7 @@ from snipe_bot.polymarket import (
     parse_outcome_tokens,
     parse_resolution_from_market,
     fetch_best_asks,
+    fetch_mlb_daily_markets,
     fetch_resolution,
     fetch_active_markets,
 )
@@ -231,6 +233,79 @@ async def test_fetch_best_asks_uses_asset_id_and_skips_missing_books():
 
     assert books == {"tok-1": (0.99, 12.0)}
     client.post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fetch_mlb_daily_markets_keeps_main_same_day_binary_lines_only():
+    def market(condition_id: str, market_type: str, *, active: bool = True) -> dict:
+        return {
+            "conditionId": condition_id,
+            "question": f"Market {condition_id}",
+            "slug": f"market-{condition_id}",
+            "sportsMarketType": market_type,
+            "outcomes": ["Yes", "No"],
+            "clobTokenIds": [f"{condition_id}-yes", f"{condition_id}-no"],
+            "active": active,
+            "closed": False,
+            "acceptingOrders": True,
+            "endDate": "2026-08-06T08:00:00Z",
+        }
+
+    current_event = {
+        "slug": "mlb-tor-hou-2026-08-05",
+        "title": "Toronto Blue Jays vs. Houston Astros",
+        "eventDate": "2026-08-05",
+        "startTime": "2026-08-05T22:40:00Z",
+        "active": True,
+        "closed": False,
+        "markets": [
+            market("moneyline", "moneyline"),
+            market("spread", "spreads"),
+            market("total", "totals"),
+            market("team-total", "game_team_totals"),
+            market("nrfi", "nrfi"),
+            market("first-five", "baseball_team_first_five_total"),
+            market("inactive", "totals", active=False),
+        ],
+    }
+    derived_event = {
+        **current_event,
+        "slug": "mlb-tor-hou-2026-08-05-first-five-winner",
+        "markets": [market("derived", "moneyline")],
+    }
+    previous_live_event = {
+        **current_event,
+        "slug": "mlb-lad-chc-2026-08-04",
+        "title": "Los Angeles Dodgers vs. Chicago Cubs",
+        "eventDate": "2026-08-04",
+        "startTime": "2026-08-05T12:00:00Z",
+        "markets": [market("previous-total", "totals")],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/events/keyset"
+        assert request.url.params["series_id"] == "3"
+        day = request.url.params["event_date"]
+        events = [current_event, derived_event] if day == "2026-08-05" else [previous_live_event]
+        return httpx.Response(200, json={"events": events, "next_cursor": None})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        candidates = await fetch_mlb_daily_markets(
+            client,
+            Settings(gamma_url="https://gamma.test"),
+            now=datetime(2026, 8, 5, 16, 0, tzinfo=UTC),
+        )
+
+    assert {candidate.condition_id for candidate in candidates} == {
+        "moneyline",
+        "spread",
+        "total",
+        "team-total",
+        "previous-total",
+    }
+    assert all(candidate.category == "sports" for candidate in candidates)
+    assert all(candidate.event_slug.startswith("mlb-") for candidate in candidates)
+    assert all("first-five-winner" not in candidate.event_slug for candidate in candidates)
 
 
 @pytest.mark.asyncio

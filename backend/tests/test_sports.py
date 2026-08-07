@@ -722,6 +722,45 @@ def test_flashscore_board_maps_manual_fixture_and_detects_goal():
     assert feed.health()["flashscore_goal_events"] == 1
 
 
+def test_flashscore_keeps_exact_watch_slug_when_display_title_temporarily_degrades():
+    div = "\u00f7"
+    sep = "\u00ac"
+    board = sep.join(
+        [
+            f"AA{div}SYLyrJJa",
+            f"AB{div}2",
+            f"AC{div}13",
+            f"AE{div}Millonarios",
+            f"AF{div}Dep. Pasto",
+            f"AG{div}2",
+            f"AH{div}0",
+            f"AI{div}y",
+            f"AN{div}y",
+        ]
+    ) + "~"
+    slug = "col1-mif-adp-2026-08-04"
+    feed = SportradarFeed(
+        api_key="test-key",
+        push_url="https://example.test/{access_level}/push",
+        schedule_url="https://example.test/{access_level}/{language}/schedule",
+        flashscore_enabled=True,
+        manual_only=True,
+    )
+    feed.set_watch_targets(
+        {slug: "Millonarios FC vs. AD Pasto — Will the match end in a draw?"}
+    )
+    feed._merge_flashscore_board(board)
+
+    # Discovery can briefly expose only compact slug aliases while Gamma is
+    # refreshing. The provider mapping already proved the fixture identity,
+    # so the exact watch slug must continue returning the live score.
+    snapshot = feed.snapshot_for(slug, "MIF vs ADP", register=False)
+    assert snapshot is not None
+    assert snapshot.live is True
+    assert snapshot.score == "2-0"
+    assert snapshot.source == "flashscore"
+
+
 def test_flashscore_direct_incidents_bypass_stale_board_and_handle_var():
     from snipe_bot.sports import parse_flashscore_incident_score
 

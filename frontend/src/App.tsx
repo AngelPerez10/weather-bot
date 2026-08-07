@@ -1,4 +1,3 @@
-import { ArbMonitorPanel } from "@/components/ArbMonitorPanel";
 import { BotControls } from "@/components/BotControls";
 import { ClosedTradesTable } from "@/components/ClosedTradesTable";
 import { PerformanceCalendar } from "@/components/PerformanceCalendar";
@@ -19,7 +18,7 @@ export default function App() {
   return (
     <>
       <SkyBackdrop theme={theme} />
-      <div className="desk-shell relative min-h-dvh">
+      <div className="desk-shell relative z-10 min-h-dvh">
         <StationHeader
           state={bot.state}
           offline={Boolean(bot.error)}
@@ -48,7 +47,6 @@ export default function App() {
 
         <div className="mt-4 space-y-3 sm:mt-6 sm:space-y-5">
           <PnlStrip state={bot.state} />
-          <ArbMonitorPanel state={bot.state} />
           <SportsWatchlistPanel
             items={bot.state?.sports_watchlist ?? []}
             matches={bot.state?.last_cycle?.watchlist_matches ?? []}
@@ -73,14 +71,14 @@ export default function App() {
 
         <footer className="mt-6 flex min-w-0 flex-col gap-2 border-t-2 border-ink/12 pt-4 text-[0.95rem] uppercase tracking-[0.08em] text-muted sm:mt-8 sm:flex-row sm:flex-wrap sm:justify-between dark:border-white/10 dark:text-muted-inv">
           <span className="inline-flex min-w-0 items-start gap-1.5">
-            <Eye size={12} strokeWidth={1.5} aria-hidden />
+            <Eye size={12} strokeWidth={1.5} className="icon-muted mt-0.5 shrink-0" aria-hidden />
             Certainty desk · paper only
           </span>
           <span className="inline-flex min-w-0 items-start gap-1.5">
             <RefreshCw
               size={12}
               strokeWidth={1.5}
-              className={bot.loading ? "motion-safe:animate-spin" : ""}
+              className={`icon-muted mt-0.5 shrink-0 ${bot.loading ? "motion-safe:animate-spin" : ""}`}
               aria-hidden
             />
             {bot.loading

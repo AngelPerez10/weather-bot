@@ -9,6 +9,7 @@ from snipe_bot.arb_monitor import (
     build_scan_events,
     classify_underround,
     edge_after_fees,
+    estimate_dynamic_fee,
     estimate_fees,
     legs_support_notional,
     score_outcome_set,
@@ -25,6 +26,7 @@ NOTIONAL = 25.0
 def test_estimate_fees_and_edge():
     assert estimate_fees(0.90, FEE) == pytest.approx(0.045)
     assert edge_after_fees(0.90, FEE) == pytest.approx(0.055)
+    assert estimate_dynamic_fee(0.50, FEE) == pytest.approx(0.0125)
 
 
 def test_classify_hit_when_edge_meets_buffer():
@@ -64,8 +66,38 @@ def test_score_outcome_set_hit_with_depth():
     assert scored["class"] == "hit"
     assert scored["kind_hint"] == "parity"
     assert scored["sum"] == pytest.approx(0.88)
-    assert scored["edge"] == pytest.approx(edge_after_fees(0.88, FEE))
-    assert scored["fees_est"] == pytest.approx(estimate_fees(0.88, FEE))
+    expected_fees = 2 * estimate_dynamic_fee(0.44, FEE)
+    assert scored["edge"] == pytest.approx(1.0 - 0.88 - expected_fees)
+    assert scored["fees_est"] == pytest.approx(expected_fees)
+
+
+def test_score_outcome_set_uses_fee_flags_and_per_leg_rates():
+    scored = score_outcome_set(
+        [
+            {
+                "name": "Yes",
+                "ask": 0.49,
+                "ask_size": 100.0,
+                "fees_enabled": False,
+                "fee_rate": 0.05,
+            },
+            {
+                "name": "No",
+                "ask": 0.49,
+                "ask_size": 100.0,
+                "fees_enabled": True,
+                "fee_rate": 0.03,
+            },
+        ],
+        fee_rate=0.05,
+        edge_buffer=0.0025,
+        near_miss_slack=0.01,
+        notional_usd=25.0,
+    )
+    assert scored is not None
+    expected_fee = estimate_dynamic_fee(0.49, 0.03)
+    assert scored["fees_est"] == pytest.approx(expected_fee)
+    assert scored["edge"] == pytest.approx(0.02 - expected_fee)
 
 
 def test_score_outcome_set_depth_failure_is_not_hit():
@@ -170,6 +202,8 @@ def test_arb_monitor_counts_parity_hit():
     assert stats["parity_hits"] == 1
     assert stats["neg_risk_hits"] == 0
     assert stats["positive_events_last_scan"] == 1
+    assert stats["parity_hits_last_scan"] == 1
+    assert stats["parity_near_miss_last_scan"] == 0
     assert stats["positive_event_scans"] == 1
     assert stats["exhaustive_events_last_scan"] == 1
     assert stats["best_last_scan"]["kind"] == "parity"
@@ -179,7 +213,7 @@ def test_arb_monitor_counts_parity_hit():
 def test_arb_monitor_counts_neg_risk_near_miss():
     settings = Settings()
     monitor = ArbMonitor(settings)
-    near_miss_ask = 0.3175  # 3 × 0.3175 → sum 0.9525 → near_miss band
+    near_miss_ask = 0.327  # dynamic fees push the 0.981 set into near-miss
     events = [
         FakeBinary(
             kind="neg_risk",
@@ -196,6 +230,7 @@ def test_arb_monitor_counts_neg_risk_near_miss():
     monitor.scan(events, asks)
     stats = monitor.stats()
     assert stats["neg_risk_near_miss"] == 1
+    assert stats["neg_risk_near_miss_last_scan"] == 1
     assert stats["near_miss_last_scan"]["kind"] == "neg_risk"
     assert stats["exhaustive_events_last_scan"] == 1
 
@@ -312,3 +347,16 @@ def test_build_scan_events_binary_and_neg_risk():
     assert len(parity["legs"]) == 2
     neg_risk = next(e for e in events if e["kind"] == "neg_risk")
     assert len(neg_risk["legs"]) >= 3
+
+    # Production passes the dictionaries returned by build_scan_events
+    # directly into ArbMonitor.scan.
+    monitor = ArbMonitor(Settings())
+    monitor.scan(
+        events,
+        {
+            candidate.token_id: (0.30, 100.0)
+            for candidate in [*binary, *multi]
+        },
+    )
+    assert monitor.stats()["scans"] == 1
+    assert monitor.stats()["parity_hits"] >= 1

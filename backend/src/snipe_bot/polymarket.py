@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from snipe_bot.config import Settings
 from snipe_bot.universe import MarketCategory, classify_market
 from snipe_bot.watchlist import extract_polymarket_slug
+
+logger = logging.getLogger(__name__)
 
 # A bounded concurrent volume scan keeps every cycle well below one second on
 # the VPS while still surfacing actionable sports markets first.
@@ -27,6 +31,19 @@ SPORTS_MAX_HORIZON = timedelta(hours=48)
 SPORTS_EVENT_LOOKBACK = timedelta(hours=6)
 SPORTS_EVENT_LOOKAHEAD = timedelta(hours=6)
 SPORTS_EVENT_PAGES = 4
+MLB_MAIN_EVENT_RE = re.compile(r"^mlb-[a-z0-9]+-[a-z0-9]+-\d{4}-\d{2}-\d{2}$")
+MLB_UNDERROUND_MARKET_TYPES = frozenset(
+    {
+        "moneyline",
+        "spreads",
+        "totals",
+        "game_team_totals",
+        "team_totals",
+        "team_totals_home",
+        "team_totals_away",
+    }
+)
+MLB_PREVIOUS_DAY_RETENTION = timedelta(hours=12)
 
 
 @dataclass
@@ -490,6 +507,126 @@ def parse_best_ask(book: dict[str, Any]) -> tuple[float | None, float]:
     return best_price, best_size
 
 
+async def fetch_mlb_daily_markets(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+) -> list[MarketCandidate]:
+    """Return binary underround legs for the current MLB slate.
+
+    MLB is intentionally discovered outside the operator's soccer watchlist.
+    The exact Gamma series and canonical game slug prevent season futures,
+    First-5 derivative events and other baseball leagues from leaking into
+    the executable paper universe.
+    """
+
+    if not settings.arb_mlb_daily_enabled:
+        return []
+
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    local_day = current.astimezone(ZoneInfo(settings.arb_mlb_timezone)).date()
+    requested_days = (local_day, local_day - timedelta(days=1))
+
+    async def fetch_day(day: object) -> list[dict[str, Any]]:
+        response = await client.get(
+            f"{settings.gamma_url.rstrip('/')}/events/keyset",
+            params={
+                "series_id": settings.arb_mlb_series_id,
+                "active": "true",
+                "closed": "false",
+                "event_date": str(day),
+                "limit": 100,
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        events = payload.get("events") if isinstance(payload, dict) else payload
+        return [event for event in events or [] if isinstance(event, dict)]
+
+    pages = await asyncio.gather(
+        *(fetch_day(day) for day in requested_days),
+        return_exceptions=True,
+    )
+    good_pages = [page for page in pages if isinstance(page, list)]
+    if not good_pages:
+        failure = next((page for page in pages if isinstance(page, BaseException)), None)
+        if failure is not None:
+            raise failure
+        return []
+
+    candidates: list[MarketCandidate] = []
+    for events in good_pages:
+        for event in events:
+            slug = str(event.get("slug") or "").casefold()
+            if not MLB_MAIN_EVENT_RE.fullmatch(slug):
+                continue
+            if event.get("closed") is True or event.get("ended") is True:
+                continue
+
+            event_day = str(event.get("eventDate") or "")
+            if event_day not in {str(day) for day in requested_days}:
+                continue
+            if event_day != str(local_day):
+                start_time = _market_start_date(event)
+                if (
+                    start_time is None
+                    or start_time > current
+                    or current - start_time > MLB_PREVIOUS_DAY_RETENTION
+                ):
+                    continue
+
+            event_info = {
+                key: event.get(key)
+                for key in (
+                    "slug",
+                    "title",
+                    "startTime",
+                    "startDate",
+                    "endDate",
+                    "live",
+                    "ended",
+                    "gameStatus",
+                    "score",
+                    "period",
+                    "elapsed",
+                    "sport",
+                    "teams",
+                )
+                if event.get(key) is not None
+            }
+            event_info["slug"] = slug
+            event_info.setdefault("sport", {"sport": "mlb"})
+            event_title = str(event.get("title") or "")
+
+            for raw_market in event.get("markets") or []:
+                if not isinstance(raw_market, dict):
+                    continue
+                market_type = str(raw_market.get("sportsMarketType") or "").casefold()
+                if market_type not in MLB_UNDERROUND_MARKET_TYPES:
+                    continue
+                if (
+                    raw_market.get("closed") is True
+                    or raw_market.get("active") is False
+                    or raw_market.get("acceptingOrders") is False
+                ):
+                    continue
+                market = dict(raw_market)
+                market["events"] = [event_info]
+                market["question"] = compose_event_market_title(
+                    event_title,
+                    str(market.get("question") or market.get("title") or ""),
+                )
+                candidates.extend(market_to_candidates(market, force_sports=True))
+
+    unique: dict[tuple[str, str], MarketCandidate] = {}
+    for candidate in candidates:
+        unique.setdefault((candidate.condition_id, candidate.token_id), candidate)
+    return list(unique.values())
+
+
 async def fetch_active_markets(
     client: httpx.AsyncClient,
     settings: Settings,
@@ -802,19 +939,27 @@ async def fetch_best_asks(
     if base_url is None:
         base_url = Settings().clob_url
 
-    books_by_token: dict[str, tuple[float | None, float]] = {}
     unique_token_ids = list(dict.fromkeys(str(token_id) for token_id in token_ids))
-    for offset in range(0, len(unique_token_ids), BOOKS_BATCH_SIZE):
-        batch = unique_token_ids[offset : offset + BOOKS_BATCH_SIZE]
-        response = await client.post(
-            f"{base_url.rstrip('/')}/books",
-            json=[{"token_id": token_id} for token_id in batch],
-        )
-        response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, list):
-            continue
+    batches = [
+        unique_token_ids[offset : offset + BOOKS_BATCH_SIZE]
+        for offset in range(0, len(unique_token_ids), BOOKS_BATCH_SIZE)
+    ]
 
+    async def fetch_batch(batch: list[str]) -> list[dict[str, Any]]:
+        try:
+            response = await client.post(
+                f"{base_url.rstrip('/')}/books",
+                json=[{"token_id": token_id} for token_id in batch],
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            logger.debug("CLOB books batch failed (%d tokens)", len(batch))
+            return []
+        return [book for book in payload if isinstance(book, dict)] if isinstance(payload, list) else []
+
+    books_by_token: dict[str, tuple[float | None, float]] = {}
+    for payload in await asyncio.gather(*(fetch_batch(batch) for batch in batches)):
         for book in payload:
             if not isinstance(book, dict):
                 continue

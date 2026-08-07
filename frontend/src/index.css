@@ -8,28 +8,28 @@
   --font-display: "Press Start 2P", "VT323", monospace;
   --font-sans: "VT323", "Courier New", monospace;
 
-  /* Day: pixel pitch greens · Night: true void (not green wash) */
-  --color-sky-day-top: #34854c;
-  --color-sky-day-mid: #2f7a45;
-  --color-sky-day-bot: #246338;
-  --color-sky-night-top: #020304;
-  --color-sky-night-mid: #050607;
-  --color-sky-night-bot: #080a0c;
+  /* Day / night sky (meteorological station) — fonts unchanged */
+  --color-sky-day-top: #cfe6f7;
+  --color-sky-day-mid: #9ec9e8;
+  --color-sky-day-bot: #7eb0d6;
+  --color-sky-night-top: #060914;
+  --color-sky-night-mid: #0e1628;
+  --color-sky-night-bot: #15233a;
 
-  --color-ink: #14241c;
-  --color-ink-inv: #e6fff2;
-  --color-muted: #3d5c4c;
-  --color-muted-inv: #6d8f7c;
-  --color-frost: #eaf6ef;
-  --color-frost-dark: #0a0c0e;
+  --color-ink: #14324a;
+  --color-ink-inv: #e8f1fa;
+  --color-muted: #5a7388;
+  --color-muted-inv: #93a9bd;
+  --color-frost: #f4f9fc;
+  --color-frost-dark: #111a2b;
 
-  --color-cold: #b8860b;
-  --color-cold-dark: #ffc933;
-  --color-warm: #e04545;
-  --color-warm-dark: #ff6b6b;
-  --color-edge: #1a8f5a;
-  --color-edge-dark: #3dff9a;
-  --color-star: #b8ffd4;
+  --color-cold: #2f6f9f;
+  --color-cold-dark: #6db3e8;
+  --color-warm: #d66a2e;
+  --color-warm-dark: #f0a06a;
+  --color-edge: #1f8a5a;
+  --color-edge-dark: #4ad69a;
+  --color-star: #eef4ff;
 
   --animate-twinkle: twinkle 2.8s ease-in-out infinite;
   --animate-drift: drift 28s linear infinite;
@@ -44,19 +44,43 @@
   @keyframes twinkle {
     0%,
     100% {
-      opacity: 0.2;
+      opacity: 0.25;
+      transform: scale(0.85);
     }
     50% {
       opacity: 1;
+      transform: scale(1.15);
     }
   }
 
   @keyframes drift {
     from {
-      transform: translateX(-6%);
+      transform: translateX(-8%);
     }
     to {
-      transform: translateX(6%);
+      transform: translateX(110%);
+    }
+  }
+
+  @keyframes aurora {
+    0%,
+    100% {
+      opacity: 0.25;
+      transform: translateX(-4%) skewX(-6deg);
+    }
+    50% {
+      opacity: 0.45;
+      transform: translateX(4%) skewX(6deg);
+    }
+  }
+
+  @keyframes float-y {
+    0%,
+    100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-6px);
     }
   }
 
@@ -78,26 +102,6 @@
     }
     50% {
       opacity: 0.35;
-    }
-  }
-
-  @keyframes aurora {
-    0%,
-    100% {
-      opacity: 0.1;
-    }
-    50% {
-      opacity: 0.22;
-    }
-  }
-
-  @keyframes float-y {
-    0%,
-    100% {
-      transform: translateY(0);
-    }
-    50% {
-      transform: translateY(-2px);
     }
   }
 
@@ -146,7 +150,7 @@
   }
   html.dark {
     color-scheme: dark;
-    background-color: #020304;
+    background-color: var(--color-sky-night-mid);
   }
   body {
     margin: 0;
@@ -168,12 +172,12 @@
   }
   html.dark body {
     color: var(--color-ink-inv);
-    background-color: #020304;
+    background-color: var(--color-sky-night-mid);
     background-image: linear-gradient(
       180deg,
-      #020304 0%,
-      #050607 55%,
-      #080a0c 100%
+      var(--color-sky-night-top) 0%,
+      var(--color-sky-night-mid) 55%,
+      var(--color-sky-night-bot) 100%
     );
   }
   #root {
@@ -211,7 +215,17 @@
     line-height: 1;
   }
   .station-panel {
-    @apply min-w-0 max-w-full overflow-hidden rounded-none border-2 border-ink/20 bg-frost/90 shadow-[3px_3px_0_rgba(20,36,28,0.2)] dark:border-white/12 dark:bg-frost-dark/92 dark:shadow-[3px_3px_0_rgba(0,0,0,0.65)];
+    @apply min-w-0 max-w-full overflow-hidden rounded-none border-2 border-ink/20 bg-frost/90 shadow-[3px_3px_0_rgba(20,50,74,0.18)] dark:border-white/12 dark:bg-frost-dark/92 dark:shadow-[3px_3px_0_rgba(0,0,0,0.65)];
+  }
+  /* Icons: accent on sky / panels; muted for chrome; always flips with theme */
+  .icon-accent {
+    @apply text-cold dark:text-cold-dark;
+  }
+  .icon-muted {
+    @apply text-muted dark:text-muted-inv;
+  }
+  .icon-badge {
+    @apply inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-none border-2 border-cold/30 bg-cold/10 text-cold dark:border-cold-dark/40 dark:bg-cold-dark/12 dark:text-cold-dark;
   }
   .desk-shell {
     width: 100%;

@@ -1043,6 +1043,7 @@ class SportsFeed:
             "gamma_goal_events": self._gamma_goal_events,
             "snapshots": len(self._snapshots),
             "watch_targets": len(self._watch_targets),
+            "external_attached": self._external is not None,
             "connected_task": self._task is not None and not self._task.done(),
         }
 
@@ -1612,6 +1613,13 @@ class SportradarFeed:
         self._fallback_snapshots: dict[str, SportsSnapshot] = {}
         self._watch_targets: dict[str, str] = {}
         self._watched_event_ids: set[str] = set()
+        # Public feeds are matched to the exact Polymarket event key when a
+        # board packet is ingested.  Keep that identity instead of repeating
+        # fuzzy team-name matching on every strategy cycle: provider aliases
+        # such as ``Dep. Pasto`` / ``AD Pasto`` and ``UNAM Pumas`` /
+        # ``Pumas de la UNAM`` otherwise make a live game fall back to Gamma's
+        # scoreless scheduled snapshot even though Flashscore is current.
+        self._fallback_event_ids_by_target: dict[str, set[str]] = {}
         self._tasks: list[asyncio.Task[None]] = []
         self._stop = asyncio.Event()
         self._active_event = asyncio.Event()
@@ -1763,6 +1771,20 @@ class SportradarFeed:
                 for event_id, snapshot in self._fallback_snapshots.items()
                 if self._target_for_teams(snapshot.home_team, snapshot.away_team) is not None
             }
+            self._fallback_event_ids_by_target = {
+                key: {
+                    event_id
+                    for event_id in event_ids
+                    if event_id in self._fallback_snapshots
+                }
+                for key, event_ids in self._fallback_event_ids_by_target.items()
+                if key in normalized
+            }
+            self._fallback_event_ids_by_target = {
+                key: event_ids
+                for key, event_ids in self._fallback_event_ids_by_target.items()
+                if event_ids
+            }
             self._event_match_cache = {
                 key: event_id
                 for key, event_id in self._event_match_cache.items()
@@ -1772,11 +1794,27 @@ class SportradarFeed:
                 self._goal_signal.clear()
         self._schedule_refresh.set()
 
-    def _fallback_snapshot_for(self, title: str) -> SportsSnapshot | None:
+    def _remember_fallback_target(self, target_key: str | None, provider_id: str) -> None:
+        if not target_key or not provider_id:
+            return
+        self._fallback_event_ids_by_target.setdefault(target_key.casefold(), set()).add(provider_id)
+
+    def _fallback_snapshot_for(
+        self,
+        title: str,
+        event_slug: str | None = None,
+    ) -> SportsSnapshot | None:
         """Return the richest watched snapshot from the public score feed."""
 
         now = time.monotonic()
-        matched = [
+        direct_ids = self._fallback_event_ids_by_target.get((event_slug or "").casefold(), set())
+        direct = [
+            snapshot
+            for event_id in direct_ids
+            if (snapshot := self._fallback_snapshots.get(event_id)) is not None
+            and now - snapshot.updated_at <= _snapshot_freshness_limit(snapshot)
+        ]
+        fuzzy = [
             snapshot
             for snapshot in self._fallback_snapshots.values()
             if now - snapshot.updated_at <= _snapshot_freshness_limit(snapshot)
@@ -1784,6 +1822,9 @@ class SportradarFeed:
             and snapshot.away_team
             and _teams_match_title(snapshot.home_team, snapshot.away_team, title)
         ]
+        # Preserve all providers for the event so a Flashscore score can still
+        # borrow ESPN's richer clock and Gamma/Polymarket identity data.
+        matched = list({id(snapshot): snapshot for snapshot in [*direct, *fuzzy]}.values())
         return _best_score_snapshot(matched, now=now)
 
     async def wait_for_goal(self, timeout: float) -> bool:
@@ -1853,7 +1894,7 @@ class SportradarFeed:
                 selected = _best_score_snapshot(
                     [
                         snapshot
-                        for snapshot in (cached, self._fallback_snapshot_for(title))
+                        for snapshot in (cached, self._fallback_snapshot_for(title, event_slug))
                         if snapshot is not None
                     ],
                     now=now,
@@ -1876,7 +1917,7 @@ class SportradarFeed:
             self._watched_event_ids.add(event_id)
         else:
             sportradar_snapshot = None
-        fallback_snapshot = self._fallback_snapshot_for(title)
+        fallback_snapshot = self._fallback_snapshot_for(title, event_slug)
         available = [snapshot for snapshot in (sportradar_snapshot, fallback_snapshot) if snapshot is not None]
         if not available:
             return None
@@ -1885,6 +1926,25 @@ class SportradarFeed:
         return _best_score_snapshot(available, now=now)
 
     def health(self) -> dict[str, Any]:
+        mapped_matches: list[dict[str, Any]] = []
+        for event_slug, title in self._watch_targets.items():
+            snapshot = self.snapshot_for(event_slug, title, register=False)
+            mapped_matches.append(
+                {
+                    "event_slug": event_slug,
+                    "home_team": snapshot.home_team if snapshot else None,
+                    "away_team": snapshot.away_team if snapshot else None,
+                    "score": snapshot.score if snapshot else None,
+                    "period": snapshot.period if snapshot else None,
+                    "live": snapshot.live if snapshot else False,
+                    "ended": snapshot.ended if snapshot else False,
+                    "source": snapshot.source if snapshot else None,
+                    "provider_event_id": snapshot.provider_event_id if snapshot else None,
+                    "direct_ids": sorted(
+                        self._fallback_event_ids_by_target.get(event_slug.casefold(), set())
+                    ),
+                }
+            )
         return {
             "enabled": self.enabled,
             "active": self._active,
@@ -1933,6 +1993,7 @@ class SportradarFeed:
             "flashscore_direct_polls": self._flashscore_direct_polls,
             "flashscore_direct_poll_sec": self.flashscore_direct_poll_sec,
             "flashscore_direct_error": self._flashscore_direct_last_error,
+            "mapped_matches": mapped_matches,
         }
 
     async def _http_client(self) -> httpx.AsyncClient:
@@ -2187,6 +2248,7 @@ class SportradarFeed:
                 away_logo=None,
             )
             self._fallback_snapshots[provider_id] = snapshot
+            self._remember_fallback_target(target_key, provider_id)
             if score_goal_team and live:
                 self._goal_signal.set()
                 self._last_goal_monotonic = now
@@ -2472,6 +2534,7 @@ class SportradarFeed:
                 ),
             )
             self._fallback_snapshots[provider_id] = snapshot
+            self._remember_fallback_target(target_key, provider_id)
             if score_goal_team and live:
                 self._goal_signal.set()
                 self._last_goal_monotonic = now

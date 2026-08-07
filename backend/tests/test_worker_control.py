@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from snipe_bot.config import Settings
+from snipe_bot.polymarket import MarketCandidate
 from snipe_bot.store import PaperStore
 from snipe_bot.strategy import CycleResult
 from snipe_bot.worker import Worker
@@ -41,6 +42,188 @@ async def test_worker_start_pause_toggles_status(tmp_path: Path):
         assert mock_run.call_count > calls_before
 
         await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_slow_shadow_arb_scan_does_not_block_live_cycle(tmp_path: Path):
+    store = PaperStore(tmp_path / "s.json", bank_usd=1000.0)
+    settings = Settings(poll_sec=0.02, arb_scan_every_sec=60.0)
+    worker = Worker(store, settings, client=AsyncMock())
+    scan_started = asyncio.Event()
+    release_scan = asyncio.Event()
+
+    async def slow_scan(_client):
+        scan_started.set()
+        await release_scan.wait()
+
+    worker._run_arb_scan = slow_scan
+    with patch("snipe_bot.worker.run_cycle", new=AsyncMock(return_value=CycleResult())) as mock_run:
+        worker.start()
+        await asyncio.wait_for(scan_started.wait(), timeout=0.2)
+        await asyncio.sleep(0.09)
+
+        # The score/order heartbeat continues while the exhaustive shadow
+        # scan is still waiting on its own network lane.
+        assert not release_scan.is_set()
+        assert mock_run.call_count >= 3
+
+        release_scan.set()
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_underround_hit_executes_equal_share_binary_package_in_paper(tmp_path: Path):
+    store = PaperStore(tmp_path / "arb.json", bank_usd=1000.0)
+    settings = Settings(
+        arb_paper_execution_enabled=True,
+        arb_paper_order_latency_ms=0.0,
+        arb_shadow_notional_usd=25.0,
+    )
+    worker = Worker(store, settings, client=AsyncMock())
+    store.status = "running"
+    event = {
+        "kind": "parity",
+        "title": "Will Alpha win?",
+        "slug": "alpha-win",
+        "legs": [
+            {
+                "token_id": "yes-token",
+                "market_id": "condition-1",
+                "name": "Yes",
+                "outcome": "Yes",
+                "title": "Will Alpha win?",
+                "event_slug": "alpha-event",
+                "fees_enabled": False,
+                "fee_rate": None,
+            },
+            {
+                "token_id": "no-token",
+                "market_id": "condition-1",
+                "name": "No",
+                "outcome": "No",
+                "title": "Will Alpha win?",
+                "event_slug": "alpha-event",
+                "fees_enabled": False,
+                "fee_rate": None,
+            },
+        ],
+    }
+    books = {
+        "yes-token": (0.48, 100.0),
+        "no-token": (0.48, 100.0),
+    }
+
+    with patch("snipe_bot.worker.fetch_best_asks", new=AsyncMock(return_value=books)):
+        await worker._execute_arb_packages(AsyncMock(), [event])
+        positions = store.open_positions()
+        assert len(positions) == 2
+        assert positions[0].shares == pytest.approx(positions[1].shares)
+        assert {position.category for position in positions} == {"arb_parity"}
+        assert store.deployed_usd() == pytest.approx(25.0)
+        stats = worker.arbitrage_monitor_stats()
+        assert stats["paper_packages"] == 1
+        assert stats["paper_legs"] == 2
+
+        await worker._execute_arb_packages(AsyncMock(), [event])
+        assert len(store.open_positions()) == 2
+        assert worker.arbitrage_monitor_stats()["paper_skips"]["duplicate_package"] == 1
+
+        store.record_redeem(market_id="condition-1", outcome="Yes", payout=1.0, ts=100)
+        store.record_redeem(market_id="condition-1", outcome="No", payout=0.0, ts=100)
+        assert store.realized_pnl == pytest.approx(25.0 * (1.0 / 0.96 - 1.0))
+
+
+def test_arbitrage_stats_report_independent_mlb_universe(tmp_path: Path):
+    store = PaperStore(tmp_path / "mlb.json", bank_usd=1000.0)
+    worker = Worker(store, Settings(), client=AsyncMock())
+    worker._arb_mlb_candidates = [
+        MarketCandidate(
+            condition_id="moneyline",
+            token_id="team-a",
+            outcome="Team A",
+            title="Team A vs. Team B",
+            slug="mlb-a-b-2026-08-05",
+            event_slug="mlb-a-b-2026-08-05",
+            category="sports",
+        ),
+        MarketCandidate(
+            condition_id="moneyline",
+            token_id="team-b",
+            outcome="Team B",
+            title="Team A vs. Team B",
+            slug="mlb-a-b-2026-08-05",
+            event_slug="mlb-a-b-2026-08-05",
+            category="sports",
+        ),
+    ]
+
+    mlb = worker.arbitrage_monitor_stats()["mlb_daily"]
+    assert mlb["enabled"] is True
+    assert mlb["events"] == 1
+    assert mlb["binary_markets"] == 1
+    assert mlb["candidate_legs"] == 2
+
+
+@pytest.mark.asyncio
+async def test_underround_scan_excludes_manual_soccer_candidates(tmp_path: Path):
+    store = PaperStore(tmp_path / "mlb-only.json", bank_usd=1000.0)
+    worker = Worker(store, Settings(), client=AsyncMock())
+    worker._market_discovery = Mock(
+        _candidates=[
+            MarketCandidate(
+                condition_id="soccer-total",
+                token_id="soccer-over",
+                outcome="Over",
+                title="Cruzeiro vs. Chapecoense — O/U 2.5",
+                slug="soccer-total",
+                event_slug="brco-cru-cha-2026-08-05",
+                category="sports",
+            ),
+            MarketCandidate(
+                condition_id="soccer-total",
+                token_id="soccer-under",
+                outcome="Under",
+                title="Cruzeiro vs. Chapecoense — O/U 2.5",
+                slug="soccer-total",
+                event_slug="brco-cru-cha-2026-08-05",
+                category="sports",
+            ),
+        ]
+    )
+    worker._arb_mlb_candidates = [
+        MarketCandidate(
+            condition_id="mlb-total",
+            token_id="mlb-over",
+            outcome="Over",
+            title="Blue Jays vs. Astros — O/U 7.5",
+            slug="mlb-total",
+            event_slug="mlb-tor-hou-2026-08-05",
+            category="sports",
+        ),
+        MarketCandidate(
+            condition_id="mlb-total",
+            token_id="mlb-under",
+            outcome="Under",
+            title="Blue Jays vs. Astros — O/U 7.5",
+            slug="mlb-total",
+            event_slug="mlb-tor-hou-2026-08-05",
+            category="sports",
+        ),
+    ]
+    worker._refresh_arb_mlb = AsyncMock()
+    worker._arb_monitor.scan = Mock(return_value=[])
+
+    with patch(
+        "snipe_bot.worker.fetch_best_asks",
+        new=AsyncMock(return_value={"mlb-over": (0.49, 100), "mlb-under": (0.49, 100)}),
+    ):
+        await worker._run_arb_scan(AsyncMock())
+
+    events = worker._arb_monitor.scan.call_args.args[0]
+    assert len(events) == 1
+    assert events[0]["kind"] == "parity"
+    assert events[0]["slug"] == "mlb-total"
+    assert {leg["token_id"] for leg in events[0]["legs"]} == {"mlb-over", "mlb-under"}
 
 
 @pytest.mark.asyncio

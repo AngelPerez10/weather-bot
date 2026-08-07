@@ -15,7 +15,13 @@ from snipe_bot.arb_monitor import ArbMonitor, build_scan_events
 from snipe_bot.config import Settings
 from snipe_bot.clob_ws import ClobBookFeed
 from snipe_bot.kickoff import KickoffShadowFeed
-from snipe_bot.polymarket import MarketDiscovery, fetch_best_asks
+from snipe_bot.models import SignalRow
+from snipe_bot.polymarket import (
+    MarketCandidate,
+    MarketDiscovery,
+    fetch_best_asks,
+    fetch_mlb_daily_markets,
+)
 from snipe_bot.persistence import StatePersistence
 from snipe_bot.store import PaperStore
 from snipe_bot.strategy import CycleResult, run_cycle, run_redeems
@@ -35,6 +41,10 @@ class Worker:
         self.settings = settings
         self._client = client
         self._owns_client = client is None
+        # The exhaustive MLB underround scan must never occupy the HTTP pool
+        # used by the goal-to-order lane. Tests/injected clients stay shared;
+        # production owns a second, smaller keep-alive pool.
+        self._arb_client: httpx.AsyncClient | None = None
         self._task: asyncio.Task[None] | None = None
         self._last_cycle: dict[str, Any] | None = None
         score_checkpoint_path = settings.state_path.parent / "sports_scores.json"
@@ -102,6 +112,11 @@ class Worker:
         self._goal_reactions_ms: deque[float] = deque(maxlen=512)
         self._arb_monitor = ArbMonitor(settings)
         self._next_arb_scan_at = 0.0
+        self._arb_scan_task: asyncio.Task[None] | None = None
+        self._arb_mlb_candidates: list[MarketCandidate] = []
+        self._arb_mlb_next_refresh_at = 0.0
+        self._arb_mlb_last_refresh_ts = 0
+        self._arb_mlb_last_error: str | None = None
         self._persistence = (
             StatePersistence(
                 store,
@@ -159,30 +174,99 @@ class Worker:
         return self._persistence.health()
 
     def arbitrage_monitor_stats(self) -> dict[str, object]:
-        return self._arb_monitor.stats()
+        stats = self._arb_monitor.stats()
+        stats["mlb_daily"] = {
+            "enabled": self.settings.arb_mlb_daily_enabled,
+            "events": len({candidate.event_slug for candidate in self._arb_mlb_candidates}),
+            "binary_markets": len(
+                {candidate.condition_id for candidate in self._arb_mlb_candidates}
+            ),
+            "candidate_legs": len(self._arb_mlb_candidates),
+            "last_refresh_ts": self._arb_mlb_last_refresh_ts,
+            "last_error": self._arb_mlb_last_error,
+        }
+        return stats
 
-    async def _maybe_run_arb_scan(self, client: httpx.AsyncClient) -> None:
+    async def _refresh_arb_mlb(self, client: httpx.AsyncClient) -> None:
+        if not self.settings.arb_mlb_daily_enabled:
+            self._arb_mlb_candidates = []
+            return
+        now = time.monotonic()
+        if now < self._arb_mlb_next_refresh_at:
+            return
+        self._arb_mlb_next_refresh_at = now + max(10.0, self.settings.arb_mlb_refresh_sec)
+        try:
+            candidates = await fetch_mlb_daily_markets(client, self.settings)
+        except Exception as exc:
+            # Retain the previous slate through transient Gamma failures. MLB
+            # discovery is not allowed to interrupt soccer's hot goal lane.
+            self._arb_mlb_last_error = type(exc).__name__
+            logger.warning("MLB daily discovery failed: %s", type(exc).__name__)
+            return
+        self._arb_mlb_candidates = candidates
+        self._arb_mlb_last_refresh_ts = int(time.time())
+        self._arb_mlb_last_error = None
+
+    def _maybe_start_arb_scan(self, client: httpx.AsyncClient) -> None:
+        """Run shadow arbitrage away from the score/order heartbeat.
+
+        An exhaustive underround pass may need hundreds of CLOB REST
+        fallbacks. Awaiting it in ``_loop`` froze live scores and goal entry
+        for tens of seconds even though the provider feeds were current.
+        """
+
+        if self._arb_scan_task is not None and self._arb_scan_task.done():
+            try:
+                self._arb_scan_task.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Background arbitrage scan failed")
+            self._arb_scan_task = None
         if self.store.status != "running" or not self.settings.arb_monitor_enabled:
+            return
+        if self._arb_scan_task is not None:
             return
         now = time.perf_counter()
         if now < self._next_arb_scan_at:
             return
         self._next_arb_scan_at = now + self.settings.arb_scan_every_sec
+        self._arb_scan_task = asyncio.create_task(
+            self._run_arb_scan(client),
+            name="shadow-arbitrage-scan",
+        )
+
+    async def _run_arb_scan(self, client: httpx.AsyncClient) -> None:
         discovery = self._market_discovery
         if discovery is None:
             return
-        candidates = list(discovery._candidates)
+        await self._refresh_arb_mlb(client)
+        # Underround is an MLB-only lane. The operator's manual soccer
+        # watchlist belongs exclusively to the confirmed-goal strategy.
+        candidates = list(self._arb_mlb_candidates)
         if not candidates:
             return
-        events = build_scan_events(candidates)
-        token_ids = {
+        candidates = list(
+            {
+                (candidate.condition_id, candidate.token_id): candidate
+                for candidate in candidates
+            }.values()
+        )
+        events = [
+            event
+            for event in build_scan_events(candidates)
+            if event.get("kind") == "parity"
+        ]
+        # build_scan_events emits the two complementary parity legs together.
+        # Preserve that order so both books land in the same /books batch.
+        token_ids = list(dict.fromkeys(
             str(leg["token_id"])
             for event in events
             for leg in event["legs"]
-        }
+        ))
         asks_by_token: dict[str, tuple[float, float]] = {}
         if self._clob_feed is not None:
-            for token_id, quote in self._clob_feed.get_many(list(token_ids)).items():
+            for token_id, quote in self._clob_feed.get_many(token_ids).items():
                 ask, ask_size = quote
                 if ask is not None and ask > 0.0:
                     asks_by_token[token_id] = (ask, ask_size)
@@ -193,7 +277,144 @@ class Worker:
                 ask, ask_size = quote
                 if ask is not None and ask > 0.0:
                     asks_by_token[token_id] = (ask, ask_size)
-        self._arb_monitor.scan(events, asks_by_token)
+        hit_events = self._arb_monitor.scan(events, asks_by_token)
+        if self.settings.arb_paper_execution_enabled and hit_events:
+            await self._execute_arb_packages(client, hit_events)
+
+    async def _execute_arb_packages(
+        self,
+        client: httpx.AsyncClient,
+        hit_events: list[object],
+    ) -> None:
+        executed = 0
+        limit = max(0, int(self.settings.arb_paper_max_packages_per_scan))
+        for event in hit_events:
+            if executed >= limit:
+                break
+            kind = str(event.get("kind") if isinstance(event, dict) else getattr(event, "kind", ""))
+            if kind != "parity":
+                self._arb_monitor.record_paper_skip("multi_shadow_only")
+                continue
+            if self.store.status != "running":
+                self._arb_monitor.record_paper_skip("paused")
+                return
+
+            latency = max(0.0, self.settings.arb_paper_order_latency_ms) / 1000.0
+            if latency:
+                await asyncio.sleep(latency)
+
+            raw_legs = event.get("legs", []) if isinstance(event, dict) else getattr(event, "legs", [])
+            token_ids = [str(leg.get("token_id") or "") for leg in raw_legs if isinstance(leg, dict)]
+            if len(token_ids) != 2 or not all(token_ids):
+                self._arb_monitor.record_paper_skip("invalid_package")
+                continue
+            # Re-read both books after simulated order latency. A stale hit
+            # must disappear instead of becoming an imaginary paper profit.
+            refreshed = await fetch_best_asks(client, token_ids, self.settings)
+            fresh_quotes = {
+                token_id: (float(ask), float(size))
+                for token_id, (ask, size) in refreshed.items()
+                if ask is not None and float(ask) > 0.0
+            }
+            package = self._arb_monitor.evaluate(event, fresh_quotes)
+            if package is None or package.get("class") != "hit":
+                self._arb_monitor.record_paper_skip("price_moved")
+                continue
+
+            legs = list(package.get("legs") or [])
+            if len(legs) != 2:
+                self._arb_monitor.record_paper_skip("invalid_package")
+                continue
+            shares = float(package.get("package_shares") or 0.0)
+            if shares <= 0.0:
+                self._arb_monitor.record_paper_skip("invalid_size")
+                continue
+
+            fills: list[dict[str, Any]] = []
+            invalid = False
+            for leg in legs:
+                market_id = str(leg.get("market_id") or "")
+                outcome = str(leg.get("outcome") or leg.get("name") or "")
+                price = float(leg.get("ask") or 0.0)
+                if not market_id or not outcome or price <= 0.0:
+                    invalid = True
+                    break
+                fee_rate = float(leg.get("fee_rate") or 0.0) if leg.get("fees_enabled") else 0.0
+                notional = shares * price
+                fee = round(shares * fee_rate * price * (1.0 - price), 5)
+                fills.append(
+                    {
+                        **leg,
+                        "market_id": market_id,
+                        "outcome": outcome,
+                        "price": price,
+                        "notional": notional,
+                        "fee": fee,
+                    }
+                )
+            if invalid:
+                self._arb_monitor.record_paper_skip("invalid_package")
+                continue
+
+            duplicate = any(
+                (leg["market_id"], leg["outcome"]) in self.store.positions
+                and self.store.positions[(leg["market_id"], leg["outcome"])].status == "open"
+                for leg in fills
+            )
+            total_notional = sum(float(leg["notional"]) for leg in fills)
+            total_fees = sum(float(leg["fee"]) for leg in fills)
+            skip_reason: str | None = None
+            if duplicate:
+                skip_reason = "duplicate_package"
+            elif self.store.deployed_usd() + total_notional > self.settings.max_deploy_usd:
+                skip_reason = "deploy_cap"
+            elif self.store.equity_metrics()["cash_available"] < total_notional + total_fees:
+                skip_reason = "insufficient_cash"
+
+            now = int(time.time())
+            for leg in fills:
+                event_slug = str(leg.get("event_slug") or package.get("slug") or "")
+                paper_category = "arb_mlb" if event_slug.casefold().startswith("mlb-") else "arb_parity"
+                self.store.record_signal(
+                    SignalRow(
+                        market_id=str(leg["market_id"]),
+                        title=str(leg.get("title") or package.get("title") or "Underround"),
+                        outcome=str(leg["outcome"]),
+                        category=paper_category,
+                        ask=float(leg["price"]),
+                        size_usd=float(leg["notional"]),
+                        qualified=skip_reason is None,
+                        ts=now,
+                    )
+                )
+            if skip_reason is not None:
+                self._arb_monitor.record_paper_skip(skip_reason)
+                continue
+
+            # Every leg has already passed one shared validation snapshot;
+            # synchronous paper writes keep the package contiguous.
+            for leg in fills:
+                event_slug = str(leg.get("event_slug") or package.get("slug") or "")
+                paper_category = "arb_mlb" if event_slug.casefold().startswith("mlb-") else "arb_parity"
+                self.store.record_buy(
+                    market_id=str(leg["market_id"]),
+                    token_id=str(leg.get("token_id") or ""),
+                    outcome=str(leg["outcome"]),
+                    title=str(leg.get("title") or package.get("title") or "Underround"),
+                    category=paper_category,
+                    price=float(leg["price"]),
+                    notional_usd=float(leg["notional"]),
+                    ts=now,
+                    event_slug=event_slug or None,
+                    fee_usd=float(leg["fee"]),
+                )
+            self._arb_monitor.record_paper_execution(
+                package=package,
+                notional_usd=total_notional,
+                fees_usd=total_fees,
+                legs=len(fills),
+            )
+            executed += 1
 
     def start_persistence(self) -> None:
         if self._persistence is not None:
@@ -473,6 +694,10 @@ class Worker:
             await self._clob_feed.stop()
         if self._kickoff_shadow is not None:
             await self._kickoff_shadow.stop()
+        if self._arb_scan_task is not None and not self._arb_scan_task.done():
+            self._arb_scan_task.cancel()
+            await asyncio.gather(self._arb_scan_task, return_exceptions=True)
+        self._arb_scan_task = None
         # This is called by FastAPI during a process/systemd shutdown.  Keep
         # the operator's intent persisted so a VPS restart can resume a bot
         # that was running, while an intentionally paused desk stays paused.
@@ -498,6 +723,18 @@ class Worker:
                 trust_env=False,
             )
             self._client = client
+            self._arb_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(
+                    self.settings.http_read_timeout_sec,
+                    connect=self.settings.http_connect_timeout_sec,
+                ),
+                limits=httpx.Limits(
+                    max_connections=32,
+                    max_keepalive_connections=16,
+                    keepalive_expiry=60.0,
+                ),
+                trust_env=False,
+            )
 
         try:
             cycle_trigger = "scheduled"
@@ -570,7 +807,7 @@ class Worker:
                 cycle_p95 = self.performance_health()["cycle_ms"]["p95"]
                 if cycle_p95 is not None:
                     self._last_cycle["timings_ms"]["cycle_p95"] = cycle_p95
-                await self._maybe_run_arb_scan(client)
+                self._maybe_start_arb_scan(self._arb_client or client)
                 # Keep a fixed start-to-start cadence. Previously a 380ms
                 # cycle plus sleep(1s) reacted every ~1.38s.
                 remaining = max(0.0, self.settings.poll_sec - (time.perf_counter() - t0))
@@ -582,6 +819,9 @@ class Worker:
                 await asyncio.gather(self._redeem_task, return_exceptions=True)
             if self._owns_client and self._client is not None:
                 await self._client.aclose()
+            if self._arb_client is not None:
+                await self._arb_client.aclose()
+                self._arb_client = None
             raise
 
     def _sync_kickoff_shadow(self, result: CycleResult) -> None:

@@ -92,7 +92,7 @@ export function BotControls({
               className={`inline-flex min-h-12 cursor-pointer items-center justify-center gap-2 border-0 px-3 text-base font-semibold transition disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-14 ${
                 running
                   ? "bg-edge/15 text-edge dark:bg-edge-dark/20 dark:text-edge-dark"
-                  : "bg-frost/95 text-ink hover:bg-edge hover:text-white dark:bg-[#121416] dark:text-ink-inv dark:hover:bg-edge-dark dark:hover:text-[#020304]"
+                  : "bg-frost/95 text-ink hover:bg-edge hover:text-white dark:bg-frost-dark dark:text-ink-inv dark:hover:bg-edge-dark dark:hover:text-frost-dark"
               }`}
             >
               {loading && !running ? (
@@ -110,7 +110,7 @@ export function BotControls({
               className={`inline-flex min-h-12 cursor-pointer items-center justify-center gap-2 border-0 px-3 text-base font-semibold transition disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-14 ${
                 !running && !offline && state
                   ? "bg-warm/12 text-warm dark:bg-warm-dark/15 dark:text-warm-dark"
-                  : "bg-frost/95 text-ink hover:bg-warm/90 hover:text-white dark:bg-[#121416] dark:text-ink-inv dark:hover:bg-warm-dark dark:hover:text-[#020304]"
+                  : "bg-frost/95 text-ink hover:bg-warm/90 hover:text-white dark:bg-frost-dark dark:text-ink-inv dark:hover:bg-warm-dark dark:hover:text-frost-dark"
               }`}
             >
               {loading && running ? (

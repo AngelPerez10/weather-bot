@@ -37,7 +37,7 @@ def test_defaults_match_spec():
     assert s.sports_goal_max_ask == 0.97
     assert s.sports_goal_max_order_usd == 25.0
     assert s.sports_order_latency_ms == 0.0
-    assert s.sports_goal_ask_hunt_ms == 120.0
+    assert s.sports_goal_ask_hunt_ms == 0.0
     assert s.redeem_poll_sec == 1.0
     assert s.fee_bps == 0.0
     assert s.sports_taker_fee_rate == 0.05
@@ -75,11 +75,18 @@ def test_live_execution_latch_fails_closed():
 def test_arb_monitor_defaults():
     s = Settings()
     assert s.arb_monitor_enabled is True
-    assert s.arb_taker_fee_rate == 0.05
-    assert s.arb_edge_buffer == 0.005
+    assert s.arb_taker_fee_rate == 0.03
+    assert s.arb_edge_buffer == 0.0025
     assert s.arb_near_miss_slack == 0.01
     assert s.arb_shadow_notional_usd == 25.0
     assert s.arb_scan_every_sec == 2.5
+    assert s.arb_mlb_daily_enabled is True
+    assert s.arb_mlb_series_id == 3
+    assert s.arb_mlb_refresh_sec == 60.0
+    assert s.arb_mlb_timezone == "America/New_York"
+    assert s.arb_paper_execution_enabled is True
+    assert s.arb_paper_order_latency_ms == 150.0
+    assert s.arb_paper_max_packages_per_scan == 1
 
 
 def test_no_crypto_settings_remain():

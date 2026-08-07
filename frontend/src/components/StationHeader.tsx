@@ -49,7 +49,7 @@ function MetaItem({
       <Icon
         size={16}
         strokeWidth={1.5}
-        className="mt-0.5 shrink-0 text-cold dark:text-cold-dark"
+        className="icon-accent mt-0.5 shrink-0"
         aria-hidden
       />
       <div className="min-w-0">
@@ -86,7 +86,7 @@ export function StationHeader({
     <header className="relative z-10 min-w-0 border-b border-ink/15 pb-5 motion-safe:animate-rise sm:pb-6 dark:border-white/12">
       <div className="flex min-w-0 flex-col gap-5 sm:gap-6 lg:flex-row lg:items-end lg:justify-between lg:gap-10">
         <div className="min-w-0">
-          <p className="label-mono mb-2 flex min-w-0 flex-wrap items-center gap-2 text-cold dark:text-cold-dark">
+          <p className="label-mono mb-2 flex min-w-0 flex-wrap items-center gap-2 icon-accent">
             <Crosshair size={14} strokeWidth={1.5} className="shrink-0" aria-hidden />
             <span className="min-w-0">Mesa de fútbol en vivo · paper</span>
           </p>
@@ -190,21 +190,21 @@ export function StationHeader({
                 <Moon
                   size={16}
                   strokeWidth={1.5}
-                  className="mt-0.5 shrink-0 text-cold dark:text-cold-dark"
+                  className="icon-accent mt-0.5 shrink-0"
                   aria-hidden
                 />
               ) : (
                 <Sun
                   size={16}
                   strokeWidth={1.5}
-                  className="mt-0.5 shrink-0 text-cold dark:text-cold-dark"
+                  className="icon-accent mt-0.5 shrink-0"
                   aria-hidden
                 />
               )}
               <div>
-                <p className="label-mono m-0">Pit</p>
+                <p className="label-mono m-0">Cielo</p>
                 <p className="m-0 mt-1 text-base font-semibold underline-offset-4 group-hover:underline">
-                  {theme === "dark" ? "Oscuro" : "Claro"}
+                  {theme === "dark" ? "Noche" : "Día"}
                 </p>
               </div>
             </button>

@@ -110,7 +110,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
           <button
             type="button"
             onClick={() => shiftMonth(-1)}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-ink/10 bg-white/40 transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:hover:bg-white/10"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10"
             aria-label="Mes anterior"
           >
             <ChevronLeft size={15} strokeWidth={1.75} />
@@ -121,7 +121,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
           <button
             type="button"
             onClick={() => shiftMonth(1)}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-ink/10 bg-white/40 transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:hover:bg-white/10"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10"
             aria-label="Mes siguiente"
           >
             <ChevronRight size={15} strokeWidth={1.75} />

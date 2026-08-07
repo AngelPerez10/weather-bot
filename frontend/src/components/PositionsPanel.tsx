@@ -131,6 +131,8 @@ export function PositionsPanel({
       return (b.last_entry_ts ?? 0) - (a.last_entry_ts ?? 0);
     });
   const deployed = open.reduce((s, p) => s + p.usd_deployed, 0);
+  const arbLegs = open.filter((p) => p.category?.startsWith("arb_")).length;
+  const directBets = open.length - arbLegs;
 
   return (
     <section
@@ -144,10 +146,11 @@ export function PositionsPanel({
           <div>
             <p className="label-mono m-0 mb-1">Posiciones paper</p>
             <h2 className="section-title">
-              Locks abiertos
+              Todas las apuestas abiertas
             </h2>
             <p className="plain mt-2 m-0">
-              Compraste cerca de $1. Al resolver, cada acción paga $0 o $1.
+              Incluye apuestas deportivas y cada pierna YES/NO de los paquetes underround.
+              Al resolver, cada acción paga $0 o $1.
             </p>
           </div>
         </div>
@@ -159,6 +162,11 @@ export function PositionsPanel({
           <p className="m-0 text-sm tabular-nums text-muted dark:text-muted-inv">
             {open.length} · {formatUsd(deployed)} en juego
           </p>
+          {open.length > 0 ? (
+            <p className="m-0 basis-full text-xs text-muted dark:text-muted-inv">
+              {directBets} directas · {arbLegs} piernas underround
+            </p>
+          ) : null}
         </div>
 
         {open.length === 0 ? (
@@ -172,6 +180,8 @@ export function PositionsPanel({
               const cents = Math.round(p.avg_price * 100);
               const kind = outcomeKind(p.outcome);
               const positive = kind === "yes" || kind === "up";
+              const isArbLeg = p.category?.startsWith("arb_") ?? false;
+              const isMlbArb = p.category === "arb_mlb";
               return (
                 <li
                   key={`${p.market_id}-${p.outcome}`}
@@ -181,6 +191,11 @@ export function PositionsPanel({
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
+                        {isArbLeg ? (
+                          <span className="inline-flex items-center rounded bg-sky-500/15 px-1.5 py-0.5 text-xs font-semibold tracking-wide text-sky-700 dark:text-sky-300">
+                            {isMlbArb ? "MLB UNDERROUND" : "UNDERROUND"}
+                          </span>
+                        ) : null}
                         <span
                           className={`inline-flex items-center rounded px-1.5 py-0.5 text-sm font-semibold tracking-wide ${
                             positive

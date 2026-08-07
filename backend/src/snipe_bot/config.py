@@ -27,11 +27,26 @@ class Settings(BaseSettings):
     # feesEnabled; the legacy flat fee_bps remains available as a fallback.
     sports_taker_fee_rate: float = 0.05
     arb_monitor_enabled: bool = True
-    arb_taker_fee_rate: float = 0.05
-    arb_edge_buffer: float = 0.005
+    # Sports fallback from Polymarket's current fee schedule. Individual
+    # Gamma feeSchedule rates and feesEnabled flags take precedence per leg.
+    arb_taker_fee_rate: float = 0.03
+    # Surface slim opportunities in shadow while retaining the full $25
+    # depth check. This does not authorize or enable live execution.
+    arb_edge_buffer: float = 0.0025
     arb_near_miss_slack: float = 0.01
     arb_shadow_notional_usd: float = 25.0
     arb_scan_every_sec: float = 2.5
+    # Independent same-day MLB universe for the underround scanner. Soccer
+    # remains manual-only in the goal strategy.
+    arb_mlb_daily_enabled: bool = True
+    arb_mlb_series_id: int = 3
+    arb_mlb_refresh_sec: float = 60.0
+    arb_mlb_timezone: str = "America/New_York"
+    # Execute validated binary underround packages in the shared paper book.
+    # MULTI remains read-only until event completeness/negRisk is proven.
+    arb_paper_execution_enabled: bool = True
+    arb_paper_order_latency_ms: float = 150.0
+    arb_paper_max_packages_per_scan: int = 1
     sports_feed_url: str = "wss://sports-api.polymarket.com/ws"
     # Optional external soccer event feed.  When a key is present the worker
     # starts a reconnectable Sportradar Push listener and uses it as the
@@ -102,10 +117,10 @@ class Settings(BaseSettings):
     # wants goal entries to fire as soon as the score event arrives, so default
     # to 0 and hunt the reopened ask instead of sleeping.
     sports_order_latency_ms: float = 0.0
-    # After a goal, keep probing CLOB for this long when the guaranteed line
-    # has no fillable ask yet. Stop at the first ask ≥ min — do not wait for
-    # a later, usually worse print near 100¢.
-    sports_goal_ask_hunt_ms: float = 120.0
+    # Do not block the goal cycle waiting for a closed book to reopen. The
+    # subscribed CLOB websocket wakes the worker immediately on the next book
+    # update, while the 100 ms scheduler remains a REST fallback.
+    sports_goal_ask_hunt_ms: float = 0.0
     # Soccer is operator-directed: only exact events in sports_watchlist.json
     # are discovered, subscribed and considered for certainty snipe fills.
     sports_manual_only: bool = True

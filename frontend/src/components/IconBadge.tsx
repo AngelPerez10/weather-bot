@@ -1,6 +1,9 @@
 import type { LucideIcon } from "lucide-react";
 
-/** Quiet instrument-style icon used next to section labels. */
+/**
+ * Instrument badge for section labels.
+ * Day: cold blue on frosted white. Night: lighter cold on navy frost.
+ */
 export function IconBadge({
   icon: Icon,
   className = "",
@@ -10,10 +13,10 @@ export function IconBadge({
 }) {
   return (
     <span
-      className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-none border-2 border-ink/15 bg-white/40 text-cold dark:border-edge-dark/30 dark:bg-white/5 dark:text-cold-dark ${className}`}
+      className={`icon-badge ${className}`}
       aria-hidden
     >
-      <Icon size={14} strokeWidth={2} />
+      <Icon size={14} strokeWidth={2} className="icon-accent" />
     </span>
   );
 }

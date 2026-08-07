@@ -67,11 +67,13 @@ export function SportsWatchlistPanel({
   const [goalAlert, setGoalAlert] = useState<string | null>(null);
   const goalAlertTimer = useRef<number | null>(null);
   const atCapacity = items.length >= maxItems;
-  // Keep watchlist insertion order. Re-sorting by live/kickoff every poll made
-  // cards jump under the cursor while scores/feeds flap.
-  const activeMatches = mergeWatchlistBoards(items, matches).filter(
-    (match) => !isMatchFinished(match),
+  // Keep insertion order inside each status group, but always promote live
+  // fixtures above scheduled ones. A status-only stable sort avoids cards
+  // jumping every second while still keeping the operator's hot lane first.
+  const activeMatches = sortWatchlistBoards(
+    mergeWatchlistBoards(items, matches).filter((match) => !isMatchFinished(match)),
   );
+  const liveCount = activeMatches.filter((match) => match.live).length;
   const finishedCount = Math.max(0, matches.filter((match) => isMatchFinished(match)).length);
 
   useEffect(() => {
@@ -206,7 +208,9 @@ export function SportsWatchlistPanel({
             </span>
           </button>
           {activeMatches.length > 0 ? (
-            <span className="meta m-0 tabular-nums">{activeMatches.length} en cancha</span>
+            <span className="meta m-0 tabular-nums">
+              {liveCount} en vivo · {activeMatches.length} visibles
+            </span>
           ) : null}
         </div>
       </div>
@@ -246,7 +250,7 @@ export function SportsWatchlistPanel({
         </div>
 
         {error ? (
-          <p className="m-0 mt-3 text-base text-warm" role="alert">
+          <p className="m-0 mt-3 text-base text-warm dark:text-warm-dark" role="alert">
             {error}
           </p>
         ) : null}
@@ -369,7 +373,7 @@ function WatchlistManageDialog({
         <button
           type="button"
           onClick={onClose}
-          className="inline-flex h-10 w-10 shrink-0 items-center justify-center border-2 border-ink/15 text-muted transition hover:border-ink/30 hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cold dark:border-white/15 dark:hover:text-ink-inv dark:focus-visible:outline-cold-dark"
+          className="inline-flex h-10 w-10 shrink-0 items-center justify-center border-2 border-ink/15 text-muted transition hover:border-ink/30 hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cold dark:border-white/15 dark:text-muted-inv dark:hover:border-white/30 dark:hover:text-ink-inv dark:focus-visible:outline-cold-dark"
           aria-label="Cerrar lista"
         >
           <X size={18} aria-hidden />
@@ -422,7 +426,7 @@ function WatchlistManageDialog({
                     type="button"
                     onClick={() => void onRemove(item.id)}
                     disabled={busy}
-                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center border-2 border-ink/10 text-muted transition hover:border-warm/40 hover:text-warm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cold disabled:opacity-40 dark:border-white/10 dark:focus-visible:outline-cold-dark"
+                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center border-2 border-ink/10 text-muted transition hover:border-warm/40 hover:text-warm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cold disabled:opacity-40 dark:border-white/10 dark:text-muted-inv dark:hover:border-warm-dark/40 dark:hover:text-warm-dark dark:focus-visible:outline-cold-dark"
                     aria-label={`Quitar ${label}`}
                   >
                     <Trash2 size={16} aria-hidden />
@@ -903,6 +907,7 @@ function formatEntryReason(reason?: string | null): string | null {
     "sin mercados de goles en Polymarket": "Sin mercados de goles",
     "esperando próximo gol": "Esperando gol",
     "sin línea garantizada": "Sin línea segura",
+    "gol fuera de tiempo reglamentario": "Gol fuera de tiempo reglamentario",
     "mercados sin ask": "Sin liquidez",
   };
   if (map[reason]) return map[reason];
@@ -950,6 +955,26 @@ function mergeWatchlistBoards(
     });
   }
   return merged;
+}
+
+function sortWatchlistBoards(matches: SportsWatchMatch[]): SportsWatchMatch[] {
+  return matches
+    .map((match, index) => ({ match, index }))
+    .sort((left, right) => {
+      const priorityDelta = watchBoardPriority(left.match) - watchBoardPriority(right.match);
+      return priorityDelta || left.index - right.index;
+    })
+    .map(({ match }) => match);
+}
+
+function watchBoardPriority(match: SportsWatchMatch): number {
+  if (match.live && !isMatchFinished(match)) return 0;
+  if (match.start_time) {
+    const kickoff = Date.parse(match.start_time);
+    if (Number.isFinite(kickoff) && kickoff <= Date.now()) return 1;
+    if (Number.isFinite(kickoff)) return 2;
+  }
+  return 3;
 }
 
 function titleFromWatchQuery(query: string, slug: string): string {

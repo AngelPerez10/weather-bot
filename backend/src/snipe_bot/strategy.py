@@ -242,6 +242,19 @@ def _full_match_total_label(
     )
 
 
+def _is_non_regulation_period(period: str | None) -> bool:
+    key = _compact_market_text(period)
+    return key in {
+        "aet",
+        "et",
+        "extratime",
+        "overtime",
+        "penalties",
+        "penaltyshootout",
+        "shootout",
+    }
+
+
 def _is_goal_market(
     title: str,
     outcome: str,
@@ -260,6 +273,11 @@ def _is_goal_market(
     """
     text = f"{title} {outcome}".casefold()
     compact_outcome = _compact_market_text(outcome)
+    # Polymarket soccer totals settle on regulation time. A score change in
+    # extra time or a shootout cannot lock the full-match total, even when the
+    # provider's live scoreboard includes that goal in the displayed score.
+    if _is_non_regulation_period(period):
+        return False
     parsed_score = _score_pair(score)
     previous_pair = _score_pair(previous_score)
     total_goals = sum(parsed_score) if parsed_score else None
@@ -850,6 +868,8 @@ async def run_cycle(
             entry_block_reason = "partido no live"
         elif observed_goal and not confirmed_goal:
             entry_block_reason = "confirmando marcador"
+        elif observed_goal and _is_non_regulation_period(snapshot.period):
+            entry_block_reason = "gol fuera de tiempo reglamentario"
         elif published_goal_market_count == 0:
             entry_block_reason = "sin mercados de goles en Polymarket"
         elif not observed_goal:
@@ -1006,12 +1026,26 @@ async def run_cycle(
     clob_ws_hits = len(asks_by_token)
     missing_token_ids: list[str] = []
     if rest_ask_task is not None:
-        rest_asks = await rest_ask_task
-        for token_id, quote in rest_asks.items():
-            current = asks_by_token.get(token_id)
-            if current is None or current[0] in {None, 0.0}:
-                asks_by_token[token_id] = quote
-                missing_token_ids.append(token_id)
+        # A fresh websocket book is already the fastest executable view. Do
+        # not wait for the parallel REST fallback when every urgent token has
+        # a positive quote; cancelling it removes one CLOB RTT from fills.
+        ws_complete = bool(eligible_token_ids) and all(
+            token_id in asks_by_token
+            and asks_by_token[token_id][0] is not None
+            and float(asks_by_token[token_id][0] or 0.0) > 0.0
+            and float(asks_by_token[token_id][1] or 0.0) > 0.0
+            for token_id in eligible_token_ids
+        )
+        if ws_complete:
+            rest_ask_task.cancel()
+            await asyncio.gather(rest_ask_task, return_exceptions=True)
+        else:
+            rest_asks = await rest_ask_task
+            for token_id, quote in rest_asks.items():
+                current = asks_by_token.get(token_id)
+                if current is None or current[0] in {None, 0.0}:
+                    asks_by_token[token_id] = quote
+                    missing_token_ids.append(token_id)
     else:
         missing_token_ids = [token_id for token_id in eligible_token_ids if token_id not in asks_by_token]
         if missing_token_ids:
@@ -1126,7 +1160,7 @@ async def run_cycle(
             str(item["token_id"]): (float(item["ask"]), float(item["ask_size"]))
             for item in ready_entries
         }
-        if missing_entries:
+        if missing_entries and settings.sports_goal_ask_hunt_ms > 0:
             hunted = await _hunt_goal_asks(
                 client,
                 [str(item["token_id"]) for item in missing_entries],
