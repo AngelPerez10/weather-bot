@@ -1,0 +1,37 @@
+{
+  "hash": "9c040e97",
+  "configHash": "a4e9f211",
+  "lockfileHash": "82df3615",
+  "browserHash": "705fd25b",
+  "optimized": {
+    "react/jsx-dev-runtime": {
+      "src": "../../node_modules/.pnpm/react@19.2.8/node_modules/react/jsx-dev-runtime.js",
+      "file": "react_jsx-dev-runtime.js",
+      "fileHash": "50ce2b6f",
+      "needsInterop": true
+    },
+    "react": {
+      "src": "../../node_modules/.pnpm/react@19.2.8/node_modules/react/index.js",
+      "file": "react.js",
+      "fileHash": "17ed85ab",
+      "needsInterop": true
+    },
+    "react-dom/client": {
+      "src": "../../node_modules/.pnpm/react-dom@19.2.8_react@19.2.8/node_modules/react-dom/client.js",
+      "file": "react-dom_client.js",
+      "fileHash": "ed1f0d67",
+      "needsInterop": true
+    },
+    "lucide-react": {
+      "src": "../../node_modules/.pnpm/lucide-react@1.27.0_react@19.2.8/node_modules/lucide-react/dist/esm/lucide-react.mjs",
+      "file": "lucide-react.js",
+      "fileHash": "1342a77a",
+      "needsInterop": false
+    }
+  },
+  "chunks": {
+    "chunk-L3YA6F7N": {
+      "file": "chunk-L3YA6F7N.js"
+    }
+  }
+}

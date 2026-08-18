@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class StationType(StrEnum):
+    ICAO = "ICAO"
+    WMO = "WMO"
+    PWS = "PWS"
+    OTHER = "OTHER"
+    UNKNOWN = "UNKNOWN"
+
+
+class RoundingMethod(StrEnum):
+    NEAREST_INTEGER = "nearest_integer"
+    FLOOR = "floor"
+    CEILING = "ceiling"
+    REPORTED_INTEGER = "reported_integer"
+    UNKNOWN = "unknown"
+
+
+class TradeStatus(StrEnum):
+    NO_TRADE = "NO_TRADE"
+    RESEARCH_ONLY = "RESEARCH_ONLY"
+
+
+class Outcome(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    label: str
+    token_id: str
+
+
+class DiscoveredMarket(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    market_id: str
+    condition_id: str
+    event_id: str
+    event_slug: str = ""
+    slug: str
+    question: str
+    description: str
+    resolution_source: str | None
+    outcomes: tuple[Outcome, ...]
+    liquidity: Decimal | None = None
+    volume: Decimal | None = None
+    closes_at: datetime | None = None
+    restricted: bool
+    accepting_orders: bool
+    rule_hash: str
+    status: TradeStatus
+    no_trade_reasons: tuple[str, ...] = ()
+
+
+class ResolutionSpec(BaseModel):
+    """Validated interpretation of immutable market rules, never an assumption."""
+
+    model_config = ConfigDict(frozen=True)
+    market_id: str
+    city: str | None = None
+    station_name: str | None = None
+    station_id: str | None = None
+    station_type: StationType = StationType.UNKNOWN
+    resolution_source: str | None = None
+    timezone: str | None = None
+    local_date: date | None = None
+    unit: str | None = None
+    rounding_method: RoundingMethod = RoundingMethod.UNKNOWN
+    observation_window_start: datetime | None = None
+    observation_window_end: datetime | None = None
+    official_daily_report_required: bool = False
+    confidence: Decimal = Field(default=Decimal(0), ge=0, le=1)
+    ambiguities: tuple[str, ...] = ()
+    trade_allowed: bool = False
+    original_rules: str
+    rules_hash: str
+
+
+class Observation(BaseModel):
+    station_id: str
+    observed_at: datetime
+    received_at: datetime
+    temperature_original: Decimal
+    original_unit: str
+    temperature_celsius: Decimal
+    source: str
+    provider_received_at: datetime | None = None
+    report_type: str | None = None
+    raw_report: str | None = None
+    quality_flags: tuple[str, ...] = ()
+    corrected: bool = False
+
+
+class StationMetadata(BaseModel):
+    station_id: str
+    name: str
+    latitude: Decimal | None = None
+    longitude: Decimal | None = None
+    elevation_meters: Decimal | None = None
+    source: str | None = None
+
+
+class TemperatureDistribution(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    generated_at: datetime
+    station_id: str
+    probabilities: dict[int, Decimal]
+    probability_no_further_increase: Decimal
+    probability_increase_1_or_more: Decimal
+    probability_increase_2_or_more: Decimal
+    model_version: str
+    data_freshness_seconds: int
+    confidence: Decimal = Field(ge=0, le=1)
+
+    @model_validator(mode="after")
+    def validate_probability_mass(self) -> TemperatureDistribution:
+        if not self.probabilities or any(
+            probability < 0 for probability in self.probabilities.values()
+        ):
+            raise ValueError(
+                "Temperature probabilities must be non-negative and non-empty"
+            )
+        if abs(sum(self.probabilities.values(), Decimal(0)) - Decimal(1)) > Decimal(
+            "0.000001"
+        ):
+            raise ValueError("Temperature probabilities must sum to one")
+        return self

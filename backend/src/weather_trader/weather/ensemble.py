@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from statistics import median
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from weather_trader.domain.models import StationMetadata
+
+
+class EnsembleForecastError(RuntimeError):
+    """Raised when the ensemble cannot support an auditable forecast."""
+
+
+@dataclass(frozen=True)
+class EnsembleExtremeForecast:
+    station_id: str
+    local_date: date
+    generated_at: datetime
+    member_maxima_celsius: tuple[Decimal, ...]
+    member_minima_celsius: tuple[Decimal, ...]
+    model_count: int
+    bias_celsius: Decimal
+    bias_capped: bool = False
+    model_version: str = "open-meteo-icon-gefs-ecmwf-weathernext-v2"
+
+    @property
+    def member_count(self) -> int:
+        return min(len(self.member_maxima_celsius), len(self.member_minima_celsius))
+
+
+@dataclass(frozen=True)
+class EnsembleForecastRequest:
+    station: StationMetadata
+    timezone: str
+    target_date: date
+    now: datetime
+    observed_maximum_celsius: Decimal
+    observed_minimum_celsius: Decimal
+    latest_temperature_celsius: Decimal
+
+
+class OpenMeteoEnsembleProvider:
+    """Multi-model ensemble projected onto an exact ICAO station."""
+
+    _base_url = "https://ensemble-api.open-meteo.com"
+    _default_models = (
+        "icon_seamless,gfs025,ecmwf_ifs025,google_weathernext2_ensemble"
+    )
+    _max_request_attempts = 3
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None = None,
+        *,
+        max_bias_celsius: Decimal = Decimal("2.5"),
+        base_url: str | None = None,
+        api_key: str | None = None,
+        models: str | None = None,
+        daily_weighted_call_budget: int = 155_000,
+    ) -> None:
+        self._client = client or httpx.AsyncClient(
+            base_url=base_url or self._base_url,
+            headers={
+                "User-Agent": "weather-trader/0.1 contact=operations@example.invalid"
+            },
+            timeout=20,
+        )
+        self._owns_client = client is None
+        self._max_bias_celsius = max_bias_celsius
+        self._api_key = api_key
+        self._models = models or self._default_models
+        self._daily_weighted_call_budget = daily_weighted_call_budget
+        self._weighted_call_date = datetime.now(UTC).date()
+        self.weighted_calls_today = 0
+        self.last_error: str | None = None
+        # Cumulative provider telemetry.  Runtime snapshots deltas around every
+        # refresh so operators can distinguish raw HTTP traffic from Open-Meteo's
+        # weighted dashboard accounting without logging the API key.
+        self.request_attempt_count = 0
+        self.retry_count = 0
+        self.successful_response_count = 0
+        self.requested_model_locations = 0
+        self.station_parse_failure_count = 0
+        self.last_station_errors: dict[str, str] = {}
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def forecast_extremes(
+        self,
+        *,
+        station: StationMetadata,
+        timezone: str,
+        target_date: date,
+        now: datetime,
+        observed_maximum_celsius: Decimal,
+        observed_minimum_celsius: Decimal,
+        latest_temperature_celsius: Decimal,
+    ) -> EnsembleExtremeForecast:
+        request = EnsembleForecastRequest(
+            station=station,
+            timezone=timezone,
+            target_date=target_date,
+            now=now,
+            observed_maximum_celsius=observed_maximum_celsius,
+            observed_minimum_celsius=observed_minimum_celsius,
+            latest_temperature_celsius=latest_temperature_celsius,
+        )
+        forecasts = await self.forecast_extremes_batch((request,))
+        try:
+            return forecasts[station.station_id.upper()]
+        except KeyError as error:
+            raise EnsembleForecastError("ensemble_station_missing") from error
+
+    async def forecast_extremes_batch(
+        self, requests: Sequence[EnsembleForecastRequest]
+    ) -> dict[str, EnsembleExtremeForecast]:
+        """Fetch several station forecasts in one API request.
+
+        Open-Meteo accepts comma-separated coordinates and timezones. Batching
+        avoids the burst of one request per station that triggered public-endpoint
+        429 responses while preserving one independently bias-corrected result per
+        station.
+        """
+        if not requests:
+            return {}
+        if any(
+            item.station.latitude is None or item.station.longitude is None
+            for item in requests
+        ):
+            raise EnsembleForecastError("station_coordinates_unavailable")
+        params = {
+            "latitude": ",".join(str(item.station.latitude) for item in requests),
+            "longitude": ",".join(str(item.station.longitude) for item in requests),
+            "hourly": "temperature_2m",
+            "models": self._models,
+            "forecast_days": "1",
+            "timezone": ",".join(item.timezone for item in requests),
+            # Temperature markets resolve over land. This prevents coastal
+            # stations from being projected onto a nearby sea grid cell.
+            "cell_selection": "land",
+        }
+        elevations = [item.station.elevation_meters for item in requests]
+        if all(value is not None for value in elevations):
+            params["elevation"] = ",".join(str(value) for value in elevations)
+        payload = await self._request_payload(params)
+        payloads = payload if isinstance(payload, list) else [payload]
+        if len(payloads) != len(requests) or not all(
+            isinstance(item, dict) for item in payloads
+        ):
+            raise EnsembleForecastError("ensemble_batch_payload_invalid")
+        results: dict[str, EnsembleExtremeForecast] = {}
+        for request, item in zip(requests, payloads, strict=True):
+            station_id = request.station.station_id.upper()
+            try:
+                results[station_id] = self._parse(
+                    item,
+                    station_id=request.station.station_id,
+                    timezone=request.timezone,
+                    target_date=request.target_date,
+                    now=request.now,
+                    observed_maximum_celsius=request.observed_maximum_celsius,
+                    observed_minimum_celsius=request.observed_minimum_celsius,
+                    latest_temperature_celsius=request.latest_temperature_celsius,
+                )
+            except EnsembleForecastError as error:
+                # A bias or payload issue at one coordinate must not cause the
+                # other locations in the same paid request to be downloaded
+                # again. Keep the valid forecasts and audit the isolated miss.
+                self.station_parse_failure_count += 1
+                self.last_station_errors[station_id] = str(error)
+        return results
+
+    async def forecast_extremes_resilient(
+        self,
+        requests: Sequence[EnsembleForecastRequest],
+        *,
+        batch_size: int = 5,
+        max_concurrency: int = 2,
+    ) -> dict[str, EnsembleExtremeForecast]:
+        """Recover valid stations when one station invalidates a forecast batch.
+
+        Provider-wide HTTP failures retain the normal bounded retry behavior and
+        are not multiplied. Station-specific payload, bias or coordinate errors
+        split only the affected batch until the failing station is isolated.
+        """
+
+        if batch_size < 1 or max_concurrency < 1:
+            raise ValueError("batch_size and max_concurrency must be positive")
+        self.last_station_errors = {}
+        batches = [
+            list(requests[offset : offset + batch_size])
+            for offset in range(0, len(requests), batch_size)
+        ]
+        semaphore = asyncio.Semaphore(max_concurrency)
+
+        async def request_batch(
+            batch: list[EnsembleForecastRequest],
+        ) -> dict[str, EnsembleExtremeForecast]:
+            async with semaphore:
+                return await self.forecast_extremes_batch(batch)
+
+        async def recover_batch(
+            batch: list[EnsembleForecastRequest],
+        ) -> dict[str, EnsembleExtremeForecast]:
+            try:
+                return await request_batch(batch)
+            except EnsembleForecastError as error:
+                provider_failure = str(error).startswith(
+                    (
+                        "ensemble_http_",
+                        "ensemble_request_",
+                        "ensemble_response_",
+                        "ensemble_daily_",
+                    )
+                )
+                if provider_failure or len(batch) == 1:
+                    return {}
+                midpoint = len(batch) // 2
+                recovered = await asyncio.gather(
+                    recover_batch(batch[:midpoint]),
+                    recover_batch(batch[midpoint:]),
+                )
+                return {
+                    station_id: forecast
+                    for result in recovered
+                    for station_id, forecast in result.items()
+                }
+
+        recovered_batches = await asyncio.gather(
+            *(recover_batch(batch) for batch in batches)
+        )
+        return {
+            station_id: forecast
+            for result in recovered_batches
+            for station_id, forecast in result.items()
+        }
+
+    async def _request_payload(self, params: dict[str, str]) -> Any:
+        request_params = dict(params)
+        if self._api_key:
+            request_params["apikey"] = self._api_key
+        locations = max(1, len(str(params.get("latitude", "")).split(",")))
+        models = max(1, len(str(params.get("models", "")).split(",")))
+        response: httpx.Response | None = None
+        for attempt in range(self._max_request_attempts):
+            today = datetime.now(UTC).date()
+            if today != self._weighted_call_date:
+                self._weighted_call_date = today
+                self.weighted_calls_today = 0
+            weighted_calls = locations * models
+            if (
+                self.weighted_calls_today + weighted_calls
+                > self._daily_weighted_call_budget
+            ):
+                self.last_error = "ensemble_daily_budget_exhausted"
+                raise EnsembleForecastError(self.last_error)
+            self.weighted_calls_today += weighted_calls
+            self.request_attempt_count += 1
+            self.requested_model_locations += weighted_calls
+            try:
+                response = await self._client.get("/v1/ensemble", params=request_params)
+            except httpx.RequestError as error:
+                if attempt + 1 == self._max_request_attempts:
+                    self.last_error = "ensemble_request_failed"
+                    raise EnsembleForecastError("ensemble_request_failed") from error
+                self.retry_count += 1
+                await asyncio.sleep(2**attempt)
+                continue
+            if response.status_code not in {429, 500, 502, 503, 504}:
+                break
+            if attempt + 1 == self._max_request_attempts:
+                self.last_error = f"ensemble_http_{response.status_code}"
+                raise EnsembleForecastError(self.last_error)
+            self.retry_count += 1
+            retry_after = response.headers.get("retry-after")
+            try:
+                delay = min(10.0, max(1.0, float(retry_after or 0)))
+            except ValueError:
+                delay = float(2**attempt)
+            await asyncio.sleep(delay)
+        if response is None:
+            self.last_error = "ensemble_response_missing"
+            raise EnsembleForecastError("ensemble_response_missing")
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            self.last_error = f"ensemble_http_{error.response.status_code}"
+            raise EnsembleForecastError(self.last_error) from error
+        try:
+            payload = response.json()
+        except ValueError as error:
+            self.last_error = "ensemble_response_invalid"
+            raise EnsembleForecastError(self.last_error) from error
+        self.successful_response_count += 1
+        self.last_error = None
+        return payload
+
+    def _parse(
+        self,
+        payload: dict[str, Any],
+        *,
+        station_id: str,
+        timezone: str,
+        target_date: date,
+        now: datetime,
+        observed_maximum_celsius: Decimal,
+        observed_minimum_celsius: Decimal,
+        latest_temperature_celsius: Decimal,
+    ) -> EnsembleExtremeForecast:
+        hourly = payload.get("hourly")
+        if not isinstance(hourly, dict) or not isinstance(hourly.get("time"), list):
+            raise EnsembleForecastError("ensemble_hourly_missing")
+        times = [datetime.fromisoformat(str(value)) for value in hourly["time"]]
+        local_now = now.astimezone(ZoneInfo(timezone)).replace(tzinfo=None)
+        current_hour = local_now.replace(minute=0, second=0, microsecond=0)
+        relevant_indices = [
+            index
+            for index, value in enumerate(times)
+            if value.date() == target_date and value >= current_hour
+        ]
+        if not relevant_indices:
+            raise EnsembleForecastError("ensemble_no_remaining_hours")
+
+        member_keys = sorted(
+            key
+            for key, values in hourly.items()
+            if key.startswith("temperature_2m_member") and isinstance(values, list)
+        )
+        if not member_keys:
+            raise EnsembleForecastError("ensemble_members_missing")
+        model_count = len({self._model_family(key) for key in member_keys})
+
+        current_index = relevant_indices[0]
+        current_values = [
+            Decimal(str(hourly[key][current_index]))
+            for key in member_keys
+            if current_index < len(hourly[key])
+            and hourly[key][current_index] is not None
+        ]
+        if not current_values:
+            raise EnsembleForecastError("ensemble_current_values_missing")
+        raw_bias = latest_temperature_celsius - Decimal(str(median(current_values)))
+        bias_capped = abs(raw_bias) > self._max_bias_celsius
+        bias = max(
+            -self._max_bias_celsius,
+            min(self._max_bias_celsius, raw_bias),
+        )
+
+        maxima: list[Decimal] = []
+        minima: list[Decimal] = []
+        for key in member_keys:
+            values = hourly[key]
+            projected = [
+                Decimal(str(values[index])) + bias
+                for index in relevant_indices
+                if index < len(values) and values[index] is not None
+            ]
+            if not projected:
+                continue
+            maxima.append(max(observed_maximum_celsius, max(projected)))
+            minima.append(min(observed_minimum_celsius, min(projected)))
+        if not maxima or len(maxima) != len(minima):
+            raise EnsembleForecastError("ensemble_extremes_missing")
+        return EnsembleExtremeForecast(
+            station_id=station_id.upper(),
+            local_date=target_date,
+            generated_at=datetime.now(UTC),
+            member_maxima_celsius=tuple(maxima),
+            member_minima_celsius=tuple(minima),
+            model_count=model_count,
+            bias_celsius=bias,
+            bias_capped=bias_capped,
+        )
+
+    @staticmethod
+    def _model_family(key: str) -> str:
+        if "icon_" in key:
+            return "icon"
+        if "ncep_gefs" in key:
+            return "gefs"
+        if "ecmwf_ifs" in key:
+            return "ecmwf"
+        if "google_weathernext" in key:
+            return "weathernext"
+        return key.rsplit("_", 1)[-1]

@@ -1,27 +1,45 @@
 [project]
-name = "snipe-bot"
+name = "weather-trader"
 version = "0.1.0"
-requires-python = ">=3.11"
+description = "Auditable paper/shadow trader for Polymarket daily-temperature markets."
+requires-python = ">=3.12"
 dependencies = [
-  "fastapi>=0.115.0",
-  "uvicorn[standard]>=0.32.0",
-  "httpx>=0.27.0",
-  "pydantic-settings>=2.6.0",
-  "websockets>=14.0",
-  "tzdata>=2024.1",
-  "asyncpg>=0.30.0",
+  "fastapi>=0.115,<1",
+  "uvicorn[standard]>=0.32,<1",
+  "httpx>=0.27,<1",
+  "pydantic>=2.9,<3",
+  "pydantic-settings>=2.6,<3",
+  "SQLAlchemy>=2.0,<3",
+  "asyncpg>=0.30,<1",
+  "alembic>=1.14,<2",
+  "redis>=5.2,<6",
+  "prometheus-client>=0.21,<1",
+  "websockets>=14,<17",
+  "tzdata>=2024.2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
+dev = ["aiosqlite>=0.20", "black>=24,<27", "pytest>=8.3", "pytest-asyncio>=0.24", "ruff>=0.8,<1", "mypy>=1.13,<2"]
+
+[project.scripts]
+weather-trader = "weather_trader.__main__:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.26"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/snipe_bot"]
+packages = ["src/weather_trader"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["weather_trader"]

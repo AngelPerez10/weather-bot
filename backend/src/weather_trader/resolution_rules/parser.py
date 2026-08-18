@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Iterable
+from datetime import UTC, date, datetime, time
+from decimal import Decimal
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+from weather_trader.domain.models import ResolutionSpec, RoundingMethod, StationType
+
+CITY_TIMEZONES = {
+    "amsterdam": "Europe/Amsterdam",
+    "ankara": "Europe/Istanbul",
+    "atlanta": "America/New_York",
+    "austin": "America/Chicago",
+    "beijing": "Asia/Shanghai",
+    "buenos aires": "America/Argentina/Buenos_Aires",
+    "busan": "Asia/Seoul",
+    "cape town": "Africa/Johannesburg",
+    "chengdu": "Asia/Shanghai",
+    "chongqing": "Asia/Shanghai",
+    "hong kong": "Asia/Hong_Kong",
+    "shanghai": "Asia/Shanghai",
+    "new york": "America/New_York",
+    "chicago": "America/Chicago",
+    "miami": "America/New_York",
+    "dallas": "America/Chicago",
+    "denver": "America/Denver",
+    "helsinki": "Europe/Helsinki",
+    "houston": "America/Chicago",
+    "istanbul": "Europe/Istanbul",
+    "guangzhou": "Asia/Shanghai",
+    "jinan": "Asia/Shanghai",
+    "jeddah": "Asia/Riyadh",
+    "karachi": "Asia/Karachi",
+    "kuala lumpur": "Asia/Kuala_Lumpur",
+    "los angeles": "America/Los_Angeles",
+    "lucknow": "Asia/Kolkata",
+    "madrid": "Europe/Madrid",
+    "manila": "Asia/Manila",
+    "mexico city": "America/Mexico_City",
+    "milan": "Europe/Rome",
+    "moscow": "Europe/Moscow",
+    "munich": "Europe/Berlin",
+    "new york city": "America/New_York",
+    "panama city": "America/Panama",
+    "paris": "Europe/Paris",
+    "qingdao": "Asia/Shanghai",
+    "san francisco": "America/Los_Angeles",
+    "sao paulo": "America/Sao_Paulo",
+    "seattle": "America/Los_Angeles",
+    "seoul (incheon)": "Asia/Seoul",
+    "shenzhen": "Asia/Shanghai",
+    "singapore": "Asia/Singapore",
+    "taipei": "Asia/Taipei",
+    "tel aviv": "Asia/Jerusalem",
+    "tokyo": "Asia/Tokyo",
+    "toronto": "America/Toronto",
+    "warsaw": "Europe/Warsaw",
+    "wellington": "Pacific/Auckland",
+    "wuhan": "Asia/Shanghai",
+    "zhengzhou": "Asia/Shanghai",
+}
+
+
+class ResolutionRulesParser:
+    """A deterministic, fail-closed parser. LLM extraction may be added only upstream."""
+
+    _city = re.compile(
+        r"(?:highest|lowest|maximum|minimum) temperature (?:in|at) "
+        r"([A-Za-z .()'-]+?)(?:\s+be|\s+on|\s+for|\?|$)",
+        re.IGNORECASE,
+    )
+    _date = re.compile(
+        r"\b(?:on|for)\s+([A-Z][a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(20\d{2}))?",
+        re.IGNORECASE,
+    )
+    _icao = re.compile(r"\b([A-Z]{4})\b")
+
+    def __init__(self, allowed_source_hosts: Iterable[str] = ()) -> None:
+        self._allowed_source_hosts = frozenset(
+            host.lower() for host in allowed_source_hosts
+        )
+
+    def parse(
+        self,
+        *,
+        market_id: str,
+        question: str,
+        rules: str,
+        resolution_source: str | None,
+        primary_source_accessible: bool = False,
+    ) -> ResolutionSpec:
+        normalized = " ".join(rules.split())
+        source = resolution_source or self._source_from_rules(rules)
+        city = self._extract_city(question)
+        local_date = self._extract_date(question)
+        station_name, station_id, station_type = self._extract_station(normalized)
+        timezone = CITY_TIMEZONES.get((city or "").lower())
+        unit = self._unit(normalized)
+        rounding = self._rounding(normalized)
+        ambiguities: list[str] = []
+        if not source:
+            ambiguities.append("resolution_source_missing")
+        elif (
+            self._allowed_source_hosts
+            and (urlparse(source).hostname or "").lower()
+            not in self._allowed_source_hosts
+        ):
+            ambiguities.append("resolution_source_host_not_allowed")
+        elif not primary_source_accessible:
+            # Discovery is intentionally offline with respect to resolution pages. A later
+            # provider-health check must attest that the exact source was reachable.
+            ambiguities.append("primary_source_unverified")
+        if not station_id:
+            ambiguities.append("station_id_unknown")
+        if not timezone:
+            ambiguities.append("timezone_ambiguous")
+        if not local_date:
+            ambiguities.append("local_date_unknown")
+        if unit is None:
+            ambiguities.append("temperature_unit_unknown")
+        if rounding is RoundingMethod.UNKNOWN:
+            ambiguities.append("rounding_method_unknown")
+        if not city:
+            ambiguities.append("city_unknown")
+
+        start, end = self._observation_window(local_date, timezone)
+        confidence = Decimal("1.00") if not ambiguities else Decimal("0.00")
+        rules_hash = hashlib.sha256(rules.encode("utf-8")).hexdigest()
+        return ResolutionSpec(
+            market_id=market_id,
+            city=city,
+            station_name=station_name,
+            station_id=station_id,
+            station_type=station_type,
+            resolution_source=source,
+            timezone=timezone,
+            local_date=local_date,
+            unit=unit,
+            rounding_method=rounding,
+            observation_window_start=start,
+            observation_window_end=end,
+            official_daily_report_required="daily extract" in normalized.lower()
+            or "daily observations" in normalized.lower(),
+            confidence=confidence,
+            ambiguities=tuple(ambiguities),
+            trade_allowed=confidence >= Decimal("0.98"),
+            original_rules=rules,
+            rules_hash=rules_hash,
+        )
+
+    def _extract_city(self, question: str) -> str | None:
+        match = self._city.search(question)
+        return match.group(1).strip() if match else None
+
+    def _extract_date(self, question: str) -> date | None:
+        match = self._date.search(question)
+        if not match:
+            return None
+        month, day, year = match.groups()
+        try:
+            parsed = datetime.strptime(
+                f"{month} {day} {year or datetime.now(UTC).year}", "%B %d %Y"
+            ).replace(tzinfo=UTC)
+            return parsed.date()
+        except ValueError:
+            return None
+
+    def _extract_station(
+        self, rules: str
+    ) -> tuple[str | None, str | None, StationType]:
+        # Rules often mention the provider before the actual station, for
+        # example ``NOAA ... ?site=LLBG``. Looking at only the first four-letter
+        # token discarded the real ICAO code for every such market.
+        reserved = {"NOAA", "METAR", "WMOA"}
+        icao = next(
+            (
+                candidate
+                for candidate in self._icao.findall(rules)
+                if candidate not in reserved
+            ),
+            None,
+        )
+        if icao:
+            return None, icao, StationType.ICAO
+        airport = re.search(
+            r"(?:at the |the )?([A-Za-z .'-]+ Airport Station)", rules, re.IGNORECASE
+        )
+        return (
+            (airport.group(1), None, StationType.UNKNOWN)
+            if airport
+            else (None, None, StationType.UNKNOWN)
+        )
+
+    def _source_from_rules(self, rules: str) -> str | None:
+        url = re.search(r"https?://[^\s)]+", rules)
+        return url.group(0).rstrip(".,") if url else None
+
+    def _unit(self, rules: str) -> str | None:
+        lower = rules.lower()
+        if "degrees celsius" in lower or "°c" in lower:
+            return "C"
+        if "degrees fahrenheit" in lower or "°f" in lower:
+            return "F"
+        return None
+
+    def _rounding(self, rules: str) -> RoundingMethod:
+        lower = rules.lower()
+        if "whole degrees" in lower or "whole degree" in lower:
+            return RoundingMethod.REPORTED_INTEGER
+        if "rounded to the nearest" in lower:
+            return RoundingMethod.NEAREST_INTEGER
+        if "rounded down" in lower or "floor" in lower:
+            return RoundingMethod.FLOOR
+        if "rounded up" in lower or "ceiling" in lower:
+            return RoundingMethod.CEILING
+        return RoundingMethod.UNKNOWN
+
+    def _observation_window(
+        self, local_date: date | None, timezone: str | None
+    ) -> tuple[datetime | None, datetime | None]:
+        if not local_date or not timezone:
+            return None, None
+        tz = ZoneInfo(timezone)
+        start = datetime.combine(local_date, time.min, tz)
+        end = datetime.combine(local_date, time.max, tz)
+        return start, end

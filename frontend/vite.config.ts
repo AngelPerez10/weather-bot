@@ -11,12 +11,19 @@ export default defineConfig({
     },
   },
   server: {
-    port: Number(process.env.SNIPE_UI_PORT || 5173),
+    port: Number(process.env.WEATHER_UI_PORT || 5173),
     strictPort: true,
     proxy: {
-      "/api": {
-        // Local tunnel default 8787; override with SNIPE_API_PROXY when that port is taken.
-        target: process.env.SNIPE_API_PROXY || "http://127.0.0.1:8787",
+      "/healthz": {
+        target: process.env.WEATHER_API_PROXY || "http://127.0.0.1:8080",
+        changeOrigin: true,
+      },
+      "/v1": {
+        target: process.env.WEATHER_API_PROXY || "http://127.0.0.1:8080",
+        changeOrigin: true,
+      },
+      "/metrics": {
+        target: process.env.WEATHER_API_PROXY || "http://127.0.0.1:8080",
         changeOrigin: true,
       },
     },

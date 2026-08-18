@@ -1,0 +1,173 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import httpx
+
+from weather_trader.domain.models import Observation, StationMetadata
+from weather_trader.weather import AviationWeatherProvider, ObservationReconciler
+
+
+async def test_noaa_provider_preserves_raw_metar_and_provider_timestamps() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/data/metar"
+        assert request.url.params["ids"] == "KJFK"
+        return httpx.Response(
+            200,
+            json={
+                "value": [
+                    {
+                        "icaoId": "KJFK",
+                        "reportTime": "2026-08-07T17:00:00Z",
+                        "receiptTime": "2026-08-07T17:01:00Z",
+                        "temp": 32.2,
+                        "metarType": "METAR",
+                        "rawOb": "METAR KJFK 071700Z 21010KT",
+                        "qcField": 0,
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://test"
+    ) as client:
+        observation = await AviationWeatherProvider(client).latest_observation("kjfk")
+    assert observation.temperature_celsius == Decimal("32.2")
+    assert observation.observed_at == datetime(2026, 8, 7, 17, tzinfo=UTC)
+    assert observation.provider_received_at == datetime(2026, 8, 7, 17, 1, tzinfo=UTC)
+    assert observation.raw_report == "METAR KJFK 071700Z 21010KT"
+
+
+def test_noaa_provider_chunks_and_retries_transient_failures() -> None:
+    calls: list[str] = []
+    station_ids = [
+        f"K{chr(65 + index)}{chr(75 + index)}{chr(80 + index)}" for index in range(10)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ids = request.url.params["ids"]
+        calls.append(ids)
+        if len(calls) == 1:
+            return httpx.Response(502)
+        records = [
+            {
+                "icaoId": station_id,
+                "reportTime": "2026-08-07T17:00:00Z",
+                "temp": 20,
+            }
+            for station_id in ids.split(",")
+        ]
+        return httpx.Response(200, json={"value": records})
+
+    async def run() -> list[Observation]:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://test"
+        ) as client:
+            return await AviationWeatherProvider(client).observations_for_stations(
+                station_ids, hours=48
+            )
+
+    observations = asyncio.run(run())
+
+    assert len(observations) == len(station_ids)
+    assert len(calls) >= 3
+    assert all(len(ids.split(",")) <= 8 for ids in calls)
+
+
+def test_noaa_provider_splits_persistently_failing_station_chunk() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ids = request.url.params["ids"]
+        calls.append(ids)
+        station_ids = ids.split(",")
+        if "KBAD" in station_ids:
+            return httpx.Response(502)
+        return httpx.Response(
+            200,
+            json={
+                "value": [
+                    {
+                        "icaoId": station_id,
+                        "reportTime": "2026-08-07T17:00:00Z",
+                        "temp": 20,
+                    }
+                    for station_id in station_ids
+                ]
+            },
+        )
+
+    async def run() -> list[Observation]:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://test"
+        ) as client:
+            return await AviationWeatherProvider(client).observations_for_stations(
+                ["KAAA", "KBAD", "KCCC"], hours=48
+            )
+
+    observations = asyncio.run(run())
+
+    assert {item.station_id for item in observations} == {"KAAA", "KCCC"}
+    assert any(ids == "KBAD" for ids in calls)
+
+
+def test_noaa_provider_batches_station_metadata() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/data/stationinfo"
+        ids = request.url.params["ids"]
+        calls.append(ids)
+        return httpx.Response(
+            200,
+            json=[
+                {"icaoId": station_id, "lat": 10, "lon": 20, "elev": 30}
+                for station_id in ids.split(",")
+            ],
+        )
+
+    async def run() -> dict[str, StationMetadata]:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://test"
+        ) as client:
+            return await AviationWeatherProvider(client).station_metadata_for_stations(
+                ["LLBG", "LTFM", "UUWW"]
+            )
+
+    metadata = asyncio.run(run())
+
+    assert set(metadata) == {"LLBG", "LTFM", "UUWW"}
+    assert len(calls) == 1
+
+
+def test_reconciler_marks_stale_corrections_and_improbable_jumps() -> None:
+    start = datetime(2026, 8, 7, 12, tzinfo=UTC)
+    base = Observation(
+        station_id="KJFK",
+        observed_at=start,
+        received_at=start,
+        temperature_original=Decimal(20),
+        original_unit="C",
+        temperature_celsius=Decimal(20),
+        source="test",
+    )
+    correction = base.model_copy(
+        update={
+            "temperature_celsius": Decimal(21),
+            "received_at": start + timedelta(minutes=1),
+        }
+    )
+    stale_jump = base.model_copy(
+        update={
+            "observed_at": start + timedelta(minutes=2),
+            "received_at": start + timedelta(minutes=30),
+            "temperature_celsius": Decimal(30),
+        }
+    )
+    result = ObservationReconciler().reconcile([base, correction, stale_jump])
+    assert "correction" in result.observations[1].quality_flags
+    assert result.observations[1].corrected is True
+    assert {"stale", "physically_improbable_jump"} <= set(
+        result.observations[2].quality_flags
+    )

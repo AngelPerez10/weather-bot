@@ -1,4 +1,4 @@
-import type { DailyPnlHistory, PnlCurvePoint } from "@/lib/types";
+import type { DailyPnlHistory, DailyPnlTimestamps, PnlCurvePoint } from "@/lib/types";
 
 export type PnlRange = "1D" | "1S" | "1M" | "1A" | "YTD" | "TODO";
 
@@ -243,3 +243,48 @@ export function buildMonthCells(year: number, monthIndex: number) {
 }
 
 export { toIso, startOfDay };
+
+/** Build calendar + equity-curve inputs from closed paper trades. */
+export function buildPnlFromTrades(trades: {
+  pnl: string | number;
+  closed_at: string;
+  outcome?: string;
+  market_id?: string;
+}[]): {
+  daily: DailyPnlHistory;
+  at: DailyPnlTimestamps;
+  lastTs: number;
+  curve: PnlCurvePoint[];
+} {
+  const sorted = [...trades].sort(
+    (a, b) => new Date(a.closed_at).getTime() - new Date(b.closed_at).getTime(),
+  );
+
+  const daily: DailyPnlHistory = {};
+  const at: DailyPnlTimestamps = {};
+  const curve: PnlCurvePoint[] = [];
+  let cumulative = 0;
+  let lastTs = 0;
+
+  for (const trade of sorted) {
+    const closed = new Date(trade.closed_at);
+    if (Number.isNaN(closed.getTime())) continue;
+    const ts = Math.floor(closed.getTime() / 1000);
+    const day = toIso(closed);
+    const pnl = Number(trade.pnl) || 0;
+    cumulative += pnl;
+    daily[day] = (daily[day] ?? 0) + pnl;
+    at[day] = ts;
+    lastTs = ts;
+    curve.push({
+      ts,
+      pnl,
+      cumulative,
+      day,
+      outcome: trade.outcome,
+      market_id: trade.market_id,
+    });
+  }
+
+  return { daily, at, lastTs, curve };
+}

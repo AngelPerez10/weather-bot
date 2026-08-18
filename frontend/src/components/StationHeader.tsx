@@ -1,38 +1,23 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { BotState } from "@/lib/types";
+import type { HealthResponse } from "@/lib/types";
 import {
   Activity,
-  Crosshair,
-  Moon,
-  Pause,
-  FlaskConical,
-  Ban,
   Clock3,
-  WifiOff,
+  CloudSun,
+  FlaskConical,
+  Moon,
   Sun,
+  WifiOff,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
-function formatClock(d: Date) {
-  return d.toLocaleTimeString("es-MX", {
+function formatClock(date: Date) {
+  return date.toLocaleTimeString("es-MX", {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
     hour12: true,
   });
-}
-
-function statusMeta(status: string, offline: boolean) {
-  if (offline) {
-    return { title: "Sin conexión", hint: "El servidor no responde", icon: WifiOff };
-  }
-  if (status === "running") {
-    return { title: "Activo", hint: "El bot está trabajando", icon: Activity };
-  }
-  if (status === "paused") {
-    return { title: "Pausado", hint: "No abre operaciones nuevas", icon: Pause };
-  }
-  return { title: "Detenido", hint: "El bot no está en marcha", icon: Ban };
 }
 
 function MetaItem({
@@ -61,85 +46,53 @@ function MetaItem({
 }
 
 export function StationHeader({
-  state,
+  health,
   offline,
   theme,
   onToggleTheme,
 }: {
-  state: BotState | null;
+  health: HealthResponse | null;
   offline: boolean;
   theme: "light" | "dark";
   onToggleTheme: () => void;
 }) {
   const [now, setNow] = useState(() => formatClock(new Date()));
   useEffect(() => {
-    const id = window.setInterval(() => setNow(formatClock(new Date())), 1000);
-    return () => window.clearInterval(id);
+    const timer = window.setInterval(() => setNow(formatClock(new Date())), 1_000);
+    return () => window.clearInterval(timer);
   }, []);
 
-  const status = offline ? "offline" : (state?.status ?? "stopped");
-  const live = status === "running" && !offline;
-  const label = statusMeta(status, offline);
-  const mode = state?.mode === "real" ? "Dinero real" : "Práctica";
+  const discovery = health?.discovery.status ?? "not_started";
+  const live = !offline && discovery === "ok";
+  const statusTitle = offline
+    ? "Sin conexión"
+    : discovery === "ok"
+      ? "Activo"
+      : discovery === "degraded"
+        ? "Degradado"
+        : "Iniciando";
+  const statusHint = live
+    ? "El bot está trabajando"
+    : offline
+      ? "El servidor no responde"
+      : "Preparando el catálogo climático";
+  const StatusIcon = offline ? WifiOff : Activity;
 
   return (
     <header className="relative z-10 min-w-0 border-b border-ink/15 pb-5 motion-safe:animate-rise sm:pb-6 dark:border-white/12">
       <div className="flex min-w-0 flex-col gap-5 sm:gap-6 lg:flex-row lg:items-end lg:justify-between lg:gap-10">
         <div className="min-w-0">
           <p className="label-mono mb-2 flex min-w-0 flex-wrap items-center gap-2 icon-accent">
-            <Crosshair size={14} strokeWidth={1.5} className="shrink-0" aria-hidden />
-            <span className="min-w-0">Mesa de fútbol en vivo · paper</span>
+            <CloudSun size={14} strokeWidth={1.5} className="shrink-0" aria-hidden />
+            <span className="min-w-0">Mercados de temperatura · paper/shadow</span>
           </p>
           <h1 className="font-display text-[clamp(1.4rem,6vw,2.75rem)] text-edge dark:text-edge-dark">
-            SNIPE
+            WEATHER
           </h1>
           <p className="plain mt-3 m-0 max-w-xl text-pretty">
-            Vigila únicamente tus partidos, reacciona a goles confirmados y compra líneas ya garantizadas; aguanta hasta el
-            redeem y mide el resultado en práctica.
+            Simulación auditable con clima y libro reales, órdenes maker, banca y P&amp;L.
+            Sin firma ni envío de órdenes reales.
           </p>
-          {state?.sports_external?.enabled ? (
-            <div className="mt-2 space-y-1">
-              <p
-                className="meta m-0"
-                title={[
-                  "Sportradar Push",
-                  state.sports_external.deferred_until_start
-                    ? "diferido hasta el inicio"
-                    : state.sports_external.push_connected
-                      ? "conectado"
-                      : "sin conexión",
-                  state.sports_external.score_fallback_enabled
-                    ? `respaldo ${state.sports_external.score_fallback_http_status === 200 ? "activo" : "esperando"}`
-                    : null,
-                  state.sports_external.last_goal_home && state.sports_external.last_goal_away
-                    ? `último ${state.sports_external.last_goal_home} ${state.sports_external.last_goal_score ?? ""} ${state.sports_external.last_goal_away}`
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              >
-                Marcadores ·{" "}
-                <span
-                  className={
-                    state.sports_external.deferred_until_start
-                      ? "text-muted dark:text-muted-inv"
-                      : state.sports_external.push_connected ||
-                          state.sports_external.score_fallback_http_status === 200
-                        ? "text-edge dark:text-edge-dark"
-                        : "text-warm dark:text-warm-dark"
-                  }
-                >
-                  {state.sports_external.deferred_until_start
-                    ? "en espera"
-                    : state.sports_external.push_connected
-                      ? "OK"
-                      : state.sports_external.score_fallback_http_status === 200
-                        ? "respaldo OK"
-                        : "sin feed"}
-                </span>
-              </p>
-            </div>
-          ) : null}
         </div>
 
         <div
@@ -148,25 +101,23 @@ export function StationHeader({
           aria-label="Estado del desk"
         >
           <MetaItem icon={FlaskConical} label="Modo">
-            <p className="m-0 text-base font-semibold">{mode}</p>
+            <p className="m-0 text-base font-semibold">Paper / shadow</p>
           </MetaItem>
 
-          <MetaItem icon={label.icon} label="Estado">
+          <MetaItem icon={StatusIcon} label="Estado">
             <p className="m-0 flex items-center gap-2 text-base font-semibold">
               <span
                 className={`inline-block h-2 w-2 rounded-full ${
                   live
                     ? "bg-edge motion-safe:animate-live dark:bg-edge-dark"
-                    : offline
-                      ? "bg-warm dark:bg-warm-dark"
-                      : "bg-muted"
+                    : "bg-warm dark:bg-warm-dark"
                 }`}
                 aria-hidden
               />
-              {label.title}
+              {statusTitle}
             </p>
             <p className="m-0 mt-0.5 text-base leading-snug text-muted dark:text-muted-inv">
-              {label.hint}
+              {statusHint}
             </p>
           </MetaItem>
 

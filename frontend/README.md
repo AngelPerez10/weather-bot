@@ -1,41 +1,41 @@
-# Certainty Snipe Dashboard
+# Weather Trader Dashboard
 
-Vite + React + Tailwind monitor for the Polymarket Certainty Snipe paper bot.
-Polls the FastAPI backend every second and exposes paper start/pause controls.
+Panel Vite + React para consultar el servicio `weather-trader` del VPS. Es un
+panel paper/shadow: muestra la banca simulada, órdenes, posiciones y cierres sin
+contener credenciales ni controles de dinero real.
 
 ## Desarrollo conectado al VPS
 
-Usa únicamente `pnpm`. Primero abre un túnel SSH al backend remoto:
+Terminal 1 — deja abierto el túnel SSH:
 
 ```powershell
-ssh -i "$env:USERPROFILE\.ssh\quantvps_polymarket" `
-  -N -L 8787:127.0.0.1:8787 `
-  root@85.137.171.163
+$sshKey = "$env:USERPROFILE\.ssh\quantvps_polymarket"
+ssh -i $sshKey -N -L 8080:127.0.0.1:8080 root@85.137.171.163
 ```
 
-En otra terminal ejecuta el panel:
+Terminal 2 — instala y ejecuta el panel:
 
-## Dev
-
-```bash
-# Terminal 1 — backend
-cd backend
-venv\Scripts\activate
-python -m snipe_bot
-
-# Terminal 2 — frontend
-cd frontend
-pnpm install
-pnpm run dev -- --host 127.0.0.1
+```powershell
+cd C:\Users\angee\Documents\GitHub\Weather-bot\frontend
+corepack pnpm install
+corepack pnpm exec vite --host 127.0.0.1
 ```
 
-Open http://localhost:5173
+Abra [http://127.0.0.1:5173](http://127.0.0.1:5173). Vite envía
+`/healthz`, `/v1` y `/metrics` a `http://127.0.0.1:8080`, que corresponde
+al túnel del VPS.
 
-Vite proxies `/api` → `http://127.0.0.1:8787`. Optional override: `VITE_API_URL` in `.env`.
+Para usar otro puerto local para el túnel:
 
-## Build
+```powershell
+ssh -i $sshKey -N -L 18080:127.0.0.1:8080 root@85.137.171.163
+$env:WEATHER_API_PROXY = "http://127.0.0.1:18080"
+corepack pnpm exec vite --host 127.0.0.1
+```
 
-```bash
-pnpm run typecheck
-pnpm run build
+## Validación
+
+```powershell
+corepack pnpm typecheck
+corepack pnpm build
 ```

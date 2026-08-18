@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { BotState } from "@/lib/types";
+import type { PaperAccount } from "@/lib/types";
 import {
   Landmark,
   Scale,
@@ -10,20 +10,37 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { IconBadge } from "@/components/IconBadge";
 
-export function PnlStrip({ state }: { state: BotState | null }) {
+function formatUsd(n: number, decimals = 2): string {
+  return `$${n.toFixed(decimals)}`;
+}
+
+function signedUsd(n: number): string {
+  const sign = n >= 0 ? "+" : "";
+  return `${sign}$${n.toFixed(2)}`;
+}
+
+export function PnlStrip({ account }: { account: PaperAccount | null }) {
+  const equity = Number(account?.equity ?? 0);
+  const bank = Number(account?.starting_bankroll ?? equity) + Number(account?.realized_pnl ?? 0);
+  const deployed = Number(account?.deployed ?? 0);
+  const reserved = Number(account?.reserved_for_orders ?? 0);
+  const realized = Number(account?.realized_pnl ?? 0);
+  const unrealized = Number(account?.unrealized_pnl ?? 0);
+  const net = realized + unrealized;
+  const wins = account?.wins ?? 0;
+  const losses = account?.losses ?? 0;
+  const closed = wins + losses;
+  const openPositions = account?.open_positions ?? 0;
+  const winRate = closed > 0 ? wins / closed : 0;
+
   const pnlTone =
-    state && state.net_pnl > 0
+    account && net > 0
       ? "text-edge dark:text-edge-dark"
-      : state && state.net_pnl < 0
+      : account && net < 0
         ? "text-warm dark:text-warm-dark"
         : "";
 
-  const PnlIcon: LucideIcon =
-    state && state.net_pnl < 0 ? TrendingDown : TrendingUp;
-
-  const wins = state?.wins ?? 0;
-  const losses = state?.losses ?? 0;
-  const closed = wins + losses;
+  const PnlIcon: LucideIcon = account && net < 0 ? TrendingDown : TrendingUp;
 
   const cells: {
     label: string;
@@ -34,40 +51,36 @@ export function PnlStrip({ state }: { state: BotState | null }) {
   }[] = [
     {
       label: "Banca",
-      hint: state
-        ? `Dinero total del ejercicio $${state.equity.toFixed(2)}`
+      hint: account
+        ? `Dinero total del ejercicio ${formatUsd(equity)}`
         : "Dinero total del ejercicio",
-      value: state ? `$${state.bank_usd.toFixed(0)}` : "—",
+      value: account ? formatUsd(Number.isFinite(bank) ? bank : equity, 0) : "—",
       icon: Landmark,
     },
     {
       label: "En juego",
-      hint: state
-        ? `Límite dinámico $${state.effective_deploy_limit_usd.toFixed(2)}`
+      hint: account
+        ? `Límite dinámico ${formatUsd(Number(account.deploy_limit))}`
         : "Dinero en posiciones abiertas",
-      value: state
-        ? `$${(state.deployed_usd + state.reserved_usd).toFixed(2)}`
-        : "—",
+      value: account ? formatUsd(deployed + reserved) : "—",
       icon: Wallet,
     },
     {
       label: "Ganado / perdido",
-      hint: state
-        ? `Cerrado ${state.realized_pnl >= 0 ? "+" : ""}$${state.realized_pnl.toFixed(2)} · abierto ${state.unrealized_pnl >= 0 ? "+" : ""}$${state.unrealized_pnl.toFixed(2)}`
+      hint: account
+        ? `Cerrado ${signedUsd(realized)} · abierto ${signedUsd(unrealized)}`
         : "Resultado neto de toda la cartera",
-      value: state
-        ? `${state.net_pnl >= 0 ? "+" : ""}$${state.net_pnl.toFixed(2)}`
-        : "—",
+      value: account ? signedUsd(net) : "—",
       icon: PnlIcon,
       tone: pnlTone,
     },
     {
       label: "Cierres",
       hint:
-        closed > 0 && state
-          ? `${(state.win_rate * 100).toFixed(0)}% positivos · no incluye ${state.open_positions} abiertas`
+        closed > 0 && account
+          ? `${(winRate * 100).toFixed(0)}% positivos · no incluye ${openPositions} abiertas`
           : "Operaciones completas ganadas / perdidas",
-      value: state ? (
+      value: account ? (
         <span className="inline-flex items-baseline gap-2">
           <span className="text-edge dark:text-edge-dark">{wins}</span>
           <span className="text-lg text-muted dark:text-muted-inv">/</span>
@@ -90,12 +103,14 @@ export function PnlStrip({ state }: { state: BotState | null }) {
         <div
           key={c.label}
           className={`min-w-0 px-4 py-4 sm:px-5 sm:py-5 ${
-            i % 2 === 0 ? "min-[390px]:border-r min-[390px]:border-ink/8 min-[390px]:dark:border-white/8" : ""
+            i % 2 === 0
+              ? "min-[390px]:border-r min-[390px]:border-ink/8 min-[390px]:dark:border-white/8"
+              : ""
           } ${i < 3 ? "border-b border-ink/8 min-[390px]:border-b-0 dark:border-white/8" : ""} ${
-            i < 2 ? "min-[390px]:border-b min-[390px]:border-ink/8 min-[390px]:dark:border-white/8 md:border-b-0" : ""
-          } ${
-            i < 3 ? "md:border-r md:border-ink/8 md:dark:border-white/8" : ""
-          }`}
+            i < 2
+              ? "min-[390px]:border-b min-[390px]:border-ink/8 min-[390px]:dark:border-white/8 md:border-b-0"
+              : ""
+          } ${i < 3 ? "md:border-r md:border-ink/8 md:dark:border-white/8" : ""}`}
         >
           <div className="mb-3 flex items-center gap-2">
             <IconBadge icon={c.icon} />
@@ -106,7 +121,7 @@ export function PnlStrip({ state }: { state: BotState | null }) {
           >
             {c.value}
           </p>
-          {c.label === "Cierres" && state ? (
+          {c.label === "Cierres" && account ? (
             <p className="plain mt-2 m-0 flex flex-wrap gap-x-3 gap-y-0.5 text-sm">
               <span>
                 <span className="text-edge dark:text-edge-dark">●</span> ganadas{" "}

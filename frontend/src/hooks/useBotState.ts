@@ -1,179 +1,126 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  addSportsWatch,
-  controlBot,
-  getPnlHistory,
-  getPositions,
-  getSignals,
-  getState,
-  getTrades,
-  removeSportsWatch,
-  subscribeLiveSports,
-} from "@/lib/api";
-import type {
-  BotState,
-  ClosedTrade,
-  DailyPnlHistory,
-  DailyPnlTimestamps,
-  LiveSportsPayload,
-  PnlCurvePoint,
-  Position,
-  Signal,
-} from "@/lib/types";
+import { getHealth, getMarkets, getPaperAccount, getPaperPositions, getPaperTrades } from "@/lib/api";
+import type { DiscoveredMarket, HealthResponse, PaperAccount, PaperClosedTrade, PaperPosition } from "@/lib/types";
+
+function localDateKey(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
 
 export function useBotState() {
-  const [state, setState] = useState<BotState | null>(null);
-  const [positions, setPositions] = useState<Position[]>([]);
-  const [signals, setSignals] = useState<Signal[]>([]);
-  const [trades, setTrades] = useState<ClosedTrade[]>([]);
-  const [pnlHistory, setPnlHistory] = useState<DailyPnlHistory>({});
-  const [pnlTimes, setPnlTimes] = useState<DailyPnlTimestamps>({});
-  const [pnlCurve, setPnlCurve] = useState<PnlCurvePoint[]>([]);
-  const [pnlLastTs, setPnlLastTs] = useState(0);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [markets, setMarkets] = useState<DiscoveredMarket[]>([]);
+  const [account, setAccount] = useState<PaperAccount | null>(null);
+  const [positions, setPositions] = useState<PaperPosition[]>([]);
+  const [trades, setTrades] = useState<PaperClosedTrade[]>([]);
+  const [targetDate, setTargetDate] = useState(() => localDateKey());
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [controlling, setControlling] = useState(false);
-  const [controlError, setControlError] = useState<string | null>(null);
-  const [liveSportsConnected, setLiveSportsConnected] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const refreshInFlight = useRef(false);
-  const latestLiveSports = useRef<LiveSportsPayload | null>(null);
+  const portfolioRefreshInFlight = useRef(false);
 
-  const mergeLiveSports = useCallback(
-    (current: BotState, live: LiveSportsPayload | null): BotState => {
-      if (!live || !current.last_cycle) return current;
-      return {
-        ...current,
-        last_cycle: {
-          ...current.last_cycle,
-          watchlist_matches: live.watchlist_matches,
-        },
-      };
-    },
-    [],
-  );
+  const refreshHealth = useCallback(async () => {
+    try {
+      setHealth(await getHealth());
+      setError(null);
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "No se puede consultar la API del VPS.",
+      );
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     if (refreshInFlight.current) return;
     refreshInFlight.current = true;
+    setRefreshing(true);
     try {
-      const [nextState, nextPositions, nextSignals, nextPnl, nextTrades] =
-        await Promise.all([
-          getState(),
-          getPositions(),
-          getSignals(),
-          getPnlHistory(),
-          getTrades().catch(() => [] as ClosedTrade[]),
-        ]);
-      setState(mergeLiveSports(nextState, latestLiveSports.current));
+      const nextTargetDate = localDateKey();
+      const [nextHealth, nextMarkets, nextAccount, nextPositions, nextTrades] = await Promise.all([
+        getHealth(),
+        getMarkets(nextTargetDate),
+        getPaperAccount(),
+        getPaperPositions(),
+        getPaperTrades(),
+      ]);
+      const todayMarkets = nextMarkets.filter(
+        (market) => market.resolution_spec?.local_date === nextTargetDate,
+      );
+      setHealth(nextHealth);
+      setMarkets(todayMarkets);
+      setAccount(nextAccount);
+      // The trading engine evaluates "today" in each market's local timezone.
+      // At night in Mexico, Asian and European positions can already belong to
+      // the next calendar date, so filtering by the browser's date hides real
+      // open exposure while the account correctly continues to count it.
       setPositions(nextPositions);
-      setSignals(nextSignals);
-      setPnlHistory(nextPnl.daily);
-      setPnlTimes(nextPnl.at);
-      setPnlCurve(nextPnl.curve);
-      setPnlLastTs(nextPnl.last_ts);
-      setTrades(Array.isArray(nextTrades) ? nextTrades : []);
+      setTrades(nextTrades);
+      setTargetDate(nextTargetDate);
+      setUpdatedAt(new Date());
       setError(null);
-    } catch {
-      setError("No se puede hablar con el servidor del bot (puerto 8787).");
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "No se puede consultar la API del VPS.",
+      );
     } finally {
       refreshInFlight.current = false;
+      setRefreshing(false);
       setLoading(false);
     }
-  }, [mergeLiveSports]);
+  }, []);
+
+  const refreshPortfolio = useCallback(async () => {
+    if (portfolioRefreshInFlight.current) return;
+    portfolioRefreshInFlight.current = true;
+    try {
+      const [nextAccount, nextPositions, nextTrades] = await Promise.all([
+        getPaperAccount(),
+        getPaperPositions(),
+        getPaperTrades(),
+      ]);
+      setAccount(nextAccount);
+      setPositions(nextPositions);
+      setTrades(nextTrades);
+      setUpdatedAt(new Date());
+    } catch {
+      // The next three-second poll retries automatically; discovery and health
+      // keep their own user-facing error state.
+    } finally {
+      portfolioRefreshInFlight.current = false;
+    }
+  }, []);
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 1000);
-    return () => window.clearInterval(timer);
-  }, [refresh]);
-
-  useEffect(
-    () =>
-      subscribeLiveSports(
-        (payload) => {
-          latestLiveSports.current = payload;
-          setState((current) => (current ? mergeLiveSports(current, payload) : current));
-        },
-        setLiveSportsConnected,
-      ),
-    [mergeLiveSports],
-  );
-
-  const control = useCallback(
-    async (action: "start" | "pause") => {
-      setControlling(true);
-      setControlError(null);
-      try {
-        await controlBot(action);
-        await refresh();
-      } catch {
-        setControlError(
-          action === "start"
-            ? "No se pudo iniciar el bot."
-            : "No se pudo pausar el bot.",
-        );
-      } finally {
-        setControlling(false);
-      }
-    },
-    [refresh],
-  );
-
-  const addWatch = useCallback(
-    async (query: string) => {
-      const item = await addSportsWatch(query);
-      // Unlock the input as soon as the POST succeeds.  A full dashboard
-      // refresh can wait in the background and must not prevent adding the
-      // next watched match.
-      setState((current) =>
-        current
-          ? {
-              ...current,
-              sports_watchlist: [
-                ...(current.sports_watchlist ?? []).filter((entry) => entry.id !== item.id),
-                item,
-              ],
-            }
-          : current,
-      );
-      void refresh();
-    },
-    [refresh],
-  );
-
-  const removeWatch = useCallback(
-    async (id: string) => {
-      await removeSportsWatch(id);
-      setState((current) =>
-        current
-          ? {
-              ...current,
-              sports_watchlist: (current.sports_watchlist ?? []).filter((entry) => entry.id !== id),
-            }
-          : current,
-      );
-      void refresh();
-    },
-    [refresh],
-  );
+    const catalogTimer = window.setInterval(() => void refresh(), 60_000);
+    const healthTimer = window.setInterval(() => void refreshHealth(), 5_000);
+    const portfolioTimer = window.setInterval(() => void refreshPortfolio(), 3_000);
+    return () => {
+      window.clearInterval(catalogTimer);
+      window.clearInterval(healthTimer);
+      window.clearInterval(portfolioTimer);
+    };
+  }, [refresh, refreshHealth, refreshPortfolio]);
 
   return {
-    state,
+    health,
+    markets,
+    account,
     positions,
-    signals,
     trades,
-    pnlHistory,
-    pnlTimes,
-    pnlCurve,
-    pnlLastTs,
+    targetDate,
     error,
     loading,
-    controlling,
-    controlError,
-    liveSportsConnected,
-    control,
-    addWatch,
-    removeWatch,
+    refreshing,
+    updatedAt,
     refresh,
   };
 }

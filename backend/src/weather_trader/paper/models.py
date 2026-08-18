@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+
+class PaperSignal(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    signal_id: str
+    market_id: str
+    token_id: str
+    title: str
+    city: str
+    target_date: date
+    outcome: Literal["Yes", "No"]
+    generated_at: datetime
+    model_probability: Decimal
+    ask_price: Decimal
+    fair_price: Decimal
+    net_edge: Decimal
+    expected_value: Decimal
+    weather_age_seconds: int
+    observed_extreme: Decimal
+    observed_unit: str
+    model_version: str
+    allowed: bool
+    reasons: tuple[str, ...]
+
+
+class PaperOrder(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    order_id: str
+    signal_id: str
+    market_id: str
+    token_id: str
+    title: str
+    city: str
+    target_date: date
+    outcome: Literal["Yes", "No"]
+    side: Literal["BUY", "SELL"]
+    purpose: Literal["ENTRY", "EXIT_98", "EXIT_99"]
+    limit_price: Decimal
+    original_shares: Decimal
+    remaining_shares: Decimal
+    queue_ahead_shares: Decimal
+    submitted_at: datetime
+    expires_at: datetime
+    aggressive_after: datetime | None = None
+    model_probability: Decimal = Decimal("0.999")
+    minimum_entry_price: Decimal = Decimal("0.88")
+    max_entry_price: Decimal = Decimal("0.98")
+    expiry_reason: Literal["maker_ttl_expired", "weather_data_stale"] = (
+        "maker_ttl_expired"
+    )
+    book_hash_at_submit: str | None = None
+    last_level_size: Decimal = Decimal(0)
+    status: Literal["OPEN", "PARTIAL", "FILLED", "CANCELLED", "EXPIRED"] = "OPEN"
+    cancel_reason: str | None = None
+
+
+class PaperPosition(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    position_id: str
+    market_id: str
+    token_id: str
+    title: str
+    city: str
+    target_date: date
+    outcome: Literal["Yes", "No"]
+    opened_at: datetime
+    shares: Decimal
+    average_entry: Decimal
+    cost_basis: Decimal
+    mark_price: Decimal
+    unrealized_pnl: Decimal
+    entry_fees: Decimal = Decimal(0)
+    realized_pnl: Decimal = Decimal(0)
+    first_exit_completed: bool = False
+    # Paper representation of the full GTC SELL posted immediately after an
+    # entry fill. Defaults keep older checkpoints backward-compatible.
+    exit_order_submitted_at: datetime | None = None
+    exit_order_price: Decimal = Decimal("0.99")
+    exit_queue_ahead_shares: Decimal = Decimal(0)
+    # Live order-book telemetry. These values are informational and defaulted
+    # so checkpoints created by previous releases remain loadable.
+    best_bid: Decimal | None = None
+    best_ask: Decimal | None = None
+    exit_bid_depth: Decimal = Decimal(0)
+    book_received_at: datetime | None = None
+    exit_status: str = "waiting_for_book"
+
+
+class PaperClosedTrade(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    trade_id: str
+    market_id: str
+    title: str
+    city: str
+    target_date: date
+    outcome: Literal["Yes", "No"]
+    entry_average: Decimal
+    exit_price: Decimal
+    shares: Decimal
+    pnl: Decimal
+    closed_at: datetime
+    reason: str
+    opened_at: datetime | None = None
+    hold_seconds: Decimal = Decimal(0)
+    entry_fee: Decimal = Decimal(0)
+    exit_fee: Decimal = Decimal(0)
+
+
+class PaperAccount(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    mode: Literal["paper_shadow"] = "paper_shadow"
+    updated_at: datetime
+    starting_bankroll: Decimal
+    cash: Decimal
+    equity: Decimal
+    deploy_limit: Decimal
+    reserve: Decimal
+    unallocated_cash: Decimal
+    deployed: Decimal
+    reserved_for_orders: Decimal
+    available_to_deploy: Decimal
+    realized_pnl: Decimal
+    unrealized_pnl: Decimal
+    high_water_realized_profit: Decimal
+    open_positions: int
+    open_orders: int
+    wins: int
+    losses: int
+    signals_today: int
+    fills_today: int
+    last_cycle_at: datetime | None = None
+    last_weather_at: datetime | None = None
+    last_error: str | None = None

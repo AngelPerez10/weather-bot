@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Any
+
+import httpx
+
+from weather_trader.domain.models import Observation, StationMetadata
+
+
+class WeatherProviderError(RuntimeError):
+    """Raised when an official provider cannot provide an auditable observation."""
+
+
+class AviationWeatherProvider:
+    """Official NOAA Aviation Weather METAR provider for ICAO stations.
+
+    The API is rate-limited, so this adapter never polls internally; its caller owns
+    scheduling, caching and per-station locks. It stores both AWC receipt time and
+    the time this process received the payload to prevent look-ahead in replay.
+    """
+
+    name = "noaa_aviation_weather"
+    _base_url = "https://aviationweather.gov"
+    _station_chunk_size = 8
+    _max_chunk_attempts = 3
+
+    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+        self._client = client or httpx.AsyncClient(
+            base_url=self._base_url,
+            headers={
+                "User-Agent": "weather-trader/0.1 contact=operations@example.invalid"
+            },
+            timeout=10,
+        )
+        self._owns_client = client is None
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def latest_observation(self, station_id: str) -> Observation:
+        observations = await self._fetch_metars(station_id)
+        if not observations:
+            raise WeatherProviderError(
+                f"No METAR available for ICAO station {station_id}"
+            )
+        return max(observations, key=lambda item: item.observed_at)
+
+    async def observations_for_day(
+        self, station_id: str, local_date: date
+    ) -> list[Observation]:
+        # AWC's `date` query selects one instant, not a full daily series. Fetch a
+        # bounded history and let the caller apply the market's local timezone.
+        observations = await self._fetch_metars(station_id, hours=48)
+        return sorted(observations, key=lambda item: item.observed_at)
+
+    async def observations_for_stations(
+        self, station_ids: list[str], *, hours: int = 48
+    ) -> list[Observation]:
+        """Fetch ICAO stations in bounded, retryable AWC requests.
+
+        A single large request is fragile: transient 502s from AWC used to abort
+        the whole paper cycle. Small concurrent chunks preserve rate-limit headroom
+        and allow successful stations to update even when one chunk is unavailable.
+        """
+        normalized = sorted({self._icao(station_id) for station_id in station_ids})
+        if not normalized:
+            return []
+        chunks = [
+            normalized[offset : offset + self._station_chunk_size]
+            for offset in range(0, len(normalized), self._station_chunk_size)
+        ]
+        semaphore = asyncio.Semaphore(2)
+
+        async def request_chunk(chunk: list[str]) -> list[Observation]:
+            async with semaphore:
+                return await self._fetch_metars(",".join(chunk), hours=hours)
+
+        async def fetch_chunk(chunk: list[str]) -> list[Observation]:
+            for attempt in range(self._max_chunk_attempts):
+                try:
+                    return await request_chunk(chunk)
+                except (WeatherProviderError, httpx.RequestError):
+                    if attempt + 1 < self._max_chunk_attempts:
+                        await asyncio.sleep(0.5 * (2**attempt))
+            if len(chunk) == 1:
+                return []
+            # Isolate a persistently failing station instead of losing every
+            # valid observation that happened to share its original request.
+            midpoint = len(chunk) // 2
+            recovered = await asyncio.gather(
+                fetch_chunk(chunk[:midpoint]),
+                fetch_chunk(chunk[midpoint:]),
+            )
+            return [observation for result in recovered for observation in result]
+
+        results = await asyncio.gather(*(fetch_chunk(chunk) for chunk in chunks))
+        return [observation for result in results for observation in result]
+
+    async def station_metadata(self, station_id: str) -> StationMetadata:
+        normalized = self._icao(station_id)
+        metadata = await self.station_metadata_for_stations([normalized])
+        try:
+            return metadata[normalized]
+        except KeyError as error:
+            raise WeatherProviderError(
+                f"Station metadata unavailable for {station_id}"
+            ) from error
+
+    async def station_metadata_for_stations(
+        self, station_ids: list[str]
+    ) -> dict[str, StationMetadata]:
+        """Fetch station coordinates in bounded batches for forecast preloading."""
+
+        normalized = sorted({self._icao(station_id) for station_id in station_ids})
+        if not normalized:
+            return {}
+        chunks = [
+            normalized[offset : offset + self._station_chunk_size]
+            for offset in range(0, len(normalized), self._station_chunk_size)
+        ]
+        semaphore = asyncio.Semaphore(2)
+
+        async def request_chunk(chunk: list[str]) -> dict[str, StationMetadata]:
+            async with semaphore:
+                payload = await self._get_json(
+                    "/api/data/stationinfo",
+                    {"ids": ",".join(chunk), "format": "json"},
+                )
+            return {
+                station.station_id: station
+                for record in self._records(payload)
+                if (station := self._station_metadata(record)) is not None
+            }
+
+        async def fetch_chunk(chunk: list[str]) -> dict[str, StationMetadata]:
+            for attempt in range(self._max_chunk_attempts):
+                try:
+                    return await request_chunk(chunk)
+                except (WeatherProviderError, httpx.RequestError):
+                    if attempt + 1 < self._max_chunk_attempts:
+                        await asyncio.sleep(0.5 * (2**attempt))
+            if len(chunk) == 1:
+                return {}
+            midpoint = len(chunk) // 2
+            recovered = await asyncio.gather(
+                fetch_chunk(chunk[:midpoint]),
+                fetch_chunk(chunk[midpoint:]),
+            )
+            return {
+                station_id: station
+                for result in recovered
+                for station_id, station in result.items()
+            }
+
+        results = await asyncio.gather(*(fetch_chunk(chunk) for chunk in chunks))
+        return {
+            station_id: station
+            for result in results
+            for station_id, station in result.items()
+        }
+
+    def _station_metadata(self, record: Mapping[str, Any]) -> StationMetadata | None:
+        raw_station_id = str(record.get("icaoId") or "").strip().upper()
+        try:
+            station_id = self._icao(raw_station_id)
+        except WeatherProviderError:
+            return None
+        return StationMetadata(
+            station_id=station_id,
+            name=str(record.get("name") or record.get("site") or station_id),
+            latitude=self._decimal_or_none(record.get("lat")),
+            longitude=self._decimal_or_none(record.get("lon")),
+            elevation_meters=self._decimal_or_none(record.get("elev")),
+            source=self.name,
+        )
+
+    async def _fetch_metars(
+        self,
+        station_id: str,
+        date_value: str | None = None,
+        hours: int | None = None,
+    ) -> list[Observation]:
+        ids = ",".join(self._icao(item) for item in station_id.split(","))
+        params = {"ids": ids, "format": "json"}
+        if date_value is not None:
+            params["date"] = date_value
+        if hours is not None:
+            params["hours"] = str(hours)
+        payload = await self._get_json("/api/data/metar", params)
+        received_at = datetime.now(UTC)
+        observations: list[Observation] = []
+        for record in self._records(payload):
+            if record.get("temp") is None:
+                continue
+            observations.append(self._observation(record, received_at))
+        return observations
+
+    async def _get_json(self, path: str, params: Mapping[str, str]) -> Any:
+        response = await self._client.get(path, params=params)
+        if response.status_code == 204:
+            return []
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            raise WeatherProviderError(
+                f"{self.name} request failed: {error.response.status_code}"
+            ) from error
+        return response.json()
+
+    def _observation(
+        self, record: Mapping[str, Any], received_at: datetime
+    ) -> Observation:
+        observed_at = self._timestamp(record.get("reportTime"))
+        if observed_at is None and record.get("obsTime") is not None:
+            observed_at = datetime.fromtimestamp(int(record["obsTime"]), UTC)
+        if observed_at is None:
+            raise WeatherProviderError(
+                "METAR record did not contain an observation timestamp"
+            )
+        provider_received_at = self._timestamp(record.get("receiptTime"))
+        flags: list[str] = []
+        if record.get("qcField") not in (None, 0, "0"):
+            flags.append("provider_quality_flagged")
+        if provider_received_at and provider_received_at < observed_at:
+            flags.append("provider_receipt_before_observation")
+        return Observation(
+            station_id=self._icao(str(record.get("icaoId") or "")),
+            observed_at=observed_at,
+            received_at=received_at,
+            provider_received_at=provider_received_at,
+            temperature_original=Decimal(str(record["temp"])),
+            original_unit="C",
+            temperature_celsius=Decimal(str(record["temp"])),
+            source=self.name,
+            report_type=str(record.get("metarType") or "METAR"),
+            raw_report=str(record.get("rawOb")) if record.get("rawOb") else None,
+            quality_flags=tuple(flags),
+        )
+
+    @staticmethod
+    def _records(payload: Any) -> list[Mapping[str, Any]]:
+        if isinstance(payload, dict) and isinstance(payload.get("value"), list):
+            return [
+                record for record in payload["value"] if isinstance(record, Mapping)
+            ]
+        if isinstance(payload, list):
+            return [record for record in payload if isinstance(record, Mapping)]
+        return []
+
+    @staticmethod
+    def _timestamp(value: Any) -> datetime | None:
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value))
+        except ValueError:
+            return None
+        return (
+            parsed.replace(tzinfo=UTC)
+            if parsed.tzinfo is None
+            else parsed.astimezone(UTC)
+        )
+
+    @staticmethod
+    def _decimal_or_none(value: Any) -> Decimal | None:
+        return Decimal(str(value)) if value is not None else None
+
+    @staticmethod
+    def _icao(station_id: str) -> str:
+        normalized = station_id.strip().upper()
+        if len(normalized) != 4 or not normalized.isalpha():
+            raise WeatherProviderError(
+                "Aviation Weather provider requires a four-letter ICAO station ID"
+            )
+        return normalized
