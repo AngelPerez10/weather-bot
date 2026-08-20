@@ -8,6 +8,7 @@ from .dry_run import (
     TimeInForce,
 )
 from .guard import ExecutionDisabledError, ExecutionGuard
+from .live import LiveExecutionConfig, LiveExecutionRouter, LiveOrderResult
 from .maker_paper import MakerFill, PaperMakerOrder, PaperMakerSimulator
 from .paper import PaperExecutionSimulator, PaperFill, PaperOrderResult
 from .shadow import ShadowProposal, ShadowProposalEngine
@@ -20,6 +21,9 @@ __all__ = [
     "DryRunOrderResult",
     "ExecutionDisabledError",
     "ExecutionGuard",
+    "LiveExecutionConfig",
+    "LiveExecutionRouter",
+    "LiveOrderResult",
     "MakerFill",
     "OrderSide",
     "PaperExecutionSimulator",

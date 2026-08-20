@@ -1,9 +1,36 @@
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
+
+
+@dataclass(frozen=True)
+class MarketResolution:
+    """Authoritative Gamma settlement snapshot for one market."""
+
+    market_id: str
+    closed: bool
+    outcome_prices: dict[str, Decimal]
+    resolved: bool
+    fetched_at: datetime
+
+
+def _json_list(value: Any) -> list[Any]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+        return parsed if isinstance(parsed, list) else []
+    return []
 
 
 class GammaClient:
@@ -58,6 +85,50 @@ class GammaClient:
                 raise ValueError("Gamma keyset pagination repeated a cursor")
             seen_cursors.add(next_cursor)
             cursor = next_cursor
+
+    async def get_market_resolution(self, market_id: str) -> MarketResolution:
+        """Fetch one market even after it leaves active discovery.
+
+        Gamma maps ``outcomes`` and ``outcomePrices`` by array index. A market
+        is considered resolved only when it is closed and exactly one outcome
+        is at least 0.999 while every other outcome is at most 0.001. This
+        deliberately fails closed during provisional or ambiguous resolution.
+        """
+
+        response = await self._client.get(f"/markets/{market_id}")
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise TypeError("Gamma market response is not an object")
+        labels = _json_list(payload.get("outcomes"))
+        raw_prices = _json_list(payload.get("outcomePrices"))
+        prices: dict[str, Decimal] = {}
+        if labels and len(labels) == len(raw_prices):
+            for label, raw_price in zip(labels, raw_prices, strict=True):
+                try:
+                    price = Decimal(str(raw_price))
+                except (InvalidOperation, ValueError):
+                    prices = {}
+                    break
+                if price < 0 or price > 1:
+                    prices = {}
+                    break
+                prices[str(label).casefold()] = price
+        winners = [price for price in prices.values() if price >= Decimal("0.999")]
+        losers = [price for price in prices.values() if price <= Decimal("0.001")]
+        closed = payload.get("closed") is True
+        return MarketResolution(
+            market_id=str(payload.get("id") or market_id),
+            closed=closed,
+            outcome_prices=prices,
+            resolved=bool(
+                closed
+                and len(prices) >= 2
+                and len(winners) == 1
+                and len(losers) == len(prices) - 1
+            ),
+            fetched_at=datetime.now(UTC),
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()

@@ -42,6 +42,9 @@ class DryRunOrderIntent:
     available_depth: Decimal
     expires_at: datetime | None = None
     full_exit: bool = False
+    tick_size: Decimal = Decimal("0.01")
+    neg_risk: bool = False
+    post_only: bool = False
 
     @property
     def notional(self) -> Decimal:
@@ -57,6 +60,9 @@ class DryRunOrderIntent:
             self.shares,
             self.expires_at,
             self.full_exit,
+            self.tick_size,
+            self.neg_risk,
+            self.post_only,
         )
 
 
@@ -79,6 +85,10 @@ class DryRunExecutionSnapshot:
     unique_intents: int
     accepted_total: int
     rejected_total: int
+    accepted_entry_intents: int
+    accepted_exit_intents: int
+    rejected_entry_intents: int
+    rejected_exit_intents: int
     idempotent_replays: int
     idempotency_conflicts: int
     last_validation_ms: float | None
@@ -156,6 +166,26 @@ class DryRunExecutionRouter:
 
     def snapshot(self) -> DryRunExecutionSnapshot:
         validations = self._accepted_total + self._rejected_total
+        unique_results = [
+            (fingerprint, result)
+            for fingerprint, result in self._results.values()
+        ]
+        accepted_entry_intents = sum(
+            result.accepted and fingerprint[2] is OrderSide.BUY
+            for fingerprint, result in unique_results
+        )
+        accepted_exit_intents = sum(
+            result.accepted and fingerprint[2] is OrderSide.SELL
+            for fingerprint, result in unique_results
+        )
+        rejected_entry_intents = sum(
+            not result.accepted and fingerprint[2] is OrderSide.BUY
+            for fingerprint, result in unique_results
+        )
+        rejected_exit_intents = sum(
+            not result.accepted and fingerprint[2] is OrderSide.SELL
+            for fingerprint, result in unique_results
+        )
         return DryRunExecutionSnapshot(
             mode="dry_run",
             network_submission_enabled=False,
@@ -163,6 +193,10 @@ class DryRunExecutionRouter:
             unique_intents=len(self._results),
             accepted_total=self._accepted_total,
             rejected_total=self._rejected_total,
+            accepted_entry_intents=accepted_entry_intents,
+            accepted_exit_intents=accepted_exit_intents,
+            rejected_entry_intents=rejected_entry_intents,
+            rejected_exit_intents=rejected_exit_intents,
             idempotent_replays=self._idempotent_replays,
             idempotency_conflicts=self._idempotency_conflicts,
             last_validation_ms=(

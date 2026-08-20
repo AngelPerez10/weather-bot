@@ -90,6 +90,34 @@ class OpenMeteoEnsembleProvider:
         self.station_parse_failure_count = 0
         self.last_station_errors: dict[str, str] = {}
 
+    def usage_snapshot(self) -> dict[str, object]:
+        """Return the UTC-day budget state for durable checkpointing."""
+
+        return {
+            "utc_date": self._weighted_call_date.isoformat(),
+            "weighted_calls": self.weighted_calls_today,
+        }
+
+    def restore_usage(self, payload: object) -> None:
+        """Restore usage without carrying an old UTC day's calls forward."""
+
+        if not isinstance(payload, dict):
+            return
+        try:
+            usage_date = date.fromisoformat(str(payload["utc_date"]))
+            weighted_calls = int(str(payload["weighted_calls"]))
+        except (KeyError, TypeError, ValueError):
+            return
+        today = datetime.now(UTC).date()
+        if usage_date != today:
+            self._weighted_call_date = today
+            self.weighted_calls_today = 0
+            return
+        self._weighted_call_date = usage_date
+        self.weighted_calls_today = max(
+            0, min(weighted_calls, self._daily_weighted_call_budget)
+        )
+
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()

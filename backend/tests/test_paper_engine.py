@@ -12,7 +12,12 @@ from weather_trader.domain.models import (
     TradeStatus,
 )
 from weather_trader.market_data import LocalOrderBook, MarketTrade
-from weather_trader.paper import PaperCandidate, PaperTradingEngine, StationExtrema
+from weather_trader.paper import (
+    PaperCandidate,
+    PaperPosition,
+    PaperTradingEngine,
+    StationExtrema,
+)
 from weather_trader.signals.temperature_market import (
     QuestionTemperatureRange,
     TemperatureQuestionParser,
@@ -70,11 +75,13 @@ def _candidate(
     )
     represented = TemperatureQuestionParser().parse(question)
     assert represented is not None
+    extrema = StationExtrema("LFPB", date(2026, 8, 7), Decimal(25), Decimal(15), now)
     return PaperCandidate(
         market=market,
         spec=spec,
         represented=represented,
-        extrema=StationExtrema("LFPB", date(2026, 8, 7), Decimal(25), Decimal(15), now),
+        extrema=extrema,
+        primary_extrema=extrema,
         token_id="no",
         book=book,
     )
@@ -116,6 +123,92 @@ def test_paper_engine_liquidates_full_position_at_099() -> None:
     )
     assert engine.account(now).open_positions == 0
     assert engine.closed_trades[0].reason == "full_exit_0.99"
+
+
+def test_disconnected_cycle_blocks_entries_but_keeps_exit_management() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+
+    engine.cycle(
+        [_candidate(now, ".94", ".95")],
+        now,
+        allow_new_entries=False,
+    )
+    assert engine.account(now).open_orders == 0
+    assert engine.account(now).open_positions == 0
+
+    engine.cycle([_candidate(now, ".94", ".95")], now)
+    fill_time = now + timedelta(seconds=15)
+    engine.cycle(
+        [_candidate(fill_time, ".93", ".94")],
+        fill_time,
+        [MarketTrade("no", Decimal("0.94"), Decimal(20), "SELL", fill_time)],
+    )
+    assert engine.account(fill_time).open_positions == 1
+
+    exit_time = fill_time + timedelta(seconds=5)
+    engine.cycle(
+        [_candidate(exit_time, ".99", "1.00", bid_size="20")],
+        exit_time,
+        allow_new_entries=False,
+    )
+
+    assert engine.account(exit_time).open_positions == 0
+    assert engine.closed_trades[-1].exit_price == Decimal("0.99")
+
+
+def test_maintenance_cycle_skips_duplicate_entry_evaluation() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".94", ".95")
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+
+    _, signals = engine.cycle([candidate], now, evaluate_entries=False)
+
+    assert signals == ()
+    assert engine.account(now).open_orders == 0
+    assert engine.account(now).open_positions == 0
+
+    _, signals = engine.market_update([candidate], {candidate.token_id: candidate.book}, now)
+
+    assert signals
+
+
+def test_current_date_only_uses_market_city_timezone() -> None:
+    # Mexico City is still on Aug 19 while Tokyo is already on Aug 20.
+    now = datetime(2026, 8, 20, 1, tzinfo=UTC)
+    candidate = _candidate(now, ".94", ".95")
+    tokyo_candidate = replace(
+        candidate,
+        spec=candidate.spec.model_copy(
+            update={"timezone": "Asia/Tokyo", "local_date": date(2026, 8, 20)}
+        ),
+        extrema=replace(candidate.extrema, local_date=date(2026, 8, 20)),
+    )
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_current_date_only=True))
+
+    engine.cycle([tokyo_candidate], now)
+
+    assert "target_date_not_today" not in engine.signals[-1].reasons
+
+
+def test_current_date_only_rejects_tomorrow_in_market_city() -> None:
+    now = datetime(2026, 8, 20, 1, tzinfo=UTC)
+    candidate = _candidate(now, ".94", ".95")
+    mexico_tomorrow = replace(
+        candidate,
+        spec=candidate.spec.model_copy(
+            update={
+                "timezone": "America/Mexico_City",
+                "local_date": date(2026, 8, 20),
+            }
+        ),
+        extrema=replace(candidate.extrema, local_date=date(2026, 8, 20)),
+    )
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_current_date_only=True))
+
+    engine.cycle([mexico_tomorrow], now)
+
+    assert "target_date_not_today" in engine.signals[-1].reasons
 
 
 def test_cycle_returns_new_signals_after_audit_buffer_reaches_limit() -> None:
@@ -268,6 +361,7 @@ def test_entry_immediately_arms_full_gtc_exit_and_real_buy_fills_it() -> None:
         bid_size="50",
         ask_size="20",
     )
+    candidate.book.asks[Decimal("0.99")] = Decimal(20)
     engine = PaperTradingEngine(
         Settings(
             execution_mode="paper",
@@ -309,16 +403,13 @@ def test_resting_exit_queue_shrinks_when_visible_asks_are_cancelled() -> None:
     )
     engine = PaperTradingEngine(settings)
     candidate = _candidate(now, ".80", ".78", bid_size="50", ask_size="20")
+    candidate.book.asks[Decimal("0.99")] = Decimal(20)
     engine.market_update([candidate], {candidate.token_id: candidate.book}, now)
     assert engine.positions["market-1"].exit_queue_ahead_shares == Decimal(20)
 
     refreshed_at = now + timedelta(seconds=3)
-    refreshed = _candidate(
-        refreshed_at, ".80", ".99", bid_size="50", ask_size="5"
-    )
-    engine.market_update(
-        [refreshed], {refreshed.token_id: refreshed.book}, refreshed_at
-    )
+    refreshed = _candidate(refreshed_at, ".80", ".99", bid_size="50", ask_size="5")
+    engine.market_update([refreshed], {refreshed.token_id: refreshed.book}, refreshed_at)
     assert engine.positions["market-1"].exit_queue_ahead_shares == Decimal(5)
 
     fill_at = refreshed_at + timedelta(seconds=1)
@@ -358,12 +449,8 @@ def test_restored_position_keeps_market_key_and_can_close() -> None:
     assert set(restored.positions) == {"market-1"}
 
     refreshed_at = now + timedelta(seconds=3)
-    refreshed = _candidate(
-        refreshed_at, ".99", "1.00", bid_size="50", ask_size="50"
-    )
-    restored.market_update(
-        [refreshed], {refreshed.token_id: refreshed.book}, refreshed_at
-    )
+    refreshed = _candidate(refreshed_at, ".99", "1.00", bid_size="50", ask_size="50")
+    restored.market_update([refreshed], {refreshed.token_id: refreshed.book}, refreshed_at)
     assert restored.account(refreshed_at).open_positions == 0
     assert restored.closed_trades[-1].reason == "full_exit_0.99"
 
@@ -479,7 +566,7 @@ def test_reference_style_allows_cheap_price_gate_but_keeps_confidence_gate() -> 
 def test_entry_requires_a_fresh_live_order_book() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     candidate = _candidate(now, ".94", ".95")
-    candidate.book.timestamp_ms = int((now - timedelta(seconds=3)).timestamp() * 1000)
+    candidate.book.timestamp_ms = int((now - timedelta(seconds=5)).timestamp() * 1000)
     engine = PaperTradingEngine(Settings(execution_mode="paper"))
 
     engine.cycle([candidate], now)
@@ -515,6 +602,7 @@ def test_reference_flash_entry_uses_direct_monotonic_breach() -> None:
             lower=Decimal(29), upper=Decimal(29), unit="C", kind="maximum"
         ),
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(30)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(30)),
     )
     engine = PaperTradingEngine(
         Settings(
@@ -531,6 +619,344 @@ def test_reference_flash_entry_uses_direct_monotonic_breach() -> None:
     assert engine.account(now).open_positions == 1
     assert engine.account(now).open_orders == 0
     assert engine.signals[-1].model_version == engine.model_version
+
+
+def test_observation_only_strategy_rejects_ensemble_without_threshold_cross() -> None:
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    candidate = _candidate(now, ".89", ".90", ask_size="100")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(29), upper=Decimal(29), unit="C", kind="maximum"
+        ),
+        extrema=replace(candidate.extrema, maximum_celsius=Decimal(27)),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(27),) * 119,
+            member_minima_celsius=(Decimal(15),) * 119,
+            model_count=3,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_allow_ensemble_confirmation=False,
+            paper_forecast_flash_entry=False,
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 0
+    assert "monotonic_confirmation_required" in engine.signals[-1].reasons
+
+
+def test_observation_strategy_uses_report_time_not_recent_fetch_time() -> None:
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    candidate = _candidate(now, ".89", ".90", ask_size="100")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(29), upper=Decimal(29), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(30),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=16),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_flash_entry=True,
+            paper_weather_max_age_seconds=900,
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 0
+    assert "weather_data_stale" in engine.signals[-1].reasons
+
+
+def test_observation_strategy_rejects_a_different_station_than_market_rules() -> None:
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    candidate = _candidate(now, ".89", ".90", ask_size="100")
+    candidate = replace(
+        candidate,
+        extrema=replace(candidate.extrema, station_id="KJFK"),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_flash_entry=True,
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 0
+    assert "market_station_mismatch" in engine.signals[-1].reasons
+
+
+def test_rapid_exit_book_rejects_large_queue_and_accepts_thin_low_price_book() -> None:
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    slow = _candidate(now, ".95", ".96", bid_size="100", ask_size="1200")
+    slow.book.asks[Decimal("0.99")] = Decimal(1200)
+    fast = _candidate(now, ".69", ".70", bid_size="100", ask_size="50")
+    fast.book.asks[Decimal("0.99")] = Decimal(50)
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_correction_buffer=Decimal(0),
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_rapid_exit_min_entry_ask=Decimal("0.70"),
+        paper_rapid_exit_min_best_bid=Decimal("0.50"),
+        paper_rapid_exit_max_visible_queue_shares=Decimal(1000),
+    )
+
+    slow_engine = PaperTradingEngine(settings)
+    slow_engine.cycle([slow], now)
+
+    assert slow_engine.account(now).open_positions == 0
+    assert "rapid_exit_book_not_ready" in slow_engine.signals[-1].reasons
+
+    fast_engine = PaperTradingEngine(settings)
+    fast_engine.cycle([fast], now)
+
+    assert fast_engine.account(now).open_positions == 1
+
+
+def test_rapid_exit_flow_accepts_queue_only_when_recent_buys_can_clear_it() -> None:
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    candidate = _candidate(now, ".95", ".96", bid_size="100", ask_size="100")
+    candidate.book.asks[Decimal("0.99")] = Decimal(500)
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_correction_buffer=Decimal(0),
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_rapid_exit_thin_queue_shares=Decimal(50),
+        paper_rapid_exit_max_visible_queue_shares=Decimal(1000),
+        paper_rapid_exit_max_projected_seconds=60,
+        paper_first_mover_enabled=False,
+    )
+
+    idle_engine = PaperTradingEngine(settings)
+    idle_engine.cycle([candidate], now)
+    assert idle_engine.account(now).open_positions == 0
+    assert "rapid_exit_flow_too_slow" in idle_engine.signals[-1].reasons
+
+    flowing_engine = PaperTradingEngine(settings)
+    flowing_engine.cycle(
+        [candidate],
+        now,
+        [MarketTrade("no", Decimal("0.96"), Decimal(1000), "BUY", now)],
+    )
+    assert flowing_engine.account(now).open_positions == 1
+    assert flowing_engine.signals[-1].recent_buy_flow_shares == Decimal(1000)
+    assert flowing_engine.signals[-1].projected_exit_seconds < Decimal(60)
+
+
+def test_fresh_irreversible_report_can_be_first_mover_before_buy_flow() -> None:
+    now = datetime(2026, 8, 20, 5, 0, 10, tzinfo=UTC)
+    candidate = _candidate(now, ".95", ".96", bid_size="100", ask_size="100")
+    candidate.book.asks[Decimal("0.99")] = Decimal(500)
+    candidate = replace(
+        candidate,
+        extrema=replace(
+            candidate.extrema,
+            latest_observed_at=now - timedelta(seconds=30),
+            latest_received_at=now,
+            latest_source="checkwx_metar",
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            latest_observed_at=now - timedelta(seconds=30),
+            latest_received_at=now,
+            latest_provider_received_at=now,
+            latest_source="wunderground_daily_observations",
+        ),
+    )
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_correction_buffer=Decimal(0),
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_rapid_exit_thin_queue_shares=Decimal(50),
+        paper_rapid_exit_max_visible_queue_shares=Decimal(1000),
+        paper_first_mover_enabled=True,
+        paper_first_mover_max_arrival_age_seconds=20,
+        paper_first_mover_max_observation_lag_seconds=90,
+    )
+
+    engine = PaperTradingEngine(settings)
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 1
+    assert engine.signals[-1].first_mover_observation is True
+    assert engine.signals[-1].observation_source == "wunderground_daily_observations"
+
+
+def test_contractual_source_disagreement_blocks_false_monotonic_certainty() -> None:
+    now = datetime(2026, 8, 20, 2, 16, tzinfo=UTC)
+    candidate = _candidate(now, ".87", ".88", bid_size="100", ask_size="100")
+    candidate = replace(
+        candidate,
+        # METAR crossed above the represented 23-or-below range, while the
+        # contractual Daily Observations table did not.
+        extrema=replace(candidate.extrema, maximum_celsius=Decimal(25)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_primary_source_confirmation=True,
+            paper_primary_source_max_disagreement_celsius=Decimal(0),
+            paper_quarantined_station_ids="",
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 0
+    signal = engine.signals[-1]
+    assert signal.allowed is False
+    assert "primary_secondary_temperature_disagreement" in signal.reasons
+    assert "station_disagreement" in signal.reasons
+    assert signal.model_probability != Decimal("0.999")
+    assert engine.signals[-1].recent_buy_flow_shares == 0
+
+
+def test_fresh_single_secondary_source_uses_bounded_first_mover_lane() -> None:
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
+    secondary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now - timedelta(seconds=600),
+        latest_received_at=now,
+        latest_source="noaa_aviation_weather",
+    )
+    candidate = replace(
+        candidate,
+        extrema=secondary,
+        secondary_extrema=(secondary,),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_primary_source_confirmation=True,
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_flash_entry=True,
+            paper_require_rapid_exit_book=True,
+            paper_first_mover_secondary_enabled=True,
+            paper_first_mover_single_source_enabled=True,
+            paper_first_mover_max_observation_lag_seconds=900,
+            paper_first_mover_single_source_max_order_notional=Decimal(5),
+            paper_quarantined_station_ids="",
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.first_mover_tier == "single_source"
+    assert signal.confirming_sources == ("noaa_aviation_weather",)
+    assert signal.primary_source_disagreement is True
+    assert signal.model_probability == Decimal("0.997")
+    assert engine.account(now).open_positions == 1
+    assert engine.account(now).deployed <= Decimal(5)
+
+
+def test_two_secondary_sources_restore_normal_first_mover_sizing() -> None:
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
+    noaa = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now - timedelta(seconds=600),
+        latest_received_at=now,
+        latest_source="noaa_aviation_weather",
+    )
+    twc = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now - timedelta(seconds=60),
+        latest_received_at=now,
+        latest_source="twc_currents_on_demand",
+    )
+    candidate = replace(
+        candidate,
+        extrema=noaa,
+        secondary_extrema=(noaa, twc),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_primary_source_confirmation=True,
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_flash_entry=True,
+            paper_require_rapid_exit_book=True,
+            paper_first_mover_secondary_enabled=True,
+            paper_first_mover_single_source_enabled=True,
+            paper_first_mover_max_observation_lag_seconds=900,
+            paper_max_order_notional=Decimal(20),
+            paper_quarantined_station_ids="",
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.first_mover_tier == "two_source"
+    assert signal.confirming_sources == (
+        "noaa_aviation_weather",
+        "twc_currents_on_demand",
+    )
+    assert signal.model_probability == Decimal("0.999")
+    assert engine.account(now).open_positions == 1
+    assert Decimal(5) < engine.account(now).deployed <= Decimal(20)
+
+
+def test_targeted_entry_candidates_do_not_disable_other_position_exits() -> None:
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_flash_entry=True,
+            paper_exit_confirmation_seconds=3,
+        )
+    )
+    candidate = _candidate(now, ".95", ".96", bid_size="100", ask_size="100")
+    engine.cycle([candidate], now)
+    assert engine.account(now).open_positions == 1
+
+    exit_at = now + timedelta(seconds=3)
+    exit_candidate = _candidate(exit_at, ".99", "1.00", bid_size="100", ask_size="100")
+    engine.cycle(
+        [exit_candidate],
+        exit_at,
+        entry_candidates=[],
+    )
+
+    assert engine.account(exit_at).open_positions == 0
+    assert engine.closed_trades[-1].exit_price == Decimal("0.99")
 
 
 def test_value_lane_crosses_low_ask_only_after_monotonic_breach() -> None:
@@ -563,6 +989,7 @@ def test_value_lane_accepts_high_confidence_ensemble_confirmation() -> None:
             lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
         ),
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
         forecast=EnsembleExtremeForecast(
             station_id="LFPB",
             local_date=date(2026, 8, 7),
@@ -587,10 +1014,10 @@ def test_value_lane_accepts_high_confidence_ensemble_confirmation() -> None:
 
     assert engine.account(now).open_positions == 1
     assert engine.account(now).open_orders == 0
-    assert engine.positions["market-1"].average_entry == Decimal("0.78")
+    assert engine.positions["market-1"].average_entry == Decimal("0.788580")
 
 
-def test_value_lane_limits_open_markets() -> None:
+def test_monotonic_value_entries_are_not_blocked_by_speculative_value_quota() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     first = _candidate(now, ".76", ".78", bid_size="20", ask_size="20")
     second = replace(
@@ -615,7 +1042,7 @@ def test_value_lane_limits_open_markets() -> None:
 
     engine.cycle([first, second], now)
 
-    assert engine.account(now).open_positions == 1
+    assert engine.account(now).open_positions == 2
 
 
 def test_anomaly_lane_rests_small_maker_bid_after_irreversible_breach() -> None:
@@ -662,6 +1089,7 @@ def test_monotonic_only_mode_rejects_ensemble_confirmation() -> None:
             lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
         ),
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
         forecast=EnsembleExtremeForecast(
             station_id="LFPB",
             local_date=date(2026, 8, 7),
@@ -695,6 +1123,7 @@ def test_reference_style_accepts_unanimous_three_model_ensemble() -> None:
             lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
         ),
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
         forecast=EnsembleExtremeForecast(
             station_id="LFPB",
             local_date=date(2026, 8, 7),
@@ -705,17 +1134,14 @@ def test_reference_style_accepts_unanimous_three_model_ensemble() -> None:
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_forecast_flash_entry=False))
 
     engine.cycle([candidate], now)
 
     assert engine.account(now).open_positions == 0
     assert engine.account(now).open_orders == 1
     assert engine.signals[-1].model_probability > Decimal("0.995")
-    assert (
-        engine.signals[-1].model_version
-        == "open-meteo-icon-gefs-ecmwf-weathernext-v2"
-    )
+    assert engine.signals[-1].model_version == "open-meteo-icon-gefs-ecmwf-weathernext-v2"
 
 
 def test_fresh_ensemble_can_use_last_valid_observation_within_one_hour() -> None:
@@ -731,6 +1157,12 @@ def test_fresh_ensemble_can_use_last_valid_observation_within_one_hour() -> None
             maximum_celsius=Decimal(23),
             latest_received_at=now - timedelta(minutes=58),
         ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
         forecast=EnsembleExtremeForecast(
             station_id="LFPB",
             local_date=date(2026, 8, 7),
@@ -741,7 +1173,7 @@ def test_fresh_ensemble_can_use_last_valid_observation_within_one_hour() -> None
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_forecast_flash_entry=False))
 
     engine.cycle([candidate], now)
 
@@ -760,6 +1192,12 @@ def test_high_confidence_forecast_crosses_097_ask_without_prefilled_099_buyer() 
             candidate.extrema,
             maximum_celsius=Decimal(23),
             latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
         ),
         forecast=EnsembleExtremeForecast(
             station_id="LFPB",
@@ -784,7 +1222,41 @@ def test_high_confidence_forecast_crosses_097_ask_without_prefilled_099_buyer() 
 
     assert engine.account(now).open_positions == 1
     assert engine.account(now).open_orders == 0
-    assert engine.positions["market-1"].average_entry == Decimal("0.97")
+    assert engine.positions["market-1"].average_entry == Decimal("0.971455")
+
+
+def test_fast_exit_path_requires_fresh_high_agreement_and_entry_depth() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".76", ".78", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 182,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.4"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_fast_exit_path=True,
+            paper_forecast_flash_entry=True,
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 1
+    assert engine.account(now).open_orders == 0
 
 
 def test_negative_value_signal_remains_blocked_after_reference_style_relaxation() -> None:
@@ -796,12 +1268,12 @@ def test_negative_value_signal_remains_blocked_after_reference_style_relaxation(
             lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
         ),
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
         forecast=EnsembleExtremeForecast(
             station_id="LFPB",
             local_date=date(2026, 8, 7),
             generated_at=now,
-            member_maxima_celsius=(Decimal(26),) * 66
-            + (Decimal(24),) * 53,
+            member_maxima_celsius=(Decimal(26),) * 66 + (Decimal(24),) * 53,
             member_minima_celsius=(Decimal(15),) * 119,
             model_count=3,
             bias_celsius=Decimal("0.4"),
@@ -832,6 +1304,7 @@ def test_ensemble_entry_waits_for_market_local_window() -> None:
             lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
         ),
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
         forecast=EnsembleExtremeForecast(
             station_id="LFPB",
             local_date=date(2026, 8, 7),
@@ -865,6 +1338,7 @@ def test_maximum_ensemble_entry_opens_at_reference_local_hour() -> None:
             lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
         ),
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
         forecast=EnsembleExtremeForecast(
             station_id="LFPB",
             local_date=date(2026, 8, 7),
@@ -875,11 +1349,29 @@ def test_maximum_ensemble_entry_opens_at_reference_local_hour() -> None:
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_forecast_flash_entry=False))
 
     engine.cycle([candidate], now)
 
     assert engine.account(now).open_orders == 1
+
+
+def test_city_local_peak_window_is_a_ranking_bonus_not_an_entry_gate() -> None:
+    peak_time = datetime(2026, 8, 7, 12, 30, tzinfo=UTC)  # 14:30 in Paris
+    off_peak_time = datetime(2026, 8, 7, 21, 0, tzinfo=UTC)  # 23:00 in Paris
+    candidate = _candidate(peak_time, ".97", ".98")
+
+    assert PaperTradingEngine._local_time_priority(candidate, peak_time) == Decimal("0.16")
+    assert PaperTradingEngine._local_time_priority(candidate, off_peak_time) == Decimal(0)
+
+    minimum = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(12), upper=Decimal(12), unit="C", kind="minimum"
+        ),
+    )
+    dawn = datetime(2026, 8, 7, 3, 0, tzinfo=UTC)  # 05:00 in Paris
+    assert PaperTradingEngine._local_time_priority(minimum, dawn) == Decimal("0.16")
 
 
 def test_minimum_ensemble_entry_uses_early_reference_local_hour() -> None:
@@ -902,7 +1394,7 @@ def test_minimum_ensemble_entry_uses_early_reference_local_hour() -> None:
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_forecast_flash_entry=False))
 
     engine.cycle([candidate], now)
 
@@ -985,14 +1477,53 @@ def test_paper_engine_can_trade_monotonically_certain_yes_outcome() -> None:
     assert open_orders[0].outcome == "Yes"
 
 
-def test_profit_scales_deploy_limit_and_reserve_70_30() -> None:
+def test_profit_scales_full_deploy_limit_without_reserve() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(Settings(execution_mode="paper"))
     engine.cash = Decimal(310)
     engine.realized_pnl = Decimal(10)
     engine.high_water_realized_profit = Decimal(10)
     account = engine.account(now)
-    assert account.deploy_limit == Decimal(127)
-    assert account.reserve == Decimal(33)
+    assert account.deploy_limit == Decimal(160)
+    assert account.reserve == Decimal(0)
     assert account.unallocated_cash == Decimal(150)
     assert engine._max_order_notional() == Decimal(13)
+
+
+def test_realized_loss_reduces_dynamic_deploy_limit() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine.cash = Decimal(292)
+    engine.realized_pnl = Decimal(-8)
+    engine.high_water_realized_profit = Decimal(12)
+
+    assert engine.account(now).deploy_limit == Decimal(142)
+
+
+def test_closed_market_resolution_settles_open_inventory_at_zero() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine.cash = Decimal(280)
+    engine.positions["market-1"] = PaperPosition(
+        position_id="position-1",
+        market_id="market-1",
+        token_id="no",
+        title="Will the highest temperature in Paris be 23°C?",
+        city="Paris",
+        target_date=date(2026, 8, 7),
+        outcome="No",
+        opened_at=now - timedelta(hours=2),
+        shares=Decimal(20),
+        average_entry=Decimal(1),
+        cost_basis=Decimal(20),
+        mark_price=Decimal("0.40"),
+        unrealized_pnl=Decimal(-12),
+    )
+
+    status = engine.reconcile_closed_market("market-1", {"yes": Decimal(1), "no": Decimal(0)}, now)
+
+    assert status == "settled_loss"
+    assert not engine.positions
+    assert engine.cash == Decimal(280)
+    assert engine.realized_pnl == Decimal(-20)
+    assert engine.closed_trades[-1].reason == "market_resolution_loss"

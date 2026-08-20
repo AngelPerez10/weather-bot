@@ -28,6 +28,26 @@ class PaperSignal(BaseModel):
     model_version: str
     allowed: bool
     reasons: tuple[str, ...]
+    station_id: str = ""
+    raw_model_probability: Decimal | None = None
+    calibration_samples: int = 0
+    quick_exit_probability: Decimal = Decimal("0.5")
+    quick_exit_expected_seconds: Decimal = Decimal("300")
+    recent_buy_flow_shares: Decimal = Decimal(0)
+    visible_exit_queue_shares: Decimal = Decimal(0)
+    projected_exit_seconds: Decimal = Decimal("900")
+    provider_delay_seconds: int | None = None
+    detection_delay_seconds: int | None = None
+    # Ranking-only preference learned from the reference wallet's local-time
+    # distribution. It never bypasses probability, edge, weather or book gates.
+    local_time_priority: Decimal = Decimal(0)
+    first_mover_observation: bool = False
+    observation_source: str = ""
+    first_mover_tier: Literal["none", "contractual", "two_source", "single_source"] = (
+        "none"
+    )
+    confirming_sources: tuple[str, ...] = ()
+    primary_source_disagreement: bool = False
 
 
 class PaperOrder(BaseModel):
@@ -59,6 +79,13 @@ class PaperOrder(BaseModel):
     last_level_size: Decimal = Decimal(0)
     status: Literal["OPEN", "PARTIAL", "FILLED", "CANCELLED", "EXPIRED"] = "OPEN"
     cancel_reason: str | None = None
+    station_id: str = ""
+    quick_exit_probability: Decimal = Decimal("0.5")
+    quick_exit_expected_seconds: Decimal = Decimal("300")
+    first_mover_tier: Literal["none", "contractual", "two_source", "single_source"] = (
+        "none"
+    )
+    confirming_sources: tuple[str, ...] = ()
 
 
 class PaperPosition(BaseModel):
@@ -91,12 +118,22 @@ class PaperPosition(BaseModel):
     exit_bid_depth: Decimal = Decimal(0)
     book_received_at: datetime | None = None
     exit_status: str = "waiting_for_book"
+    station_id: str = ""
+    model_probability: Decimal = Decimal("0.999")
+    quick_exit_probability: Decimal = Decimal("0.5")
+    quick_exit_expected_seconds: Decimal = Decimal("300")
+    first_mover_tier: Literal["none", "contractual", "two_source", "single_source"] = (
+        "none"
+    )
+    confirming_sources: tuple[str, ...] = ()
 
 
 class PaperClosedTrade(BaseModel):
     model_config = ConfigDict(frozen=True)
     trade_id: str
     market_id: str
+    # Defaults keep checkpoints created before shadow-live reconciliation valid.
+    token_id: str = ""
     title: str
     city: str
     target_date: date
@@ -111,6 +148,12 @@ class PaperClosedTrade(BaseModel):
     hold_seconds: Decimal = Decimal(0)
     entry_fee: Decimal = Decimal(0)
     exit_fee: Decimal = Decimal(0)
+    station_id: str = ""
+    model_probability: Decimal = Decimal("0.999")
+    first_mover_tier: Literal["none", "contractual", "two_source", "single_source"] = (
+        "none"
+    )
+    confirming_sources: tuple[str, ...] = ()
 
 
 class PaperAccount(BaseModel):

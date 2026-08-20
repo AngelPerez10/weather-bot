@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .order_book import LocalOrderBook, OrderBookDesynchronizedError
 
@@ -29,9 +29,11 @@ class MarketWebSocketClient:
         self,
         url: str = "wss://ws-subscriptions-clob.polymarket.com/ws/market",
         reconnect_delay_seconds: float = 2,
+        reconnect_delay_max_seconds: float = 30,
     ) -> None:
         self._url = url
         self._reconnect_delay_seconds = reconnect_delay_seconds
+        self._reconnect_delay_max_seconds = reconnect_delay_max_seconds
         self.books: dict[str, LocalOrderBook] = {}
         self._trades: list[MarketTrade] = []
         self._update_event = asyncio.Event()
@@ -49,6 +51,7 @@ class MarketWebSocketClient:
         if not unique_ids:
             raise ValueError("At least one token ID is required")
         self.books = {token_id: LocalOrderBook(token_id) for token_id in unique_ids}
+        consecutive_failures = 0
         while not stop.is_set():
             heartbeat_task: asyncio.Task[None] | None = None
             try:
@@ -59,6 +62,7 @@ class MarketWebSocketClient:
                     open_timeout=10,
                     close_timeout=5,
                 ) as socket:
+                    consecutive_failures = 0
                     self.connected = True
                     self.last_connected_at = datetime.now(UTC)
                     self.last_error = None
@@ -93,17 +97,22 @@ class MarketWebSocketClient:
                             break
             except (
                 ConnectionClosed,
+                WebSocketException,
                 OSError,
                 OrderBookDesynchronizedError,
                 TimeoutError,
             ) as exc:
                 self.last_error = type(exc).__name__
                 self.reconnect_count += 1
+                consecutive_failures += 1
                 self.invalidate()
+                retry_delay = min(
+                    self._reconnect_delay_seconds
+                    * (2 ** min(consecutive_failures - 1, 4)),
+                    self._reconnect_delay_max_seconds,
+                )
                 try:
-                    await asyncio.wait_for(
-                        stop.wait(), timeout=self._reconnect_delay_seconds
-                    )
+                    await asyncio.wait_for(stop.wait(), timeout=retry_delay)
                 except TimeoutError:
                     pass
             finally:

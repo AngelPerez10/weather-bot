@@ -4,7 +4,7 @@ from decimal import Decimal
 from typing import Any
 
 from weather_trader.config import Settings
-from weather_trader.domain.models import ResolutionSpec
+from weather_trader.domain.models import Observation, ResolutionSpec
 from weather_trader.paper import PaperSignal
 from weather_trader.runtime import DiscoveryRuntime, _PaperPersistenceBatch
 
@@ -21,6 +21,9 @@ async def test_persistence_worker_merges_queued_batches_and_keeps_latest_state()
     None
 ):
     runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(
+        execution_mode="paper", paper_persistence_coalesce_ms=0
+    )
     runtime._paper_persistence_queue = asyncio.Queue()
     repository = _RepositoryStub()
     runtime._paper_repository = repository
@@ -161,3 +164,63 @@ def test_actionable_signal_event_is_disabled_by_default() -> None:
 
     assert batch is not None
     assert {item["id"] for item in batch.signals} == {"paper-latest-no-token"}
+
+
+async def test_weather_refresh_bootstraps_once_then_fetches_incrementally() -> None:
+    now = datetime(2026, 8, 20, 4, tzinfo=UTC)
+
+    class WeatherStub:
+        def __init__(self) -> None:
+            self.calls: list[tuple[tuple[str, ...], int]] = []
+
+        async def observations_for_stations(
+            self, station_ids: list[str], *, hours: int
+        ) -> list[Observation]:
+            self.calls.append((tuple(station_ids), hours))
+            return [
+                Observation(
+                    station_id=station_id,
+                    observed_at=now,
+                    received_at=now,
+                    temperature_original=Decimal(25),
+                    original_unit="C",
+                    temperature_celsius=Decimal(25),
+                    source="test",
+                )
+                for station_id in station_ids
+            ]
+
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._read_model = type(
+        "ReadModelStub",
+        (),
+        {
+            "specs": {
+                "market": ResolutionSpec(
+                    market_id="market",
+                    station_id="KDEN",
+                    timezone="UTC",
+                    local_date=now.date(),
+                    original_rules="rules",
+                    rules_hash="hash",
+                )
+            }
+        },
+    )()
+    runtime._weather = WeatherStub()
+    runtime._weather_cache = {}
+    runtime._paper_weather_refresh_error = None
+    runtime._weather_refreshed_at = None
+    runtime._paper = type("PaperStub", (), {"last_weather_at": None})()
+    runtime._paper_entry_inputs_revision = 0
+    runtime._paper_pending_entry_station_ids = set()
+    runtime._paper_cycle_wakeup = asyncio.Event()
+    runtime._paper_weather_bootstrap_station_count = 0
+    runtime._paper_weather_incremental_station_count = 0
+
+    await runtime._refresh_weather(now)
+    await runtime._refresh_weather(now)
+
+    assert runtime._weather.calls == [(('KDEN',), 48), (('KDEN',), 2)]
+    assert runtime._paper_weather_bootstrap_station_count == 0
+    assert runtime._paper_weather_incremental_station_count == 1

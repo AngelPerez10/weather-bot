@@ -39,4 +39,7 @@ class SignalAuditCompactor:
             signal.fair_price.quantize(Decimal("0.01")),
             signal.model_probability.quantize(Decimal("0.001")),
             signal.observed_extreme.quantize(Decimal("0.1")),
+            signal.first_mover_tier,
+            signal.confirming_sources,
+            signal.primary_source_disagreement,
         )

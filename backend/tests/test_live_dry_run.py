@@ -38,6 +38,7 @@ def test_dry_run_accepts_fresh_bounded_entry_without_network_submission() -> Non
     assert result.accepted is True
     assert result.network_submission_enabled is False
     assert router.snapshot().accepted_total == 1
+    assert router.snapshot().accepted_entry_intents == 1
 
 
 def test_dry_run_rejects_stale_or_disconnected_books() -> None:

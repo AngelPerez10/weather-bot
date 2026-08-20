@@ -14,6 +14,24 @@ from weather_trader.weather import (
 )
 
 
+def test_ensemble_usage_checkpoint_survives_restart_for_same_utc_day() -> None:
+    provider = OpenMeteoEnsembleProvider(daily_weighted_call_budget=140_000)
+    provider.weighted_calls_today = 12_345
+
+    restored = OpenMeteoEnsembleProvider(daily_weighted_call_budget=140_000)
+    restored.restore_usage(provider.usage_snapshot())
+
+    assert restored.weighted_calls_today == 12_345
+    assert restored.usage_snapshot()["utc_date"] == datetime.now(UTC).date().isoformat()
+
+
+def test_ensemble_usage_checkpoint_discards_an_old_utc_day() -> None:
+    provider = OpenMeteoEnsembleProvider(daily_weighted_call_budget=140_000)
+    provider.restore_usage({"utc_date": "2020-01-01", "weighted_calls": 139_999})
+
+    assert provider.weighted_calls_today == 0
+
+
 def test_ensemble_projects_observed_and_bias_corrected_extremes() -> None:
     provider = OpenMeteoEnsembleProvider(max_bias_celsius=Decimal(3))
     payload = {

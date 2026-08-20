@@ -34,6 +34,13 @@ def test_snapshot_and_deltas_rebuild_order_book() -> None:
     assert book.best_bid == Decimal("0.55")
     assert book.best_ask is None
     assert book.timestamp_ms == 2
+    assert book.validated_at_ms == book.received_at_ms
+
+
+def test_clone_preserves_websocket_validation_timestamp() -> None:
+    book = LocalOrderBook("token", validated_at_ms=1234, synchronized=True)
+
+    assert book.clone().validated_at_ms == 1234
 
 
 def test_delta_before_snapshot_fails_closed() -> None:
@@ -58,6 +65,7 @@ def test_order_book_microstructure_metrics() -> None:
     assert book.imbalance() == Decimal(5) / Decimal(15)
     assert book.ask_depth_between(Decimal("0.49"), Decimal("0.51")) == Decimal(2)
     assert book.ask_depth_at_or_below(Decimal("0.51")) == Decimal(2)
+    assert book.ask_depth_at_price(Decimal("0.50")) == Decimal(2)
 
 
 def test_complementary_ask_creates_real_synthetic_exit_bid() -> None:

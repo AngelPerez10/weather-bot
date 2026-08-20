@@ -8,15 +8,16 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from html import escape
+from math import ceil
 from time import perf_counter
 from zoneinfo import ZoneInfo
 
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from weather_trader.api.store import ReadModel
 from weather_trader.config import ExecutionMode, Settings
 from weather_trader.database import Database, DiscoveryRepository, PaperRepository
-from weather_trader.discovery.gamma import GammaClient
+from weather_trader.discovery.gamma import GammaClient, MarketResolution
 from weather_trader.discovery.service import MarketDiscoveryService
 from weather_trader.domain.models import (
     DiscoveredMarket,
@@ -28,6 +29,8 @@ from weather_trader.execution import (
     DryRunExecutionPolicy,
     DryRunExecutionRouter,
     DryRunOrderIntent,
+    LiveExecutionConfig,
+    LiveExecutionRouter,
     OrderSide,
     TimeInForce,
 )
@@ -54,12 +57,18 @@ from weather_trader.resolution_rules import ResolutionRulesParser
 from weather_trader.signals.temperature_market import (
     QuestionTemperatureRange,
     TemperatureQuestionParser,
+    celsius_to_unit,
 )
 from weather_trader.weather import (
     AviationWeatherProvider,
+    CheckWxObservationProvider,
     EnsembleExtremeForecast,
     EnsembleForecastRequest,
     OpenMeteoEnsembleProvider,
+    PrimaryDailyExtrema,
+    WeatherCompanyObservationProvider,
+    WeatherProviderError,
+    WeatherUndergroundDailyProvider,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,6 +82,7 @@ def _telegram_text(value: object) -> str:
 
 def _position_exit_status(value: str) -> str:
     return {
+        "waiting_for_book": "Esperando datos frescos del libro",
         "confirming_entry": "Confirmando la entrada",
         "waiting_fresh_book": "Esperando libro fresco",
         "waiting_buyer_0.99": "Esperando comprador real a 99¢",
@@ -82,12 +92,38 @@ def _position_exit_status(value: str) -> str:
 
 
 def _short_duration(seconds: float) -> str:
-    seconds = max(0, int(seconds))
+    """Return a compact duration that stays readable at every scale."""
+
+    seconds = max(0, round(float(seconds)))
     if seconds < 60:
         return f"{seconds}s"
     if seconds < 3600:
-        return f"{seconds // 60}m {seconds % 60}s"
-    return f"{seconds // 3600}h {(seconds % 3600) // 60}m"
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    if seconds < 86400:
+        return f"{seconds // 3600}h {(seconds % 3600) // 60:02d}m"
+    return f"{seconds // 86400}d {(seconds % 86400) // 3600:02d}h"
+
+
+def _paper_trade_reason(value: object) -> str:
+    """Translate internal close codes into an operator-friendly explanation."""
+
+    reason = str(value).strip()
+    if reason in {"full_exit_0.99", "full_exit_0.99_taker"}:
+        return "Venta completa ejecutada al encontrar comprador real a 99¢."
+    if reason == "full_gtc_exit_0.99":
+        return "La orden de salida completa publicada a 99¢ fue llenada por el mercado."
+    if reason in {"resolved", "resolution"}:
+        return "Mercado resuelto; la posición se cerró al liquidarse el resultado."
+    if reason == "market_resolution_win":
+        return "Gamma confirmó el resultado ganador y el mercado se liquidó a $1."
+    if reason == "market_resolution_loss":
+        return "Gamma confirmó el resultado perdedor y el mercado se liquidó a $0."
+    if reason.startswith("full_exit_"):
+        price = reason.removeprefix("full_exit_").replace("_", " ")
+        return f"Venta completa ejecutada al precio objetivo de {price}."
+    if not reason:
+        return "Cierre registrado por el motor de paper trading."
+    return reason.replace("_", " ").capitalize() + "."
 
 
 @dataclass(frozen=True)
@@ -128,6 +164,35 @@ class DiscoveryRuntime:
         self._market_stream_token_shards: tuple[tuple[str, ...], ...] = ()
         self._market_stream_tokens: tuple[str, ...] = ()
         self._weather = AviationWeatherProvider()
+        self._primary_weather = WeatherUndergroundDailyProvider(
+            timeout_seconds=settings.http_timeout_seconds
+        )
+        checkwx_api_key = (
+            settings.checkwx_api_key.get_secret_value()
+            if settings.checkwx_api_key is not None
+            else None
+        )
+        self._fast_weather = (
+            CheckWxObservationProvider(
+                checkwx_api_key,
+                base_url=str(settings.checkwx_base_url),
+            )
+            if checkwx_api_key
+            else None
+        )
+        twc_api_key = (
+            settings.twc_api_key.get_secret_value()
+            if settings.twc_api_key is not None
+            else None
+        )
+        self._twc_weather = (
+            WeatherCompanyObservationProvider(
+                twc_api_key,
+                base_url=str(settings.twc_base_url),
+            )
+            if settings.twc_enabled and twc_api_key
+            else None
+        )
         open_meteo_api_key = (
             settings.open_meteo_api_key.get_secret_value()
             if settings.open_meteo_api_key is not None
@@ -138,9 +203,7 @@ class DiscoveryRuntime:
             base_url=str(settings.open_meteo_ensemble_base_url),
             api_key=open_meteo_api_key,
             models=settings.open_meteo_ensemble_models,
-            daily_weighted_call_budget=(
-                settings.open_meteo_daily_weighted_call_budget
-            ),
+            daily_weighted_call_budget=(settings.open_meteo_daily_weighted_call_budget),
         )
         self._question_parser = TemperatureQuestionParser()
         self._paper = PaperTradingEngine(settings)
@@ -151,6 +214,37 @@ class DiscoveryRuntime:
                     settings.paper_exit_book_max_age_seconds,
                 ),
                 max_order_notional=settings.paper_max_order_notional,
+                final_exit_price=settings.paper_exit_final,
+            )
+        )
+        self._live_execution = LiveExecutionRouter(
+            LiveExecutionConfig(
+                enabled=settings.live_execution_enabled,
+                manual_approval=settings.live_manual_approval,
+                private_key=(
+                    settings.live_private_key.get_secret_value()
+                    if settings.live_private_key is not None
+                    else None
+                ),
+                api_key=(
+                    settings.live_api_key.get_secret_value()
+                    if settings.live_api_key is not None
+                    else None
+                ),
+                api_secret=(
+                    settings.live_api_secret.get_secret_value()
+                    if settings.live_api_secret is not None
+                    else None
+                ),
+                api_passphrase=(
+                    settings.live_api_passphrase.get_secret_value()
+                    if settings.live_api_passphrase is not None
+                    else None
+                ),
+                funder=settings.live_funder_address,
+                signature_type=settings.live_signature_type,
+                max_total_notional=settings.live_max_total_notional,
+                max_order_notional=settings.live_max_order_notional,
                 final_exit_price=settings.paper_exit_final,
             )
         )
@@ -173,7 +267,18 @@ class DiscoveryRuntime:
         self._dry_run_mirrored_trade_ids: set[str] = set()
         self._telegram_summary_dates: set[date] = set()
         self._weather_cache: dict[tuple[str, datetime], Observation] = {}
+        # TWC Currents On Demand is blended data. Keep it outside the execution
+        # extrema cache so it can accelerate WU refreshes without silently
+        # becoming contractual evidence.
+        self._twc_weather_cache: dict[str, Observation] = {}
+        self._primary_extrema_cache: dict[tuple[str, date], StationExtrema] = {}
+        self._primary_source_full_refreshed_at: datetime | None = None
+        self._primary_source_last_station_refresh: dict[str, datetime] = {}
+        self._primary_source_retry_until: dict[str, datetime] = {}
         self._weather_refreshed_at: datetime | None = None
+        self._hot_weather_refreshed_at: datetime | None = None
+        self._fast_weather_refreshed_at: datetime | None = None
+        self._twc_weather_refreshed_at: datetime | None = None
         self._forecast_cache: dict[tuple[str, date], EnsembleExtremeForecast] = {}
         self._forecast_refreshed_at: datetime | None = None
         self._forecast_attempted_station_ids: set[tuple[str, date]] = set()
@@ -183,10 +288,14 @@ class DiscoveryRuntime:
         self._refresh_lock = asyncio.Lock()
         self._paper_lock = asyncio.Lock()
         self._paper_data_lock = asyncio.Lock()
+        # A newly published station observation can invalidate several
+        # temperature strikes at once. Wake the paper cycle immediately rather
+        # than waiting for the periodic safety scan.
+        self._paper_cycle_wakeup = asyncio.Event()
         self._paper_checkpoint = PaperCheckpointStore(settings.paper_checkpoint_path)
         self._paper_checkpoint_lock = asyncio.Lock()
-        self._paper_persistence_queue: asyncio.Queue[_PaperPersistenceBatch] = (
-            asyncio.Queue(maxsize=settings.paper_persistence_queue_max_batches)
+        self._paper_persistence_queue: asyncio.Queue[_PaperPersistenceBatch] = asyncio.Queue(
+            maxsize=settings.paper_persistence_queue_max_batches
         )
         self._paper_persistence_dropped_batches = 0
         self._paper_persistence_task: asyncio.Task[None] | None = None
@@ -203,8 +312,26 @@ class DiscoveryRuntime:
         self._paper_last_market_update_at: datetime | None = None
         self._paper_market_update_count = 0
         self._paper_weather_refresh_error: str | None = None
+        self._paper_hot_weather_refresh_error: str | None = None
+        self._paper_hot_weather_station_count = 0
+        self._paper_fast_weather_refresh_error: str | None = None
+        self._paper_primary_source_refresh_error: str | None = None
+        self._paper_primary_source_last_success_at: datetime | None = None
+        self._paper_primary_source_station_count = 0
+        self._paper_primary_source_disagreement_count = 0
+        self._paper_fast_weather_station_count = 0
+        self._paper_fast_weather_effective_interval_seconds: float | None = None
+        self._paper_twc_weather_refresh_error: str | None = None
+        self._paper_twc_weather_station_count = 0
+        self._paper_twc_weather_effective_interval_seconds: float | None = None
         self._paper_forecast_refresh_error: str | None = None
         self._paper_forecast_refresh_ms: float | None = None
+        self._paper_resolution_last_checked_at: datetime | None = None
+        self._paper_resolution_error: str | None = None
+        self._paper_resolution_checked_count = 0
+        self._paper_resolution_settled_wins = 0
+        self._paper_resolution_settled_losses = 0
+        self._paper_resolution_closed_unresolved_count = 0
         self._paper_discovered_market_count = 0
         self._paper_prepared_market_count = 0
         self._paper_candidate_count = 0
@@ -214,6 +341,17 @@ class DiscoveryRuntime:
         self._paper_candidates: dict[str, PaperCandidate] = {}
         self._paper_outcome_pairs: dict[str, tuple[str, str]] = {}
         self._paper_hot_stream_tokens: tuple[str, ...] = ()
+        self._paper_entry_inputs_revision = 0
+        self._paper_last_full_entry_revision = -1
+        self._paper_force_full_entry_sweep = True
+        self._paper_pending_entry_station_ids: set[str] = set()
+        self._paper_stream_was_entry_ready = False
+        self._paper_full_entry_sweep_count = 0
+        self._paper_targeted_entry_sweep_count = 0
+        self._paper_targeted_entry_candidate_count = 0
+        self._paper_maintenance_sweep_count = 0
+        self._paper_weather_bootstrap_station_count = 0
+        self._paper_weather_incremental_station_count = 0
         self._tasks: list[asyncio.Task[None]] = []
         self.last_success_at: datetime | None = None
         self.last_error: str | None = None
@@ -240,22 +378,35 @@ class DiscoveryRuntime:
                 self._run_paper_persistence(),
                 name="weather-paper-persistence",
             )
-        self._tasks.append(
-            asyncio.create_task(self._run(), name="weather-market-discovery")
-        )
+        self._tasks.append(asyncio.create_task(self._run(), name="weather-market-discovery"))
         if self._settings.execution_mode is ExecutionMode.PAPER:
             self._tasks.append(
-                asyncio.create_task(
-                    self._run_paper_data(), name="weather-paper-data-preloader"
-                )
+                asyncio.create_task(self._run_paper_data(), name="weather-paper-data-preloader")
             )
             self._tasks.append(
-                asyncio.create_task(self._run_paper(), name="weather-paper-shadow")
+                asyncio.create_task(
+                    self._run_hot_weather(),
+                    name="weather-priority-metar",
+                )
             )
+            if self._twc_weather is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_twc_weather(),
+                        name="weather-twc-comparison",
+                    )
+                )
+            self._tasks.append(asyncio.create_task(self._run_paper(), name="weather-paper-shadow"))
             self._tasks.append(
                 asyncio.create_task(
                     self._run_paper_market_reactor(),
                     name="weather-paper-market-reactor",
+                )
+            )
+            self._tasks.append(
+                asyncio.create_task(
+                    self._run_paper_resolutions(),
+                    name="weather-paper-resolution-reconciler",
                 )
             )
         await self._telegram.start()
@@ -300,6 +451,11 @@ class DiscoveryRuntime:
         await self._client.aclose()
         await self._clob.aclose()
         await self._weather.aclose()
+        await self._primary_weather.aclose()
+        if self._fast_weather is not None:
+            await self._fast_weather.aclose()
+        if self._twc_weather is not None:
+            await self._twc_weather.aclose()
         await self._forecast.aclose()
         await self._database.close()
 
@@ -310,6 +466,8 @@ class DiscoveryRuntime:
             # Discovery must keep trading from the fresh Gamma snapshot even
             # when the audit database is unavailable.
             self._read_model.replace(rows)
+            self._paper_entry_inputs_revision += 1
+            self._paper_force_full_entry_sweep = True
             self.last_success_at = datetime.now(UTC)
             try:
                 await self._repository.upsert(rows)
@@ -322,9 +480,7 @@ class DiscoveryRuntime:
                 )
             else:
                 self.last_error = None
-                logger.info(
-                    "Discovery refresh persisted %d temperature markets", len(rows)
-                )
+                logger.info("Discovery refresh persisted %d temperature markets", len(rows))
             return len(rows)
 
     async def _run(self) -> None:
@@ -339,6 +495,9 @@ class DiscoveryRuntime:
 
     async def _run_paper(self) -> None:
         while True:
+            # Clear before the cycle so an observation arriving during the
+            # cycle remains set and triggers another pass immediately after it.
+            self._paper_cycle_wakeup.clear()
             try:
                 if not self._read_model.markets:
                     await self.refresh()
@@ -347,7 +506,13 @@ class DiscoveryRuntime:
                 self._paper.last_error = type(exc).__name__
                 logger.exception("Paper/shadow cycle failed")
                 self._sync_paper_read_model()
-            await asyncio.sleep(self._settings.paper_cycle_seconds)
+            try:
+                await asyncio.wait_for(
+                    self._paper_cycle_wakeup.wait(),
+                    timeout=self._settings.paper_cycle_seconds,
+                )
+            except TimeoutError:
+                pass
 
     async def _run_paper_data(self) -> None:
         """Preload observations and ensembles outside the execution hot path."""
@@ -357,14 +522,59 @@ class DiscoveryRuntime:
                 if self._read_model.markets:
                     async with self._paper_data_lock:
                         now = datetime.now(UTC)
+                        if self._fast_weather is not None:
+                            station_count = len(self._active_observation_station_ids(now))
+                            request_batches = max(1, ceil(station_count / 25))
+                            budget_interval = (
+                                86_400
+                                * request_batches
+                                / self._settings.checkwx_daily_request_budget
+                            )
+                            fast_interval = max(
+                                self._settings.paper_fast_weather_refresh_seconds,
+                                budget_interval,
+                            )
+                            self._paper_fast_weather_effective_interval_seconds = fast_interval
+                            if (
+                                self._fast_weather_refreshed_at is None
+                                or (now - self._fast_weather_refreshed_at).total_seconds()
+                                >= fast_interval
+                            ):
+                                await self._refresh_fast_weather(now)
                         if (
                             self._weather_refreshed_at is None
                             or now - self._weather_refreshed_at
-                            >= timedelta(
-                                seconds=self._settings.paper_weather_refresh_seconds
-                            )
+                            >= timedelta(seconds=self._settings.paper_weather_refresh_seconds)
                         ):
                             await self._refresh_weather(now)
+                        retry_station_ids = {
+                            station_id
+                            for station_id, retry_until in (
+                                self._primary_source_retry_until.items()
+                            )
+                            if retry_until >= now
+                            and (
+                                station_id not in self._primary_source_last_station_refresh
+                                or now - self._primary_source_last_station_refresh[station_id]
+                                >= timedelta(
+                                    seconds=(
+                                        self._settings.paper_primary_source_priority_refresh_seconds
+                                    )
+                                )
+                            )
+                        }
+                        full_primary_due = bool(
+                            self._primary_source_full_refreshed_at is None
+                            or now - self._primary_source_full_refreshed_at
+                            >= timedelta(
+                                seconds=(self._settings.paper_primary_source_refresh_seconds)
+                            )
+                        )
+                        if full_primary_due or retry_station_ids:
+                            await self._refresh_primary_sources(
+                                now,
+                                station_ids=None if full_primary_due else retry_station_ids,
+                            )
                         active_station_dates = set(self._active_forecast_stations(now))
                         self._forecast_attempted_station_ids.intersection_update(
                             active_station_dates
@@ -373,20 +583,145 @@ class DiscoveryRuntime:
                         forecast_due = (
                             self._forecast_refreshed_at is None
                             or now - self._forecast_refreshed_at
-                            >= timedelta(
-                                seconds=self._settings.paper_forecast_refresh_seconds
-                            )
+                            >= timedelta(seconds=self._settings.paper_forecast_refresh_seconds)
                         )
                         if forecast_due or not requestable.issubset(
                             self._forecast_attempted_station_ids
                         ):
                             await self._refresh_forecasts(now)
+                            await self._persist_forecast_usage_checkpoint()
             except Exception as exc:
                 # Cached data remains usable within its normal freshness limits.
                 # Provider latency or failure must never freeze book processing.
                 self._paper_forecast_refresh_error = type(exc).__name__
                 logger.exception("Paper weather/forecast preload failed")
             await asyncio.sleep(self._settings.paper_data_loop_seconds)
+
+    async def _run_hot_weather(self) -> None:
+        """Keep the bounded first-mover METAR lane outside slower preload work."""
+
+        while True:
+            try:
+                if self._read_model.markets:
+                    await self._refresh_hot_weather(datetime.now(UTC))
+            except Exception as exc:  # noqa: BLE001 - keep the independent task alive
+                self._paper_hot_weather_refresh_error = type(exc).__name__
+                logger.warning(
+                    "Priority METAR loop unavailable; full NOAA refresh remains active: %s",
+                    type(exc).__name__,
+                )
+            await asyncio.sleep(self._settings.paper_hot_weather_refresh_seconds)
+
+    async def _run_twc_weather(self) -> None:
+        """Poll TWC independently so comparison traffic cannot block trading."""
+
+        while True:
+            interval = float(self._settings.twc_refresh_seconds)
+            try:
+                now = datetime.now(UTC)
+                station_ids = self._active_observation_station_ids(now)
+                self._paper_twc_weather_station_count = len(station_ids)
+                priority_station_ids = self._priority_observation_station_ids(
+                    now, limit=self._settings.twc_priority_station_count
+                )
+                if priority_station_ids and self._twc_weather is not None:
+                    # CoD accepts one ICAO per request. Spread complete sweeps
+                    # over the day so the 50k/day trial cap cannot be exceeded.
+                    # Only the most actionable stations use this fast lane;
+                    # NOAA continues to cover the complete market universe.
+                    budget_interval = (
+                        86_400
+                        * len(priority_station_ids)
+                        / self._settings.twc_daily_request_budget
+                    )
+                    interval = max(interval, budget_interval)
+                    self._paper_twc_weather_effective_interval_seconds = interval
+                    await self._refresh_twc_weather(now, priority_station_ids)
+            except Exception as exc:  # noqa: BLE001 - keep comparison task alive
+                self._paper_twc_weather_refresh_error = type(exc).__name__
+                logger.warning(
+                    "TWC comparison refresh unavailable; execution feeds remain active: %s",
+                    type(exc).__name__,
+                )
+            await asyncio.sleep(interval)
+
+    async def _run_paper_resolutions(self) -> None:
+        """Reconcile inventory that has left active Gamma discovery."""
+
+        while True:
+            try:
+                await self._reconcile_paper_resolutions()
+            except Exception as exc:
+                self._paper_resolution_error = type(exc).__name__
+                logger.exception("Paper market resolution reconciliation failed")
+            await asyncio.sleep(self._settings.paper_market_resolution_refresh_seconds)
+
+    async def _reconcile_paper_resolutions(self) -> None:
+        market_ids = sorted(
+            set(self._paper.positions)
+            | {
+                order.market_id
+                for order in self._paper.orders.values()
+                if order.status in {"OPEN", "PARTIAL"}
+            }
+        )
+        if not market_ids:
+            self._paper_resolution_last_checked_at = datetime.now(UTC)
+            self._paper_resolution_error = None
+            self._paper_resolution_checked_count = 0
+            self._paper_resolution_closed_unresolved_count = 0
+            return
+        semaphore = asyncio.Semaphore(self._settings.paper_market_resolution_max_concurrency)
+
+        async def fetch(market_id: str) -> MarketResolution:
+            async with semaphore:
+                return await self._client.get_market_resolution(market_id)
+
+        results = await asyncio.gather(
+            *(fetch(market_id) for market_id in market_ids),
+            return_exceptions=True,
+        )
+        checked_at = datetime.now(UTC)
+        changed = False
+        failures: list[str] = []
+        closed_unresolved = 0
+        async with self._paper_lock:
+            for market_id, result in zip(market_ids, results, strict=True):
+                if isinstance(result, BaseException):
+                    failures.append(type(result).__name__)
+                    continue
+                if not result.closed:
+                    continue
+                status = self._paper.reconcile_closed_market(
+                    market_id,
+                    result.outcome_prices if result.resolved else {},
+                    checked_at,
+                )
+                if status == "settled_win":
+                    self._paper_resolution_settled_wins += 1
+                    changed = True
+                elif status == "settled_loss":
+                    self._paper_resolution_settled_losses += 1
+                    changed = True
+                elif status == "orders_cancelled":
+                    changed = True
+                elif status == "closed_unresolved_orders_cancelled":
+                    closed_unresolved += 1
+                    changed = True
+                elif status == "closed_unresolved":
+                    closed_unresolved += 1
+            self._paper_resolution_last_checked_at = checked_at
+            self._paper_resolution_checked_count = len(market_ids)
+            self._paper_resolution_closed_unresolved_count = closed_unresolved
+            self._paper_resolution_error = ",".join(sorted(set(failures))) or None
+            if changed:
+                self._sync_paper_read_model()
+                self._notify_paper_events()
+                batch = self._paper_persistence_batch((), include_state=True)
+            else:
+                batch = None
+        if batch is not None:
+            await self._enqueue_persistence(batch)
 
     async def _run_paper_market_reactor(self) -> None:
         """Evaluate entries and exits on every synchronized CLOB update."""
@@ -402,21 +737,25 @@ class DiscoveryRuntime:
                 await asyncio.sleep(0.1)
                 continue
             waiters = {
-                asyncio.create_task(
-                    stream.wait_for_update(versions[stream], timeout=1.0)
-                ): stream
+                asyncio.create_task(stream.wait_for_update(versions[stream], timeout=1.0)): stream
                 for stream in streams
             }
-            done, pending = await asyncio.wait(
-                waiters, return_when=asyncio.FIRST_COMPLETED
-            )
+            done, pending = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            update_detected = False
             for task in done:
                 stream = waiters[task]
+                previous_version = versions[stream]
                 versions[stream] = task.result()
+                update_detected = update_detected or versions[stream] != previous_version
+            update_detected = update_detected or any(
+                stream.update_version != versions.get(stream, 0) for stream in streams
+            )
+            if update_detected and self._settings.paper_market_reactor_coalesce_ms > 0:
+                await asyncio.sleep(self._settings.paper_market_reactor_coalesce_ms / 1000)
             for stream in streams:
                 if stream.update_version == versions.get(stream, 0):
                     # A completed timeout has no data; another shard may have
@@ -427,9 +766,7 @@ class DiscoveryRuntime:
                     updated_token_ids = stream.drain_updated_token_ids()
                 if not updated_token_ids:
                     continue
-                candidates, books = self._stream_update_candidates(
-                    stream, updated_token_ids
-                )
+                candidates, books = self._stream_update_candidates(stream, updated_token_ids)
                 if not books:
                     continue
                 persistence_batch: _PaperPersistenceBatch | None = None
@@ -484,6 +821,7 @@ class DiscoveryRuntime:
     async def paper_cycle(self) -> None:
         cycle_started = perf_counter()
         now = datetime.now(UTC)
+        cycle_input_revision = self._paper_entry_inputs_revision
         outcome_pairs = self._outcome_pairs()
         prepared: list[
             tuple[
@@ -497,9 +835,7 @@ class DiscoveryRuntime:
         ] = []
         token_ids: list[str] = []
         self._paper_discovered_market_count = sum(
-            1
-            for spec in self._read_model.specs.values()
-            if self._is_market_local_today(spec, now)
+            1 for spec in self._read_model.specs.values() if self._is_market_local_today(spec, now)
         )
         for market in self._read_model.markets.values():
             spec = self._read_model.specs.get(market.market_id)
@@ -521,12 +857,7 @@ class DiscoveryRuntime:
                 (item for item in market.outcomes if item.label.casefold() == "yes"),
                 None,
             )
-            if (
-                represented is None
-                or extrema is None
-                or no_outcome is None
-                or yes_outcome is None
-            ):
+            if represented is None or extrema is None or no_outcome is None or yes_outcome is None:
                 continue
             prepared.append(
                 (
@@ -541,12 +872,8 @@ class DiscoveryRuntime:
             token_ids.extend((no_outcome.token_id, yes_outcome.token_id))
         self._paper_prepared_market_count = len(prepared)
         self._paper_station_count = len({item[1].station_id for item in prepared})
-        self._paper_weather_station_count = len(
-            {item[3].station_id for item in prepared}
-        )
-        retained_token_ids = [
-            position.token_id for position in self._paper.positions.values()
-        ] + [
+        self._paper_weather_station_count = len({item[3].station_id for item in prepared})
+        retained_token_ids = [position.token_id for position in self._paper.positions.values()] + [
             order.token_id
             for order in self._paper.orders.values()
             if order.status in {"OPEN", "PARTIAL"}
@@ -555,9 +882,7 @@ class DiscoveryRuntime:
         for token_id in tuple(retained_token_ids):
             pair = outcome_pairs.get(token_id)
             retained_stream_token_ids.update(pair or ())
-        token_ids.extend(
-            position.token_id for position in self._paper.positions.values()
-        )
+        token_ids.extend(position.token_id for position in self._paper.positions.values())
         token_ids.extend(
             order.token_id
             for order in self._paper.orders.values()
@@ -575,9 +900,7 @@ class DiscoveryRuntime:
             except Exception:
                 if not self._book_cache:
                     raise
-                logger.warning(
-                    "CLOB REST reconciliation failed; retaining fresh stream cache"
-                )
+                logger.warning("CLOB REST reconciliation failed; retaining fresh stream cache")
             else:
                 self._book_cache.update(
                     {token_id: book.clone() for token_id, book in reconciled.items()}
@@ -593,11 +916,23 @@ class DiscoveryRuntime:
                 self._book_reconciled_at = now
                 reconciled_now = True
         for stream in self._market_streams:
+            stream_validation_ms: int | None = None
+            if (
+                stream.connected
+                and stream.last_message_at is not None
+                and now - stream.last_message_at <= timedelta(seconds=15)
+            ):
+                # PONGs prove that the subscription is alive. A synchronized
+                # token that remained silent is still current: Polymarket
+                # would have pushed any price mutation over this connection.
+                stream_validation_ms = int(now.timestamp() * 1000)
             for token_id, stream_book in stream.books.items():
                 if token_id not in token_ids or not stream_book.synchronized:
                     continue
                 cached_book = self._book_cache.get(token_id)
                 live_book = stream_book.clone()
+                if stream_validation_ms is not None:
+                    live_book.validated_at_ms = stream_validation_ms
                 if cached_book is not None:
                     live_book.tick_size = cached_book.tick_size
                     live_book.min_order_size = cached_book.min_order_size
@@ -609,6 +944,8 @@ class DiscoveryRuntime:
                         # A quiet WebSocket token can retain an old initial
                         # snapshot. Never let it overwrite a REST snapshot that
                         # was received more recently.
+                        if stream_validation_ms is not None:
+                            cached_book.validated_at_ms = stream_validation_ms
                         continue
                 self._book_cache[token_id] = live_book
         books = {
@@ -636,6 +973,14 @@ class DiscoveryRuntime:
                         forecast=self._forecast_cache.get(
                             ((spec.station_id or "").upper(), spec.local_date)
                         ),
+                        primary_extrema=self._primary_extrema_cache.get(
+                            ((spec.station_id or "").upper(), spec.local_date)
+                        ),
+                        secondary_extrema=self._secondary_extrema_by_source(
+                            (spec.station_id or "").upper(),
+                            spec.timezone or "UTC",
+                            spec.local_date,
+                        ),
                         outcome="No",
                         tick_size=no_book.tick_size,
                         min_order_size=no_book.min_order_size,
@@ -653,6 +998,14 @@ class DiscoveryRuntime:
                         book=yes_book,
                         forecast=self._forecast_cache.get(
                             ((spec.station_id or "").upper(), spec.local_date)
+                        ),
+                        primary_extrema=self._primary_extrema_cache.get(
+                            ((spec.station_id or "").upper(), spec.local_date)
+                        ),
+                        secondary_extrema=self._secondary_extrema_by_source(
+                            (spec.station_id or "").upper(),
+                            spec.timezone or "UTC",
+                            spec.local_date,
                         ),
                         outcome="Yes",
                         tick_size=yes_book.tick_size,
@@ -676,19 +1029,48 @@ class DiscoveryRuntime:
         await self._ensure_market_stream(list(self._paper_hot_stream_tokens))
         persistence_batch: _PaperPersistenceBatch | None = None
         async with self._paper_lock:
-            self._paper_candidates = {
-                candidate.token_id: candidate for candidate in candidates
-            }
+            self._paper_candidates = {candidate.token_id: candidate for candidate in candidates}
             self._paper_outcome_pairs = outcome_pairs
+            stream_entry_ready = self._market_stream_connected()
+            pending_station_ids = set(self._paper_pending_entry_station_ids)
+            evaluate_full_entries = bool(
+                stream_entry_ready
+                and (not self._paper_stream_was_entry_ready or self._paper_force_full_entry_sweep)
+            )
+            evaluate_targeted_entries = bool(
+                stream_entry_ready and not evaluate_full_entries and pending_station_ids
+            )
+            entry_candidates = (
+                candidates
+                if evaluate_full_entries
+                else [
+                    candidate
+                    for candidate in candidates
+                    if (candidate.spec.station_id or "").upper() in pending_station_ids
+                ]
+            )
             changed, new_signals = self._paper.cycle(
                 candidates,
                 now,
-                [
-                    trade
-                    for stream in self._market_streams
-                    for trade in stream.drain_trades()
-                ],
+                [trade for stream in self._market_streams for trade in stream.drain_trades()],
+                allow_new_entries=stream_entry_ready,
+                evaluate_entries=(evaluate_full_entries or evaluate_targeted_entries),
+                entry_candidates=entry_candidates,
             )
+            self._paper_stream_was_entry_ready = stream_entry_ready
+            if evaluate_full_entries:
+                self._paper_last_full_entry_revision = cycle_input_revision
+                if self._paper_entry_inputs_revision == cycle_input_revision:
+                    self._paper_force_full_entry_sweep = False
+                    self._paper_pending_entry_station_ids.clear()
+                self._paper_full_entry_sweep_count += 1
+            elif evaluate_targeted_entries:
+                if self._paper_entry_inputs_revision == cycle_input_revision:
+                    self._paper_pending_entry_station_ids.difference_update(pending_station_ids)
+                self._paper_targeted_entry_sweep_count += 1
+                self._paper_targeted_entry_candidate_count += len(entry_candidates)
+            else:
+                self._paper_maintenance_sweep_count += 1
             self._sync_paper_read_model()
             self._notify_paper_events()
             self._maybe_send_daily_summary(now)
@@ -794,9 +1176,18 @@ class DiscoveryRuntime:
                 await task
             except asyncio.CancelledError:
                 pass
-            except (ConnectionClosed, OrderBookDesynchronizedError) as exc:
-                logger.warning(
-                    "Restarting failed market stream: %s", type(exc).__name__
+            except (
+                ConnectionClosed,
+                OrderBookDesynchronizedError,
+                WebSocketException,
+            ) as exc:
+                logger.warning("Restarting failed market stream: %s", type(exc).__name__)
+            except Exception as exc:
+                # A completed stream task must never poison every future paper
+                # cycle. Rebuild the shard and keep exits alive from REST.
+                logger.exception(
+                    "Replacing unexpectedly failed market stream: %s",
+                    type(exc).__name__,
                 )
         self._market_streams = [MarketWebSocketClient() for _ in shards]
         self._market_stream_stops = [asyncio.Event() for _ in shards]
@@ -834,9 +1225,7 @@ class DiscoveryRuntime:
         if len(complete_universe) <= maximum_tokens:
             return tuple(sorted(complete_universe))
 
-        ranked_markets: dict[str, tuple[Decimal, Decimal, Decimal, tuple[str, ...]]] = (
-            {}
-        )
+        ranked_markets: dict[str, tuple[Decimal, Decimal, Decimal, tuple[str, ...]]] = {}
         for candidate in candidates:
             ask = candidate.book.best_ask
             if ask is None:
@@ -875,18 +1264,267 @@ class DiscoveryRuntime:
         for _, _, _, pair in sorted(
             ranked_markets.values(), key=lambda item: item[:3], reverse=True
         ):
-            if (
-                len(selected | set(pair))
-                > maximum_tokens
-            ):
+            if len(selected | set(pair)) > maximum_tokens:
                 continue
             selected.update(pair)
         return tuple(sorted(selected))
 
     async def _refresh_weather(self, now: datetime) -> None:
-        station_ids = sorted(
+        station_ids = self._active_observation_station_ids(now)
+        cached_station_ids = {station_id for station_id, _ in self._weather_cache}
+        bootstrap_station_ids = [
+            station_id for station_id in station_ids if station_id not in cached_station_ids
+        ]
+        incremental_station_ids = [
+            station_id for station_id in station_ids if station_id in cached_station_ids
+        ]
+        self._paper_weather_bootstrap_station_count = len(bootstrap_station_ids)
+        self._paper_weather_incremental_station_count = len(incremental_station_ids)
+
+        async def fetch_group(ids: list[str], hours: int) -> list[Observation]:
+            if not ids:
+                return []
+            return await self._weather.observations_for_stations(ids, hours=hours)
+
+        groups = [
+            (bootstrap_station_ids, 48),
+            (incremental_station_ids, 2),
+        ]
+        results = await asyncio.gather(
+            *(fetch_group(ids, hours) for ids, hours in groups if ids),
+            return_exceptions=True,
+        )
+        observations: list[Observation] = []
+        failures: list[str] = []
+        for result in results:
+            if isinstance(result, BaseException):
+                failures.append(type(result).__name__)
+            else:
+                observations.extend(result)
+        if failures:
+            # Successful station groups still update. Cached reports remain
+            # available when another chunk has a transient provider failure.
+            self._paper_weather_refresh_error = ",".join(sorted(set(failures)))
+            logger.warning(
+                "Weather refresh partially unavailable: %s",
+                self._paper_weather_refresh_error,
+            )
+        else:
+            self._paper_weather_refresh_error = None
+        weather_changed, changed_station_ids = self._ingest_weather_observations(observations, now)
+        self._weather_refreshed_at = now
+        self._paper.last_weather_at = now
+        if weather_changed:
+            self._paper_entry_inputs_revision += 1
+            self._paper_pending_entry_station_ids.update(changed_station_ids)
+            self._paper_cycle_wakeup.set()
+
+    async def _refresh_fast_weather(self, now: datetime) -> None:
+        if self._fast_weather is None:
+            return
+        station_ids = self._active_observation_station_ids(now)
+        self._paper_fast_weather_station_count = len(station_ids)
+        try:
+            observations = await self._fast_weather.latest_observations_for_stations(station_ids)
+        except WeatherProviderError as exc:
+            self._paper_fast_weather_refresh_error = type(exc).__name__
+            logger.warning(
+                "Fast METAR refresh unavailable; NOAA remains active: %s",
+                type(exc).__name__,
+            )
+        else:
+            self._paper_fast_weather_refresh_error = None
+            weather_changed, changed_station_ids = self._ingest_weather_observations(
+                observations, now
+            )
+            if weather_changed:
+                self._paper_entry_inputs_revision += 1
+                self._paper_pending_entry_station_ids.update(changed_station_ids)
+                self._paper_cycle_wakeup.set()
+        finally:
+            self._fast_weather_refreshed_at = now
+
+    async def _refresh_hot_weather(self, now: datetime) -> None:
+        """Poll only the highest-priority official stations on the fast loop."""
+
+        station_ids = self._priority_observation_station_ids(now)
+        self._paper_hot_weather_station_count = len(station_ids)
+        if not station_ids:
+            self._hot_weather_refreshed_at = now
+            return
+        try:
+            observations = await self._weather.observations_for_stations(
+                station_ids, hours=2
+            )
+        except WeatherProviderError as exc:
+            self._paper_hot_weather_refresh_error = type(exc).__name__
+            logger.warning("Priority METAR refresh unavailable: %s", type(exc).__name__)
+        else:
+            self._paper_hot_weather_refresh_error = None
+            weather_changed, changed_station_ids = self._ingest_weather_observations(
+                observations, now
+            )
+            if weather_changed:
+                self._paper_entry_inputs_revision += 1
+                self._paper_pending_entry_station_ids.update(changed_station_ids)
+                self._paper_cycle_wakeup.set()
+        finally:
+            self._hot_weather_refreshed_at = now
+
+    async def _refresh_twc_weather(
+        self, now: datetime, station_ids: list[str]
+    ) -> None:
+        if self._twc_weather is None:
+            return
+        try:
+            observations = await self._twc_weather.latest_observations_for_stations(
+                station_ids
+            )
+        except WeatherProviderError as exc:
+            self._paper_twc_weather_refresh_error = type(exc).__name__
+            raise
+
+        changed_station_ids: set[str] = set()
+        for observation in observations:
+            station_id = observation.station_id.upper()
+            previous = self._twc_weather_cache.get(station_id)
+            if previous is not None and observation.observed_at < previous.observed_at:
+                continue
+            # A changing CoD validTime with the same rounded temperature is not
+            # a new station event. Trigger WU only on a changed observed value.
+            if (
+                previous is not None
+                and observation.temperature_celsius != previous.temperature_celsius
+            ):
+                changed_station_ids.add(station_id)
+            self._twc_weather_cache[station_id] = observation
+
+        if changed_station_ids and self._primary_source_full_refreshed_at is not None:
+            retry_until = now + timedelta(
+                seconds=self._settings.paper_primary_source_retry_seconds
+            )
+            for station_id in changed_station_ids:
+                self._primary_source_retry_until[station_id] = retry_until
+        if changed_station_ids:
+            self._paper_entry_inputs_revision += 1
+            self._paper_pending_entry_station_ids.update(changed_station_ids)
+            self._paper_cycle_wakeup.set()
+        self._paper_twc_weather_refresh_error = None
+        self._twc_weather_refreshed_at = now
+
+    def _active_primary_source_specs(self, now: datetime) -> dict[tuple[str, date], ResolutionSpec]:
+        specs: dict[tuple[str, date], ResolutionSpec] = {}
+        for spec in self._read_model.specs.values():
+            source = (spec.resolution_source or "").casefold()
+            if (
+                not self._is_market_local_today(spec, now)
+                or not spec.station_id
+                or spec.local_date is None
+                or not spec.timezone
+                or "wunderground.com/history/daily/" not in source
+            ):
+                continue
+            key = (spec.station_id.upper(), spec.local_date)
+            specs.setdefault(key, spec)
+        return specs
+
+    async def _refresh_primary_sources(
+        self, now: datetime, *, station_ids: set[str] | None
+    ) -> None:
+        active = self._active_primary_source_specs(now)
+        if station_ids is not None:
+            normalized = {station_id.upper() for station_id in station_ids}
+            active = {key: spec for key, spec in active.items() if key[0] in normalized}
+        self._paper_primary_source_station_count = len(active)
+        if not active:
+            if station_ids is None:
+                self._primary_source_full_refreshed_at = now
+            return
+
+        semaphore = asyncio.Semaphore(4)
+
+        async def fetch(
+            key: tuple[str, date], spec: ResolutionSpec
+        ) -> tuple[tuple[str, date], PrimaryDailyExtrema]:
+            assert spec.resolution_source is not None
+            assert spec.timezone is not None
+            async with semaphore:
+                extrema = await self._primary_weather.daily_extrema(
+                    source_url=spec.resolution_source,
+                    station_id=key[0],
+                    timezone=spec.timezone,
+                    local_date=key[1],
+                )
+            return key, extrema
+
+        results = await asyncio.gather(
+            *(fetch(key, spec) for key, spec in active.items()),
+            return_exceptions=True,
+        )
+        changed_station_ids: set[str] = set()
+        failures: list[str] = []
+        for key, result in zip(active, results, strict=True):
+            station_id, local_date = key
+            self._primary_source_last_station_refresh[station_id] = now
+            if isinstance(result, BaseException):
+                failures.append(f"{station_id}:{type(result).__name__}")
+                self._primary_source_retry_until[station_id] = now + timedelta(
+                    seconds=self._settings.paper_primary_source_retry_seconds
+                )
+                continue
+            _, primary = result
+            converted = StationExtrema(
+                station_id=station_id,
+                local_date=local_date,
+                maximum_celsius=primary.maximum_celsius,
+                minimum_celsius=primary.minimum_celsius,
+                latest_received_at=primary.fetched_at,
+                latest_observed_at=primary.latest_observed_at,
+                latest_provider_received_at=primary.fetched_at,
+                latest_source=self._primary_weather.name,
+            )
+            previous = self._primary_extrema_cache.get(key)
+            self._primary_extrema_cache[key] = converted
+            if previous is None or (
+                previous.maximum_celsius != converted.maximum_celsius
+                or previous.minimum_celsius != converted.minimum_celsius
+            ):
+                changed_station_ids.add(station_id)
+
+        active_keys = set(self._active_primary_source_specs(now))
+        self._primary_extrema_cache = {
+            key: value for key, value in self._primary_extrema_cache.items() if key in active_keys
+        }
+        if station_ids is None:
+            self._primary_source_full_refreshed_at = now
+        self._paper_primary_source_refresh_error = ",".join(sorted(failures)[:10]) or None
+        if len(failures) < len(active):
+            self._paper_primary_source_last_success_at = now
+        disagreements = 0
+        for (station_id, local_date), primary_extrema in self._primary_extrema_cache.items():
+            spec = active.get((station_id, local_date))
+            if spec is None or spec.timezone is None:
+                continue
+            secondary_extrema = self._extrema(station_id, spec.timezone, local_date)
+            if secondary_extrema is None:
+                continue
+            tolerance = self._settings.paper_primary_source_max_disagreement_celsius
+            if (
+                abs(primary_extrema.maximum_celsius - secondary_extrema.maximum_celsius) > tolerance
+                or abs(primary_extrema.minimum_celsius - secondary_extrema.minimum_celsius)
+                > tolerance
+            ):
+                disagreements += 1
+        self._paper_primary_source_disagreement_count = disagreements
+        if changed_station_ids:
+            self._paper_entry_inputs_revision += 1
+            self._paper_pending_entry_station_ids.update(changed_station_ids)
+            self._paper_cycle_wakeup.set()
+
+    def _active_observation_station_ids(self, now: datetime) -> list[str]:
+        return sorted(
             {
-                spec.station_id
+                spec.station_id.upper()
                 for spec in self._read_model.specs.values()
                 if self._is_market_local_today(spec, now)
                 and spec.station_id
@@ -895,31 +1533,90 @@ class DiscoveryRuntime:
                 and spec.station_id not in {"NOAA", "METAR"}
             }
         )
-        try:
-            observations = await self._weather.observations_for_stations(
-                station_ids, hours=48
+
+    def _priority_observation_station_ids(
+        self, now: datetime, *, limit: int | None = None
+    ) -> list[str]:
+        """Rank a bounded hot set by executable price and city-local timing."""
+
+        maximum = limit or self._settings.paper_hot_weather_station_count
+        scores: dict[str, tuple[int, Decimal, Decimal]] = {}
+        for candidate in self._paper_candidates.values():
+            station_id = (candidate.spec.station_id or "").upper()
+            if not station_id or not self._is_market_local_today(candidate.spec, now):
+                continue
+            ask = candidate.book.best_ask
+            actionable = int(
+                ask is not None
+                and self._settings.paper_reference_entry_floor
+                <= ask
+                <= self._settings.paper_max_entry_price
             )
-        except Exception as exc:
-            # Keep the last valid observation and let the ensemble continue to
-            # work. A transient NOAA outage must not skip the complete paper
-            # cycle or stop market-book processing.
-            logger.warning("Weather refresh unavailable: %s", type(exc).__name__)
-            self._paper_weather_refresh_error = type(exc).__name__
-            observations = []
-        else:
-            self._paper_weather_refresh_error = None
+            local_priority = self._paper._local_time_priority(candidate, now)
+            price_distance = (
+                -abs(ask - self._settings.paper_reference_target_entry)
+                if ask is not None
+                else Decimal(-1)
+            )
+            score = (actionable, local_priority, price_distance)
+            previous = scores.get(station_id)
+            if previous is None or score > previous:
+                scores[station_id] = score
+        if not scores:
+            return self._active_observation_station_ids(now)[
+                :maximum
+            ]
+        return [
+            station_id
+            for station_id, _ in sorted(
+                scores.items(), key=lambda item: item[1], reverse=True
+            )[:maximum]
+        ]
+
+    def _ingest_weather_observations(
+        self, observations: Sequence[Observation], now: datetime
+    ) -> tuple[bool, set[str]]:
+        weather_changed = False
+        changed_station_ids: set[str] = set()
         for observation in observations:
-            key = (observation.station_id, observation.observed_at)
-            if key not in self._weather_cache:
+            key = (observation.station_id.upper(), observation.observed_at)
+            previous = self._weather_cache.get(key)
+            # Preserve the first arrival of an identical report. Alternating
+            # CheckWX and NOAA copies must not fabricate a new observation
+            # event or reset the first-mover timer.
+            equivalent = bool(
+                previous is not None
+                and previous.temperature_celsius == observation.temperature_celsius
+                and previous.raw_report == observation.raw_report
+            )
+            if equivalent:
+                continue
+            meaningful_change = previous is None or any(
+                (
+                    previous.temperature_original != observation.temperature_original,
+                    previous.original_unit != observation.original_unit,
+                    previous.temperature_celsius != observation.temperature_celsius,
+                    previous.raw_report != observation.raw_report,
+                    previous.quality_flags != observation.quality_flags,
+                    previous.corrected != observation.corrected,
+                )
+            )
+            if meaningful_change:
                 self._weather_cache[key] = observation
+                weather_changed = True
+                changed_station_ids.add(observation.station_id.upper())
         cutoff = now - timedelta(hours=54)
         self._weather_cache = {
-            key: value
-            for key, value in self._weather_cache.items()
-            if value.observed_at >= cutoff
+            key: value for key, value in self._weather_cache.items() if value.observed_at >= cutoff
         }
-        self._weather_refreshed_at = now
-        self._paper.last_weather_at = now
+        if (
+            changed_station_ids
+            and getattr(self, "_primary_source_full_refreshed_at", None) is not None
+        ):
+            retry_until = now + timedelta(seconds=self._settings.paper_primary_source_retry_seconds)
+            for station_id in changed_station_ids:
+                self._primary_source_retry_until[station_id] = retry_until
+        return weather_changed, changed_station_ids
 
     async def _refresh_forecasts(self, now: datetime) -> None:
         refresh_started = perf_counter()
@@ -927,14 +1624,12 @@ class DiscoveryRuntime:
         requestable = {
             station_date
             for station_date, timezone in stations.items()
-            if (extrema := self._extrema(station_date[0], timezone, station_date[1]))
-            is not None
+            if (extrema := self._extrema(station_date[0], timezone, station_date[1])) is not None
             and extrema.latest_temperature_celsius is not None
         }
         self._forecast_attempted_station_ids.update(requestable)
         missing_metadata = sorted(
-            {station_id for station_id, _ in requestable}
-            - self._station_metadata_cache.keys()
+            {station_id for station_id, _ in requestable} - self._station_metadata_cache.keys()
         )
         if missing_metadata:
             try:
@@ -980,12 +1675,15 @@ class DiscoveryRuntime:
             batch_size=5,
             max_concurrency=2,
         )
-        self._forecast_cache.update(
-            {
-                (forecast.station_id.upper(), forecast.local_date): forecast
-                for forecast in forecasts.values()
-            }
+        refreshed_forecasts = {
+            (forecast.station_id.upper(), forecast.local_date): forecast
+            for forecast in forecasts.values()
+        }
+        forecast_changed = any(
+            self._forecast_cache.get(key) != forecast
+            for key, forecast in refreshed_forecasts.items()
         )
+        self._forecast_cache.update(refreshed_forecasts)
         successes = len(forecasts)
         active_keys = set(stations)
         self._forecast_cache = {
@@ -994,13 +1692,17 @@ class DiscoveryRuntime:
             if station_date in active_keys
         }
         self._forecast_refreshed_at = now
+        if forecast_changed:
+            self._paper_entry_inputs_revision += 1
+            if self._settings.paper_allow_ensemble_confirmation:
+                self._paper_pending_entry_station_ids.update(
+                    station_id for station_id, _ in refreshed_forecasts
+                )
         self._paper_forecast_refresh_error = (
             self._forecast.last_error if requests and not forecasts else None
         )
         self._paper_forecast_refresh_ms = (perf_counter() - refresh_started) * 1000
-        logger.info(
-            "Ensemble refresh prepared %d/%d stations", successes, len(stations)
-        )
+        logger.info("Ensemble refresh prepared %d/%d stations", successes, len(stations))
 
     def _requestable_forecast_station_ids(self, now: datetime) -> set[tuple[str, date]]:
         return {
@@ -1013,11 +1715,7 @@ class DiscoveryRuntime:
             and len(spec.station_id) == 4
             and spec.station_id.isalpha()
             and spec.station_id not in {"NOAA", "METAR"}
-            and (
-                extrema := self._extrema(
-                    spec.station_id, spec.timezone, spec.local_date
-                )
-            )
+            and (extrema := self._extrema(spec.station_id, spec.timezone, spec.local_date))
             is not None
             and extrema.latest_temperature_celsius is not None
         }
@@ -1045,9 +1743,7 @@ class DiscoveryRuntime:
             return False
         return spec.local_date == local_date
 
-    def _extrema(
-        self, station_id: str, timezone: str, target_date: date
-    ) -> StationExtrema | None:
+    def _extrema(self, station_id: str, timezone: str, target_date: date) -> StationExtrema | None:
         timezone_info = ZoneInfo(timezone)
         rows = [
             item
@@ -1065,7 +1761,108 @@ class DiscoveryRuntime:
             minimum_celsius=min(item.temperature_celsius for item in rows),
             latest_temperature_celsius=latest.temperature_celsius,
             latest_received_at=max(item.received_at for item in rows),
+            latest_observed_at=latest.observed_at,
+            latest_provider_received_at=latest.provider_received_at,
+            latest_source=latest.source,
         )
+
+    def _secondary_extrema_by_source(
+        self, station_id: str, timezone: str, target_date: date
+    ) -> tuple[StationExtrema, ...]:
+        """Return independent extrema without blending providers together."""
+
+        timezone_info = ZoneInfo(timezone)
+        normalized_station = station_id.upper()
+        grouped: dict[str, list[Observation]] = {}
+        for (cached_station, _), observation in self._weather_cache.items():
+            if (
+                cached_station.upper() != normalized_station
+                or observation.observed_at.astimezone(timezone_info).date() != target_date
+            ):
+                continue
+            grouped.setdefault(observation.source, []).append(observation)
+
+        extrema: list[StationExtrema] = []
+        for source, rows in grouped.items():
+            latest = max(rows, key=lambda item: item.observed_at)
+            extrema.append(
+                StationExtrema(
+                    station_id=normalized_station,
+                    local_date=target_date,
+                    maximum_celsius=max(item.temperature_celsius for item in rows),
+                    minimum_celsius=min(item.temperature_celsius for item in rows),
+                    latest_temperature_celsius=latest.temperature_celsius,
+                    # Equivalent reports keep their first receipt in the cache,
+                    # so this proves when the process first learned the update.
+                    latest_received_at=latest.received_at,
+                    latest_observed_at=latest.observed_at,
+                    latest_provider_received_at=latest.provider_received_at,
+                    latest_source=source,
+                )
+            )
+
+        twc = self._twc_weather_cache.get(normalized_station)
+        if (
+            twc is not None
+            and twc.observed_at.astimezone(timezone_info).date() == target_date
+        ):
+            extrema.append(
+                StationExtrema(
+                    station_id=normalized_station,
+                    local_date=target_date,
+                    maximum_celsius=twc.temperature_celsius,
+                    minimum_celsius=twc.temperature_celsius,
+                    latest_temperature_celsius=twc.temperature_celsius,
+                    latest_received_at=twc.received_at,
+                    latest_observed_at=twc.observed_at,
+                    latest_provider_received_at=twc.provider_received_at,
+                    latest_source=twc.source,
+                )
+            )
+        return tuple(sorted(extrema, key=lambda item: item.latest_source or ""))
+
+    def _cached_position_observation_text(
+        self, position: PaperPosition, now: datetime
+    ) -> tuple[str, ...]:
+        """Render cached weather evidence without refreshing any provider.
+
+        Telegram commands must remain read-only: this helper only consults the
+        in-memory observation cache populated by the normal weather cycle. A
+        missing or stale cache entry is reported to the user instead of
+        triggering an Open-Meteo/NOAA request from the command handler.
+        """
+
+        spec = self._read_model.specs.get(position.market_id)
+        if spec is None or not spec.station_id or not spec.timezone or spec.local_date is None:
+            return ("🌡️ <b>Máxima observada</b>  <i>sin dato en caché</i>",)
+
+        extrema = self._extrema(spec.station_id, spec.timezone, spec.local_date)
+        if extrema is None:
+            return ("🌡️ <b>Máxima observada</b>  <i>sin dato en caché</i>",)
+
+        # Resolution rules can omit the display unit. The market question is
+        # the authoritative representation for Telegram (e.g. 90-91°F), so
+        # prefer the parsed question and only fall back to the spec/default.
+        represented = self._question_parser.parse(position.title)
+        unit = (
+            represented.unit if represented is not None and represented.unit else (spec.unit or "C")
+        ).upper()
+        maximum = celsius_to_unit(extrema.maximum_celsius, unit)
+        latest = (
+            celsius_to_unit(extrema.latest_temperature_celsius, unit)
+            if extrema.latest_temperature_celsius is not None
+            else None
+        )
+        observation_timestamp = extrema.latest_observed_at or extrema.latest_received_at
+        age = max(0.0, (now - observation_timestamp).total_seconds())
+        lines = (
+            f"🌡️ <b>Máxima observada</b>  <code>{maximum:.1f}°{_telegram_text(unit)}</code>",
+            f"📡 <b>Última lectura</b>  "
+            f"<code>{latest:.1f}°{_telegram_text(unit)}</code> · "
+            f"hace <code>{_short_duration(age)}</code> · "
+            f"estación <code>{_telegram_text(extrema.station_id)}</code>",
+        )
+        return lines
 
     async def _restore_paper(self) -> None:
         payload: dict[str, object] | None = None
@@ -1084,6 +1881,7 @@ class DiscoveryRuntime:
                 )
         if not payload:
             return
+        self._forecast.restore_usage(payload.get("forecast_usage"))
         try:
             raw_orders = payload.get("orders", [])
             raw_positions = payload.get("positions", [])
@@ -1097,24 +1895,22 @@ class DiscoveryRuntime:
             self._paper.restore(
                 cash=Decimal(str(payload["cash"])),
                 realized_pnl=Decimal(str(payload["realized_pnl"])),
-                high_water_realized_profit=Decimal(
-                    str(payload["high_water_realized_profit"])
+                metrics_realized_baseline=Decimal(
+                    str(payload.get("metrics_realized_baseline", "0"))
                 ),
+                high_water_realized_profit=Decimal(str(payload["high_water_realized_profit"])),
                 wins=int(str(payload["wins"])),
                 losses=int(str(payload["losses"])),
                 fills_today=int(str(payload.get("fills_today", 0))),
                 orders=[PaperOrder.model_validate(item) for item in raw_orders],
-                positions=[
-                    PaperPosition.model_validate(item) for item in raw_positions
-                ],
-                closed_trades=[
-                    PaperClosedTrade.model_validate(item) for item in raw_closed
-                ],
+                positions=[PaperPosition.model_validate(item) for item in raw_positions],
+                closed_trades=[PaperClosedTrade.model_validate(item) for item in raw_closed],
+                analytics=(
+                    payload.get("analytics") if isinstance(payload.get("analytics"), dict) else None
+                ),
             )
         except (KeyError, TypeError, ValueError):
-            logger.exception(
-                "Stored paper state is invalid; starting with configured bankroll"
-            )
+            logger.exception("Stored paper state is invalid; starting with configured bankroll")
 
     def _paper_persistence_batch(
         self,
@@ -1129,23 +1925,7 @@ class DiscoveryRuntime:
         closed = self._paper.closed_trades if include_state else []
         state: dict[str, object] | None = None
         if include_state:
-            account = self._paper.account()
-            state = {
-                "cash": str(self._paper.cash),
-                "realized_pnl": str(self._paper.realized_pnl),
-                "high_water_realized_profit": str(
-                    self._paper.high_water_realized_profit
-                ),
-                "wins": self._paper.wins,
-                "losses": self._paper.losses,
-                "fills_today": self._paper.fills_today,
-                "account": account.model_dump(mode="json"),
-                "orders": [item.model_dump(mode="json") for item in orders],
-                "positions": [item.model_dump(mode="json") for item in positions],
-                "closed_trades": [
-                    item.model_dump(mode="json") for item in closed[-1000:]
-                ],
-            }
+            state = self._paper_checkpoint_payload(orders, positions, closed)
         entry_fills: list[dict[str, object]] = [
             {
                 "id": f"entry-{item.order_id}",
@@ -1190,9 +1970,7 @@ class DiscoveryRuntime:
             if self._settings.paper_store_actionable_signal_events
             and (
                 item.allowed
-                or actionable_floor
-                <= item.ask_price
-                <= self._settings.paper_max_entry_price
+                or actionable_floor <= item.ask_price <= self._settings.paper_max_entry_price
             )
         )
         return _PaperPersistenceBatch(
@@ -1202,8 +1980,7 @@ class DiscoveryRuntime:
             # configured short retention window.
             signals=(*latest_signal_records, *actionable_signal_events),
             orders=tuple(
-                {"id": item.order_id, "payload": item.model_dump(mode="json")}
-                for item in orders
+                {"id": item.order_id, "payload": item.model_dump(mode="json")} for item in orders
             ),
             positions=tuple(
                 {"id": item.position_id, "payload": item.model_dump(mode="json")}
@@ -1211,6 +1988,46 @@ class DiscoveryRuntime:
             ),
             fills=(*entry_fills, *exit_fills),
         )
+
+    def _paper_checkpoint_payload(
+        self,
+        orders: Sequence[PaperOrder] | None = None,
+        positions: Sequence[PaperPosition] | None = None,
+        closed: Sequence[PaperClosedTrade] | None = None,
+    ) -> dict[str, object]:
+        orders = tuple(self._paper.orders.values()) if orders is None else tuple(orders)
+        positions = tuple(self._paper.positions.values()) if positions is None else tuple(positions)
+        closed = tuple(self._paper.closed_trades) if closed is None else tuple(closed)
+        return {
+            "cash": str(self._paper.cash),
+            "realized_pnl": str(self._paper.realized_pnl),
+            "metrics_realized_baseline": str(self._paper.metrics_realized_baseline),
+            "high_water_realized_profit": str(self._paper.high_water_realized_profit),
+            "wins": self._paper.wins,
+            "losses": self._paper.losses,
+            "fills_today": self._paper.fills_today,
+            "account": self._paper.account().model_dump(mode="json"),
+            "analytics": self._paper.analytics.snapshot(),
+            "forecast_usage": self._forecast.usage_snapshot(),
+            "orders": [item.model_dump(mode="json") for item in orders],
+            "positions": [item.model_dump(mode="json") for item in positions],
+            "closed_trades": [item.model_dump(mode="json") for item in closed[-1000:]],
+        }
+
+    async def _persist_forecast_usage_checkpoint(self) -> None:
+        """Persist the usage guard even when no trade changes portfolio state."""
+
+        async with self._paper_lock:
+            payload = self._paper_checkpoint_payload()
+        checkpoint = {
+            **payload,
+            "checkpointed_at": datetime.now(UTC).isoformat(),
+        }
+        try:
+            async with self._paper_checkpoint_lock:
+                await self._paper_checkpoint.save(checkpoint)
+        except OSError:
+            logger.exception("Forecast usage checkpoint write failed")
 
     async def _enqueue_persistence(self, batch: _PaperPersistenceBatch) -> None:
         # The portfolio aggregate is tiny and is the only state needed for a
@@ -1238,6 +2055,8 @@ class DiscoveryRuntime:
     async def _run_paper_persistence(self) -> None:
         while True:
             batches = [await self._paper_persistence_queue.get()]
+            if self._settings.paper_persistence_coalesce_ms > 0:
+                await asyncio.sleep(self._settings.paper_persistence_coalesce_ms / 1000)
             while len(batches) < 32:
                 try:
                     batches.append(self._paper_persistence_queue.get_nowait())
@@ -1273,26 +2092,22 @@ class DiscoveryRuntime:
                 self._paper_last_persistence_ms = (perf_counter() - started) * 1000
                 self._paper_last_persisted_signals = len(batch.signals)
                 last_pruned_at = getattr(self, "_paper_signal_events_pruned_at", None)
-                prune_due = (
-                    last_pruned_at is None
-                    or persisted_at - last_pruned_at >= timedelta(hours=1)
+                prune_due = last_pruned_at is None or persisted_at - last_pruned_at >= timedelta(
+                    hours=1
                 )
                 prune = getattr(self._paper_repository, "prune_paper_history", None)
                 if prune_due and prune is not None:
                     try:
                         await prune(
                             before=persisted_at
-                            - timedelta(
-                                hours=self._settings.paper_audit_retention_hours
-                            ),
+                            - timedelta(hours=self._settings.paper_audit_retention_hours),
                             keep_order_ids={
                                 item.order_id
                                 for item in self._paper.orders.values()
                                 if item.status in {"OPEN", "PARTIAL"}
                             },
                             keep_position_ids={
-                                item.position_id
-                                for item in self._paper.positions.values()
+                                item.position_id for item in self._paper.positions.values()
                             },
                             keep_fill_ids={
                                 item.trade_id for item in self._paper.closed_trades[-1000:]
@@ -1308,16 +2123,12 @@ class DiscoveryRuntime:
                 elif prune_due:
                     # Compatibility with lightweight repository doubles and old
                     # deployments during a rolling upgrade.
-                    prune_events = getattr(
-                        self._paper_repository, "prune_signal_events", None
-                    )
+                    prune_events = getattr(self._paper_repository, "prune_signal_events", None)
                     if prune_events is not None:
                         try:
                             await prune_events(
                                 before=persisted_at
-                                - timedelta(
-                                    hours=self._settings.paper_audit_retention_hours
-                                )
+                                - timedelta(hours=self._settings.paper_audit_retention_hours)
                             )
                         except Exception as exc:
                             logger.warning(
@@ -1404,13 +2215,9 @@ class DiscoveryRuntime:
                 cost = filled_shares * order.limit_price
                 local_time = order.submitted_at.astimezone(timezone)
                 position = self._paper.positions.get(order.market_id)
-                exit_price = (
-                    position.exit_order_price if position is not None else Decimal("0.99")
-                )
+                exit_price = position.exit_order_price if position is not None else Decimal("0.99")
                 queue_ahead = (
-                    position.exit_queue_ahead_shares
-                    if position is not None
-                    else Decimal(0)
+                    position.exit_queue_ahead_shares if position is not None else Decimal(0)
                 )
                 self._telegram.notify(
                     "\n".join(
@@ -1425,6 +2232,15 @@ class DiscoveryRuntime:
                             f"🏷️ <b>Precio</b>  <code>{order.limit_price:.2f}</code>",
                             f"💳 <b>Notional</b>  <code>${cost:.2f}</code>",
                             f"🎯 <b>Confianza</b>  <code>{order.model_probability:.3f}</code>",
+                            *(
+                                (
+                                    f"⚡ <b>First mover</b>  <code>{_telegram_text(order.first_mover_tier)}</code>",
+                                    "📡 <b>Fuentes</b>  "
+                                    + _telegram_text(", ".join(order.confirming_sources)),
+                                )
+                                if order.first_mover_tier != "none"
+                                else ()
+                            ),
                             f"📤 <b>Salida publicada</b>  <code>{exit_price:.2f}</code>",
                             f"🚦 <b>Cola inicial</b>  <code>{queue_ahead:.2f}</code> acciones",
                             f"🕒 <b>Hora</b>  {local_time:%d/%m/%Y %H:%M} CDMX",
@@ -1435,7 +2251,11 @@ class DiscoveryRuntime:
                     )
                 )
         for trade in self._paper.closed_trades:
-            if trade.trade_id not in self._dry_run_mirrored_trade_ids:
+            is_resolution = trade.reason in {
+                "market_resolution_win",
+                "market_resolution_loss",
+            }
+            if not is_resolution and trade.trade_id not in self._dry_run_mirrored_trade_ids:
                 self._dry_run_mirrored_trade_ids.add(trade.trade_id)
                 self._mirror_dry_run_exit(trade)
             if trade.trade_id in self._telegram_notified_trade_ids:
@@ -1447,30 +2267,34 @@ class DiscoveryRuntime:
             invested = trade.entry_average * trade.shares
             return_pct = (trade.pnl / invested * 100) if invested > 0 else Decimal(0)
             return_sign = "+" if return_pct >= 0 else ""
+            reason_text = _paper_trade_reason(trade.reason)
             self._telegram.notify(
                 "\n".join(
                     (
                         f"<b>{header}</b>",
-                        "<code>📤 POSITION CLOSED · SHADOW</code>",
-                        "────────────────────",
-                        f"🌎 <b>{_telegram_text(trade.city)}</b>  ·  🎲 {trade.outcome}",
+                        "<code>📤 CIERRE COMPLETO · SHADOW MODE</code>",
+                        "━━━━━━━━━━━━━━━━━━",
+                        f"🌎 <b>{_telegram_text(trade.city)}</b>  ·  🎲 <b>{trade.outcome}</b>",
                         f"📜 <i>{_telegram_text(trade.title)}</i>",
+                        f"📅 <b>Fecha del mercado</b>  <code>{trade.target_date:%d/%m/%Y}</code>",
                         "",
-                        f"📦 <b>Acciones</b>  <code>{trade.shares:.2f}</code>",
-                        f"📥 <b>Entrada</b>  <code>{trade.entry_average:.3f}</code>",
-                        f"📤 <b>Salida</b>  <code>{trade.exit_price:.2f}</code>",
+                        "💼 <b>Resultado de la operación</b>",
+                        f"📦 Acciones  <code>{trade.shares:.2f}</code>",
+                        f"📥 Entrada  <code>{trade.entry_average:.3f}</code>   ·   📤 Salida  <code>{trade.exit_price:.2f}</code>",
                         f"💰 <b>P&amp;L</b>  <code>{pnl_sign}${trade.pnl:.2f}</code>  <i>({return_sign}{return_pct:.2f}%)</i>",
-                        f"💸 <b>Comisiones</b>  <code>${trade.entry_fee + trade.exit_fee:.2f}</code>",
-                        f"⏱️ <b>Duración</b>  <code>{trade.hold_seconds:.1f}s</code>",
-                        f"🕒 <b>Hora</b>  {local_time:%d/%m/%Y %H:%M} CDMX",
-                        f"🔎 <b>Motivo</b>  {_telegram_text(trade.reason)}",
+                        f"💸 Comisiones  <code>${trade.entry_fee + trade.exit_fee:.2f}</code>",
+                        f"⏱️ Duración  <code>{_short_duration(float(trade.hold_seconds))}</code>",
+                        f"🕒 Cerrada  <code>{local_time:%d/%m/%Y %H:%M:%S}</code> CDMX",
+                        "",
+                        "🔎 <b>Cómo se cerró</b>",
+                        f"<i>{_telegram_text(reason_text)}</i>",
                         "",
                         (
-                            "✅ <i>Posición cerrada y saldo actualizado</i>"
+                            "✅ <i>Posición cerrada y saldo actualizado.</i>"
                             if trade.pnl >= 0
-                            else "🛑 <i>Se registró una pérdida; saldo actualizado</i>"
+                            else "🛑 <i>Se registró una pérdida; saldo actualizado.</i>"
                         ),
-                        "⚠️ <i>Simulación: no se mueve dinero real.</i>",
+                        "⚠️ <i>Paper/shadow: no se mueve dinero real.</i>",
                     )
                 )
             )
@@ -1479,7 +2303,7 @@ class DiscoveryRuntime:
     def _book_received_at(book: LocalOrderBook | None) -> datetime | None:
         if book is None:
             return None
-        timestamp_ms = book.received_at_ms or book.timestamp_ms
+        timestamp_ms = book.validated_at_ms or book.received_at_ms or book.timestamp_ms
         if timestamp_ms is None:
             return None
         return datetime.fromtimestamp(timestamp_ms / 1000, UTC)
@@ -1494,8 +2318,7 @@ class DiscoveryRuntime:
     ) -> None:
         book = self._book_cache.get(order.token_id)
         immediate = bool(
-            order.aggressive_after is not None
-            and order.aggressive_after <= order.submitted_at
+            order.aggressive_after is not None and order.aggressive_after <= order.submitted_at
         )
         time_in_force = TimeInForce.FOK if immediate else TimeInForce.GTC
         available_depth = (
@@ -1527,16 +2350,15 @@ class DiscoveryRuntime:
             )
 
     def _mirror_dry_run_exit(self, trade: PaperClosedTrade) -> None:
-        book = self._book_cache.get(
-            next(
-                (
-                    position.token_id
-                    for position in self._paper.positions.values()
-                    if position.market_id == trade.market_id
-                ),
-                "",
-            )
+        token_id = trade.token_id or next(
+            (
+                order.token_id
+                for order in self._paper.orders.values()
+                if order.market_id == trade.market_id
+            ),
+            "",
         )
+        book = self._book_cache.get(token_id)
         if book is None:
             entry_order = next(
                 (
@@ -1546,21 +2368,15 @@ class DiscoveryRuntime:
                 ),
                 None,
             )
-            book = (
-                self._book_cache.get(entry_order.token_id)
-                if entry_order is not None
-                else None
-            )
+            book = self._book_cache.get(entry_order.token_id) if entry_order is not None else None
         available_depth = (
-            book.bid_depth_at_or_above(trade.exit_price)
-            if book is not None
-            else Decimal(0)
+            book.bid_depth_at_or_above(trade.exit_price) if book is not None else Decimal(0)
         )
         result = self._dry_run_execution.submit(
             DryRunOrderIntent(
                 client_order_id=f"exit-{trade.trade_id}",
                 market_id=trade.market_id,
-                token_id=book.token_id if book is not None else "",
+                token_id=token_id,
                 side=OrderSide.SELL,
                 time_in_force=TimeInForce.FOK,
                 price=trade.exit_price,
@@ -1582,27 +2398,35 @@ class DiscoveryRuntime:
     def execution_readiness(self) -> dict[str, object]:
         """Expose live-shaped dry-run evidence while real submission stays absent."""
 
-        blockers = [
-            "real_order_submission_not_implemented",
-            "signer_not_configured",
-            "authenticated_user_stream_not_configured",
-            "geoblock_not_verified",
-            "manual_live_approval_missing",
-        ]
+        shadow_live_blockers: list[str] = []
+        if not self._settings.paper_shadow_live_enabled:
+            shadow_live_blockers.append("shadow_live_disabled")
         if not self._market_stream_connected():
-            blockers.append("market_stream_disconnected")
-        if self._paper_persistence_error:
-            blockers.append("paper_persistence_unhealthy")
+            shadow_live_blockers.append("market_stream_disconnected")
+        if self._paper_cycle_is_stale():
+            shadow_live_blockers.append("paper_cycle_stale")
         if self._paper_weather_refresh_error:
-            blockers.append("weather_provider_unhealthy")
+            shadow_live_blockers.append("weather_provider_unhealthy")
         if self._paper_forecast_refresh_error:
-            blockers.append("forecast_provider_unhealthy")
+            shadow_live_blockers.append("forecast_provider_unhealthy")
+        if self._paper_resolution_error:
+            shadow_live_blockers.append("resolution_provider_unhealthy")
+        # The adapter is implemented and can be tested independently, but the
+        # paper engine remains the selected execution loop until an explicit
+        # live canary integration/review is completed.
+        real_blockers = ["live_router_not_wired_to_trading_loop"]
+        real_blockers.extend(self._live_execution.blockers())
+        real_blockers.extend(["authenticated_user_stream_not_configured", "geoblock_not_verified"])
+        real_blockers.extend(shadow_live_blockers)
         snapshot = asdict(self._dry_run_execution.snapshot())
         return {
-            "mode": "dry_run",
+            "mode": ("shadow_live" if self._settings.paper_shadow_live_enabled else "paper"),
+            "ready_for_shadow_live": not shadow_live_blockers,
             "ready_for_live": False,
             "execution_remains_disabled": True,
-            "blockers": sorted(set(blockers)),
+            "shadow_live_blockers": sorted(set(shadow_live_blockers)),
+            "live_blockers": sorted(set(real_blockers)),
+            "warnings": (["paper_persistence_unhealthy"] if self._paper_persistence_error else []),
             "order_policy": {
                 "entry_time_in_force": ["GTC", "FOK"],
                 "exit_time_in_force": "FOK",
@@ -1622,21 +2446,24 @@ class DiscoveryRuntime:
                 "market_stream_connections": len(self._market_streams),
                 "market_stream_tokens": len(self._market_stream_tokens),
                 "persistence_queue_depth": self._paper_persistence_queue.qsize(),
-                "persistence_queue_capacity": (
-                    self._settings.paper_persistence_queue_max_batches
-                ),
-                "persistence_dropped_batches": (
-                    self._paper_persistence_dropped_batches
-                ),
+                "persistence_queue_capacity": (self._settings.paper_persistence_queue_max_batches),
+                "persistence_dropped_batches": (self._paper_persistence_dropped_batches),
             },
             "dry_run_router": snapshot,
+            "live_router": self._live_execution.snapshot(),
         }
 
+    def _paper_cycle_is_stale(self, now: datetime | None = None) -> bool:
+        if self._settings.execution_mode is not ExecutionMode.PAPER:
+            return False
+        if self._paper.last_cycle_at is None:
+            return True
+        checked_at = now or datetime.now(UTC)
+        maximum_age = max(10.0, self._settings.paper_cycle_seconds * 5)
+        return (checked_at - self._paper.last_cycle_at).total_seconds() > maximum_age
+
     def _maybe_send_daily_summary(self, now: datetime) -> None:
-        if not (
-            self._settings.telegram_daily_summary_enabled
-            and self._settings.telegram_enabled
-        ):
+        if not (self._settings.telegram_daily_summary_enabled and self._settings.telegram_enabled):
             return
         timezone = ZoneInfo(self._settings.paper_trading_timezone)
         local_now = now.astimezone(timezone)
@@ -1692,6 +2519,7 @@ class DiscoveryRuntime:
             )
         if command == "/estado":
             account = self._paper.account()
+            readiness = self.execution_readiness()
             pnl_sign = "+" if account.realized_pnl >= 0 else ""
             unrealized_sign = "+" if account.unrealized_pnl >= 0 else ""
             available_sign = "✅" if account.available_to_deploy > 0 else "⏸️"
@@ -1707,12 +2535,20 @@ class DiscoveryRuntime:
                     f"📉 <b>P&amp;L abierto</b>  <code>{unrealized_sign}${account.unrealized_pnl:.2f}</code>",
                     "",
                     f"{available_sign} <b>Disponible para operar</b>  <code>${account.available_to_deploy:.2f}</code>",
-                    f"🛡️ <b>Reserva</b>  <code>${account.reserve:.2f}</code>",
+                    f"📊 <b>Límite operativo dinámico</b>  <code>${account.deploy_limit:.2f}</code>",
+                    "🛡️ <b>Reserva</b>  <code>desactivada</code>",
                     f"🔥 <b>Capital desplegado</b>  <code>${account.deployed:.2f}</code>",
                     "",
                     f"📦 <b>Posiciones</b>  {account.open_positions}   ·   🧾 <b>Órdenes</b>  {account.open_orders}",
                     f"✅ <b>Ganadas</b>  {account.wins}   ·   🔴 <b>Pérdidas</b>  {account.losses}",
                     f"🔔 <b>Señales hoy</b>  {account.signals_today}   ·   🎯 <b>Llenados</b>  {account.fills_today}",
+                    "",
+                    (
+                        "🟢 <b>Shadow-live</b>  <code>listo</code>"
+                        if readiness["ready_for_shadow_live"]
+                        else "🟠 <b>Shadow-live</b>  <code>esperando datos sanos</code>"
+                    ),
+                    "🔒 <i>El envío de órdenes reales continúa deshabilitado.</i>",
                 )
             )
         if command == "/hoy":
@@ -1730,8 +2566,7 @@ class DiscoveryRuntime:
             best = max((trade.pnl for trade in trades), default=Decimal(0))
             worst = min((trade.pnl for trade in trades), default=Decimal(0))
             avg_hold = (
-                sum((trade.hold_seconds for trade in trades), Decimal(0))
-                / Decimal(len(trades))
+                sum((trade.hold_seconds for trade in trades), Decimal(0)) / Decimal(len(trades))
                 if trades
                 else Decimal(0)
             )
@@ -1744,7 +2579,7 @@ class DiscoveryRuntime:
                 f"🔁 <b>Operaciones cerradas</b>  {len(trades)}",
                 f"✅ <b>Ganadas</b>  {wins}   ·   🔴 <b>Pérdidas</b>  {losses}",
                 f"🏆 <b>Mejor</b>  <code>+${best:.2f}</code>   ·   🧊 <b>Peor</b>  <code>${worst:.2f}</code>",
-                f"⏱️ <b>Duración media</b>  <code>{avg_hold:.1f}s</code>",
+                f"⏱️ <b>Duración media</b>  <code>{_short_duration(float(avg_hold))}</code>",
                 "",
                 "<b>🧾 Últimos cierres</b>",
             ]
@@ -1784,27 +2619,29 @@ class DiscoveryRuntime:
                 return "\n".join(lines)
             lines = [
                 "<b>📦 POSICIONES ABIERTAS · PAPER</b>",
-                "<code>🧪 SHADOW MODE</code>",
-                "────────────────────",
+                "<code>🧪 SHADOW MODE · seguimiento en tiempo real</code>",
+                "━━━━━━━━━━━━━━━━━━",
             ]
             now = datetime.now(UTC)
-            for position in list(self._paper.positions.values())[:12]:
-                best_bid = (
-                    f"{position.best_bid:.2f}" if position.best_bid is not None else "—"
-                )
-                best_ask = (
-                    f"{position.best_ask:.2f}" if position.best_ask is not None else "—"
-                )
-                lines.append(
-                    f"🌎 <b>{_telegram_text(position.city)}</b> · 🎲 {position.outcome}\n"
-                    f"  📦 {position.shares:.2f} acciones · 📥 {position.average_entry:.2f} · "
-                    f"💰 {position.unrealized_pnl:+.2f}\n"
-                    f"  📗 comprador {best_bid} · 📕 vendedor {best_ask} · "
-                    f"🎯 salida {position.exit_order_price:.2f}\n"
-                    f"  🌊 profundidad {position.exit_bid_depth:.2f} · "
-                    f"🚦 cola {position.exit_queue_ahead_shares:.2f} · "
-                    f"⏱️ {_short_duration((now - position.opened_at).total_seconds())}\n"
-                    f"  🔎 {_telegram_text(_position_exit_status(position.exit_status))}"
+            for index, position in enumerate(list(self._paper.positions.values())[:12], start=1):
+                best_bid = f"{position.best_bid:.2f}" if position.best_bid is not None else "—"
+                best_ask = f"{position.best_ask:.2f}" if position.best_ask is not None else "—"
+                lines.extend(
+                    (
+                        f"<b>🔹 POSICIÓN {index} · {_telegram_text(position.city)} · 🎲 {position.outcome}</b>",
+                        f"📜 <i>{_telegram_text(position.title)}</i>",
+                        f"📅 Mercado del <code>{position.target_date:%d/%m/%Y}</code>",
+                        "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄",
+                        f"📦 <b>Acciones</b>  <code>{position.shares:.2f}</code>   ·   📥 Entrada  <code>{position.average_entry:.2f}</code>",
+                        f"💰 P&amp;L no realizado  <code>{position.unrealized_pnl:+.2f}</code>",
+                        *self._cached_position_observation_text(position, now),
+                        f"📗 Comprador  <code>{best_bid}</code>   ·   📕 Vendedor  <code>{best_ask}</code>",
+                        f"🎯 Salida objetivo  <code>{position.exit_order_price:.2f}</code>",
+                        f"🌊 Profundidad  <code>{position.exit_bid_depth:.2f}</code>   ·   🚦 Cola delante  <code>{position.exit_queue_ahead_shares:.2f}</code>",
+                        f"⏱️ Abierta hace  <code>{_short_duration((now - position.opened_at).total_seconds())}</code>",
+                        f"🔎 <i>{_telegram_text(_position_exit_status(position.exit_status))}</i>",
+                        "━━━━━━━━━━━━━━━━━━",
+                    )
                 )
             return "\n".join(lines)
         if command == "/ordenes":
@@ -1853,14 +2690,69 @@ class DiscoveryRuntime:
             state = "ok" if self.last_error is None else "degraded"
         else:
             state = "starting" if self.last_error is None else "degraded"
+        paper_cycle_stale = self._paper_cycle_is_stale()
+        if self._settings.execution_mode is ExecutionMode.PAPER:
+            if self._paper.last_cycle_at is None and self._paper.last_error is None:
+                state = "starting"
+            elif (
+                self._paper.last_error is not None
+                or paper_cycle_stale
+                or not self._market_stream_connected()
+            ):
+                state = "degraded"
         recent_signals = self._paper.signals[-500:]
         rejection_reasons = Counter(
-            reason
-            for signal in recent_signals
-            if not signal.allowed
-            for reason in signal.reasons
+            reason for signal in recent_signals if not signal.allowed for reason in signal.reasons
         )
         recent_trades = self._paper.closed_trades[-100:]
+        recent_quick_signals = [
+            signal for signal in recent_signals if signal.quick_exit_probability is not None
+        ]
+        average_quick_exit_probability = (
+            float(
+                sum(
+                    (signal.quick_exit_probability for signal in recent_quick_signals),
+                    Decimal(0),
+                )
+                / Decimal(len(recent_quick_signals))
+            )
+            if recent_quick_signals
+            else None
+        )
+        average_quick_exit_seconds = (
+            float(
+                sum(
+                    (signal.quick_exit_expected_seconds for signal in recent_quick_signals),
+                    Decimal(0),
+                )
+                / Decimal(len(recent_quick_signals))
+            )
+            if recent_quick_signals
+            else None
+        )
+        average_projected_exit_seconds = (
+            float(
+                sum(
+                    (signal.projected_exit_seconds for signal in recent_signals),
+                    Decimal(0),
+                )
+                / Decimal(len(recent_signals))
+            )
+            if recent_signals
+            else None
+        )
+        average_detection_delay_seconds = (
+            sum(
+                signal.detection_delay_seconds
+                for signal in recent_signals
+                if signal.detection_delay_seconds is not None
+            )
+            / len(
+                [signal for signal in recent_signals if signal.detection_delay_seconds is not None]
+            )
+            if any(signal.detection_delay_seconds is not None for signal in recent_signals)
+            else None
+        )
         average_hold_seconds = (
             float(
                 sum((trade.hold_seconds for trade in recent_trades), Decimal(0))
@@ -1869,28 +2761,70 @@ class DiscoveryRuntime:
             if recent_trades
             else None
         )
+        sorted_hold_seconds = sorted(float(trade.hold_seconds) for trade in recent_trades)
+        median_hold_seconds = (
+            sorted_hold_seconds[len(sorted_hold_seconds) // 2] if sorted_hold_seconds else None
+        )
+        p95_hold_seconds = (
+            sorted_hold_seconds[int((len(sorted_hold_seconds) - 1) * 0.95)]
+            if sorted_hold_seconds
+            else None
+        )
+        active_market_ids = set(self._read_model.markets)
+        orphan_position_count = sum(
+            market_id not in active_market_ids for market_id in self._paper.positions
+        )
+        shadow_readiness = self.execution_readiness()
+        raw_shadow_blockers = shadow_readiness.get("shadow_live_blockers", [])
+        shadow_live_blockers = raw_shadow_blockers if isinstance(raw_shadow_blockers, list) else []
         now_ms = int(datetime.now(UTC).timestamp() * 1000)
         fresh_book_count = sum(
             1
             for book in self._book_cache.values()
             if book.synchronized
-            and (book.received_at_ms or book.timestamp_ms) is not None
+            and (book.validated_at_ms or book.received_at_ms or book.timestamp_ms) is not None
             and 0
-            <= now_ms - int(book.received_at_ms or book.timestamp_ms or 0)
+            <= now_ms - int(book.validated_at_ms or book.received_at_ms or book.timestamp_ms or 0)
             <= self._settings.paper_entry_book_max_age_seconds * 1000
         )
+        analytics_metrics = self._paper.analytics.metrics()
+        weather_source_counts = Counter(
+            observation.source for observation in self._weather_cache.values()
+        )
+        fast_weather_lags = [
+            max(
+                0.0,
+                (observation.received_at - observation.observed_at).total_seconds(),
+            )
+            for observation in self._weather_cache.values()
+            if observation.source == "checkwx_metar"
+        ]
+        latest_checkwx_by_station: dict[str, Observation] = {}
+        for observation in self._weather_cache.values():
+            if observation.source != "checkwx_metar":
+                continue
+            station_id = observation.station_id.upper()
+            previous = latest_checkwx_by_station.get(station_id)
+            if previous is None or observation.observed_at > previous.observed_at:
+                latest_checkwx_by_station[station_id] = observation
+        twc_checkwx_pairs = [
+            (twc, latest_checkwx_by_station[station_id])
+            for station_id, twc in self._twc_weather_cache.items()
+            if station_id in latest_checkwx_by_station
+        ]
+        twc_lags = [
+            max(0.0, (observation.received_at - observation.observed_at).total_seconds())
+            for observation in self._twc_weather_cache.values()
+        ]
         return {
             "status": state,
-            "last_success_at": (
-                self.last_success_at.isoformat() if self.last_success_at else None
-            ),
+            "last_success_at": (self.last_success_at.isoformat() if self.last_success_at else None),
             "last_error": self.last_error,
             "paper_last_cycle_at": (
-                self._paper.last_cycle_at.isoformat()
-                if self._paper.last_cycle_at
-                else None
+                self._paper.last_cycle_at.isoformat() if self._paper.last_cycle_at else None
             ),
             "paper_last_error": self._paper.last_error,
+            "paper_cycle_stale": int(paper_cycle_stale),
             "paper_cycle_ms": self._paper_last_cycle_ms,
             "paper_reaction_latency_ms": self._paper_last_reaction_latency_ms,
             "paper_last_market_update_at": (
@@ -1904,17 +2838,62 @@ class DiscoveryRuntime:
                 int(signal.allowed) for signal in recent_signals
             ),
             "paper_recent_top_rejection_reasons": ",".join(
-                f"{reason}:{count}"
-                for reason, count in rejection_reasons.most_common(8)
+                f"{reason}:{count}" for reason, count in rejection_reasons.most_common(8)
+            ),
+            "paper_recent_average_quick_exit_probability": (average_quick_exit_probability),
+            "paper_recent_average_expected_seconds_to_99": average_quick_exit_seconds,
+            "paper_recent_average_projected_exit_seconds": (average_projected_exit_seconds),
+            "paper_recent_average_detection_delay_seconds": (average_detection_delay_seconds),
+            "paper_recent_first_mover_signal_count": sum(
+                int(signal.first_mover_observation) for signal in recent_signals
+            ),
+            "paper_recent_first_mover_single_source_count": sum(
+                signal.first_mover_tier == "single_source" for signal in recent_signals
+            ),
+            "paper_recent_first_mover_two_source_count": sum(
+                signal.first_mover_tier == "two_source" for signal in recent_signals
             ),
             "paper_recent_closed_trade_count": len(recent_trades),
             "paper_recent_average_hold_seconds": average_hold_seconds,
+            "paper_recent_median_hold_seconds": median_hold_seconds,
+            "paper_recent_p95_hold_seconds": p95_hold_seconds,
+            "paper_recent_exit_0_99_count": sum(
+                trade.exit_price == Decimal("0.99") for trade in recent_trades
+            ),
+            "paper_recent_resolution_win_count": sum(
+                trade.reason == "market_resolution_win" for trade in recent_trades
+            ),
+            "paper_recent_resolution_loss_count": sum(
+                trade.reason == "market_resolution_loss" for trade in recent_trades
+            ),
+            "paper_orphan_position_count": orphan_position_count,
+            "paper_calibration_samples": analytics_metrics["calibration_samples"],
+            "paper_calibration_brier": analytics_metrics["calibration_brier"],
+            "paper_calibration_groups": analytics_metrics["calibration_groups"],
+            "paper_execution_model_samples": analytics_metrics["execution_samples"],
+            "paper_quick_exit_samples": analytics_metrics["quick_exit_samples"],
+            "paper_quick_exit_successes": analytics_metrics["quick_exit_successes"],
+            "paper_quick_exit_failures": analytics_metrics["quick_exit_failures"],
+            "paper_resolution_last_checked_at": (
+                self._paper_resolution_last_checked_at.isoformat()
+                if self._paper_resolution_last_checked_at
+                else None
+            ),
+            "paper_resolution_error": self._paper_resolution_error,
+            "paper_resolution_checked_count": self._paper_resolution_checked_count,
+            "paper_resolution_settled_wins": self._paper_resolution_settled_wins,
+            "paper_resolution_settled_losses": self._paper_resolution_settled_losses,
+            "paper_resolution_closed_unresolved_count": (
+                self._paper_resolution_closed_unresolved_count
+            ),
+            "shadow_live_enabled": int(self._settings.paper_shadow_live_enabled),
+            "shadow_live_ready": int(bool(shadow_readiness["ready_for_shadow_live"])),
+            "shadow_live_blockers": ",".join(str(item) for item in shadow_live_blockers),
             "paper_anomaly_open_order_count": sum(
                 1
                 for order in self._paper.orders.values()
                 if order.status in {"OPEN", "PARTIAL"}
-                and order.limit_price
-                < self._settings.paper_anomaly_entry_ceiling
+                and order.limit_price < self._settings.paper_anomaly_entry_ceiling
             ),
             "paper_armed_full_exit_count": sum(
                 int(position.exit_order_submitted_at is not None)
@@ -1936,13 +2915,7 @@ class DiscoveryRuntime:
                 str(len(shard)) for shard in self._market_stream_token_shards
             ),
             "paper_market_stream_error": ",".join(
-                sorted(
-                    {
-                        stream.last_error
-                        for stream in self._market_streams
-                        if stream.last_error
-                    }
-                )
+                sorted({stream.last_error for stream in self._market_streams if stream.last_error})
             )
             or None,
             "paper_market_stream_last_message_at": (
@@ -1954,17 +2927,12 @@ class DiscoveryRuntime:
                     ),
                     default=None,
                 ).isoformat()
-                if any(
-                    stream.last_message_at is not None
-                    for stream in self._market_streams
-                )
+                if any(stream.last_message_at is not None for stream in self._market_streams)
                 else None
             ),
             "paper_book_cache_count": len(self._book_cache),
             "paper_fresh_book_count": fresh_book_count,
-            "paper_stale_or_desynchronized_book_count": (
-                len(self._book_cache) - fresh_book_count
-            ),
+            "paper_stale_or_desynchronized_book_count": (len(self._book_cache) - fresh_book_count),
             "paper_exit_queue_ahead_shares": float(
                 sum(
                     (
@@ -1983,34 +2951,126 @@ class DiscoveryRuntime:
                 for position in self._paper.positions.values()
             ),
             "paper_book_reconciled_at": (
-                self._book_reconciled_at.isoformat()
-                if self._book_reconciled_at
-                else None
+                self._book_reconciled_at.isoformat() if self._book_reconciled_at else None
             ),
             "paper_weather_refresh_error": self._paper_weather_refresh_error,
+            "paper_hot_weather_refresh_error": self._paper_hot_weather_refresh_error,
+            "paper_hot_weather_refresh_seconds": (
+                self._settings.paper_hot_weather_refresh_seconds
+            ),
+            "paper_hot_weather_station_count": self._paper_hot_weather_station_count,
+            "paper_hot_weather_station_ids": ",".join(
+                self._priority_observation_station_ids(datetime.now(UTC))
+            ),
+            "paper_first_mover_secondary_enabled": int(
+                self._settings.paper_first_mover_secondary_enabled
+            ),
+            "paper_first_mover_single_source_enabled": int(
+                self._settings.paper_first_mover_single_source_enabled
+            ),
+            "paper_first_mover_single_source_open_count": sum(
+                position.first_mover_tier == "single_source"
+                for position in self._paper.positions.values()
+            ),
+            "paper_first_mover_two_source_open_count": sum(
+                position.first_mover_tier == "two_source"
+                for position in self._paper.positions.values()
+            ),
+            "paper_primary_source_required": int(
+                self._settings.paper_require_primary_source_confirmation
+            ),
+            "paper_primary_source_refresh_error": (self._paper_primary_source_refresh_error),
+            "paper_primary_source_last_success_at": (
+                self._paper_primary_source_last_success_at.isoformat()
+                if self._paper_primary_source_last_success_at
+                else None
+            ),
+            "paper_primary_source_http_requests": (self._primary_weather.request_count),
+            "paper_primary_source_station_count": (self._paper_primary_source_station_count),
+            "paper_primary_source_cache_count": len(self._primary_extrema_cache),
+            "paper_primary_source_disagreement_count": (
+                self._paper_primary_source_disagreement_count
+            ),
+            "paper_quarantined_station_ids": (self._settings.paper_quarantined_station_ids),
+            "paper_fast_weather_enabled": int(self._fast_weather is not None),
+            "paper_fast_weather_refresh_error": (self._paper_fast_weather_refresh_error),
+            "paper_fast_weather_last_refresh_at": (
+                self._fast_weather_refreshed_at.isoformat()
+                if self._fast_weather_refreshed_at
+                else None
+            ),
+            "paper_fast_weather_http_requests": (
+                self._fast_weather.request_count if self._fast_weather is not None else 0
+            ),
+            "paper_fast_weather_station_count": (self._paper_fast_weather_station_count),
+            "paper_fast_weather_effective_interval_seconds": (
+                self._paper_fast_weather_effective_interval_seconds
+            ),
+            "paper_fast_weather_average_observation_lag_seconds": (
+                sum(fast_weather_lags) / len(fast_weather_lags) if fast_weather_lags else None
+            ),
+            "paper_weather_source_counts": ",".join(
+                f"{source}:{count}" for source, count in weather_source_counts.most_common()
+            ),
+            "paper_fast_weather_daily_request_budget": (
+                self._settings.checkwx_daily_request_budget
+            ),
+            "paper_twc_weather_enabled": int(self._twc_weather is not None),
+            "paper_twc_weather_refresh_error": self._paper_twc_weather_refresh_error,
+            "paper_twc_weather_last_refresh_at": (
+                self._twc_weather_refreshed_at.isoformat()
+                if self._twc_weather_refreshed_at
+                else None
+            ),
+            "paper_twc_weather_http_requests": (
+                self._twc_weather.request_count if self._twc_weather is not None else 0
+            ),
+            "paper_twc_weather_http_successes": (
+                self._twc_weather.success_count if self._twc_weather is not None else 0
+            ),
+            "paper_twc_weather_http_failures": (
+                self._twc_weather.failure_count if self._twc_weather is not None else 0
+            ),
+            "paper_twc_weather_station_count": self._paper_twc_weather_station_count,
+            "paper_twc_weather_cache_count": len(self._twc_weather_cache),
+            "paper_twc_weather_effective_interval_seconds": (
+                self._paper_twc_weather_effective_interval_seconds
+            ),
+            "paper_twc_weather_daily_request_budget": self._settings.twc_daily_request_budget,
+            "paper_twc_average_observation_lag_seconds": (
+                sum(twc_lags) / len(twc_lags) if twc_lags else None
+            ),
+            "paper_twc_checkwx_compared_station_count": len(twc_checkwx_pairs),
+            "paper_twc_checkwx_temperature_match_count": sum(
+                int(twc.temperature_celsius == checkwx.temperature_celsius)
+                for twc, checkwx in twc_checkwx_pairs
+            ),
+            "paper_weather_bootstrap_station_count": (self._paper_weather_bootstrap_station_count),
+            "paper_weather_incremental_station_count": (
+                self._paper_weather_incremental_station_count
+            ),
             "paper_forecast_refresh_error": self._paper_forecast_refresh_error,
             "paper_forecast_refresh_ms": self._paper_forecast_refresh_ms,
             "paper_forecast_http_requests": self._forecast.request_attempt_count,
             "paper_forecast_http_retries": self._forecast.retry_count,
             "paper_forecast_http_successes": self._forecast.successful_response_count,
-            "paper_forecast_model_locations_requested": (
-                self._forecast.requested_model_locations
-            ),
-            "paper_forecast_weighted_calls_today": (
-                self._forecast.weighted_calls_today
-            ),
+            "paper_forecast_model_locations_requested": (self._forecast.requested_model_locations),
+            "paper_forecast_weighted_calls_today": (self._forecast.weighted_calls_today),
             "paper_forecast_daily_weighted_budget": (
                 self._settings.open_meteo_daily_weighted_call_budget
             ),
-            "paper_forecast_parse_failures": (
-                self._forecast.station_parse_failure_count
-            ),
+            "paper_forecast_parse_failures": (self._forecast.station_parse_failure_count),
             "paper_forecast_last_skipped_stations": ",".join(
                 sorted(self._forecast.last_station_errors)
             ),
             "paper_discovered_market_count": self._paper_discovered_market_count,
             "paper_prepared_market_count": self._paper_prepared_market_count,
             "paper_candidate_count": self._paper_candidate_count,
+            "paper_entry_inputs_revision": self._paper_entry_inputs_revision,
+            "paper_full_entry_sweep_count": self._paper_full_entry_sweep_count,
+            "paper_targeted_entry_sweep_count": (self._paper_targeted_entry_sweep_count),
+            "paper_targeted_entry_candidate_count": (self._paper_targeted_entry_candidate_count),
+            "paper_maintenance_sweep_count": self._paper_maintenance_sweep_count,
             "paper_station_count": self._paper_station_count,
             "paper_weather_station_count": self._paper_weather_station_count,
             "paper_forecast_station_count": self._paper_forecast_station_count,
@@ -2034,14 +3094,10 @@ class DiscoveryRuntime:
             "paper_persistence_queue_capacity": (
                 self._settings.paper_persistence_queue_max_batches
             ),
-            "paper_persistence_dropped_batches": (
-                self._paper_persistence_dropped_batches
-            ),
+            "paper_persistence_dropped_batches": (self._paper_persistence_dropped_batches),
             "paper_persistence_error": self._paper_persistence_error,
             "paper_last_persisted_at": (
-                self._paper_last_persisted_at.isoformat()
-                if self._paper_last_persisted_at
-                else None
+                self._paper_last_persisted_at.isoformat() if self._paper_last_persisted_at else None
             ),
             "paper_persistence_ms": self._paper_last_persistence_ms,
             "paper_persisted_signals": self._paper_last_persisted_signals,

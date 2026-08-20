@@ -1,6 +1,12 @@
 import json
 
+import pytest
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
+
 from weather_trader.market_data import LocalOrderBook, MarketWebSocketClient
+from weather_trader.market_data import websocket as websocket_module
 
 
 def test_market_websocket_routes_snapshot_and_invalidates_on_disconnect() -> None:
@@ -94,3 +100,42 @@ def test_out_of_order_token_is_isolated_without_invalidating_shard() -> None:
     assert client.books["good"].synchronized is True
     assert client.desync_count == 1
     assert client.reconnect_count == 0
+
+
+@pytest.mark.asyncio
+async def test_market_websocket_retries_rejected_handshake(monkeypatch) -> None:
+    attempts = 0
+    stop = websocket_module.asyncio.Event()
+
+    class FakeSocket:
+        async def send(self, _message: str) -> None:
+            return None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            stop.set()
+            raise StopAsyncIteration
+
+    class FakeConnection:
+        async def __aenter__(self):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise InvalidStatus(Response(503, "Service Unavailable", Headers()))
+            return FakeSocket()
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(websocket_module, "connect", lambda *_args, **_kwargs: FakeConnection())
+    client = MarketWebSocketClient(
+        reconnect_delay_seconds=0.001,
+        reconnect_delay_max_seconds=0.001,
+    )
+
+    await client.run(["token"], stop)
+
+    assert attempts == 2
+    assert client.reconnect_count == 1

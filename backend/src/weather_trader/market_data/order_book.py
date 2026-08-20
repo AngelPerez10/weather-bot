@@ -18,6 +18,10 @@ class LocalOrderBook:
     snapshot_hash: str | None = None
     timestamp_ms: int | None = None
     received_at_ms: int | None = None
+    # A quiet order book does not emit mutations. The runtime can renew this
+    # timestamp after a healthy WebSocket heartbeat without pretending that a
+    # price update occurred.
+    validated_at_ms: int | None = None
     synchronized: bool = False
     tick_size: Decimal = Decimal("0.01")
     min_order_size: Decimal = Decimal(5)
@@ -69,6 +73,16 @@ class LocalOrderBook:
             Decimal(0),
         )
 
+    def ask_depth_at_price(self, price: Decimal) -> Decimal:
+        """Return visible asks at the exact price level.
+
+        A resting sell at 0.99 only queues behind other sells priced at
+        exactly 0.99.  Asks below 0.99 would execute first and therefore are
+        not FIFO queue ahead for our 0.99 order.
+        """
+
+        return self.asks.get(price, Decimal(0))
+
     def clone(self) -> LocalOrderBook:
         """Copy mutable book state for synthetic-liquidity calculations."""
 
@@ -79,6 +93,7 @@ class LocalOrderBook:
             snapshot_hash=self.snapshot_hash,
             timestamp_ms=self.timestamp_ms,
             received_at_ms=self.received_at_ms,
+            validated_at_ms=self.validated_at_ms,
             synchronized=self.synchronized,
             tick_size=self.tick_size,
             min_order_size=self.min_order_size,
@@ -119,7 +134,9 @@ class LocalOrderBook:
             # Exchange timestamps describe the last book mutation and may be
             # old even when a REST snapshot was fetched this millisecond. Track
             # receipt separately so a verified resting order remains usable.
-            self.received_at_ms = int(time() * 1000)
+            received_at_ms = int(time() * 1000)
+            self.received_at_ms = received_at_ms
+            self.validated_at_ms = received_at_ms
 
     def _apply_snapshot(self, message: dict[str, Any]) -> None:
         if str(message.get("asset_id")) != self.token_id:

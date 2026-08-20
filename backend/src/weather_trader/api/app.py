@@ -62,7 +62,7 @@ def create_app() -> FastAPI:
             }
         )
         return {
-            "status": "ok",
+            "status": runtime_health.get("status", "not_started"),
             "execution": get_settings().execution_mode.value,
             "discovery": runtime_health,
         }

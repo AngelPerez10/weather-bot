@@ -20,6 +20,7 @@ from weather_trader.signals.temperature_market import (
 )
 from weather_trader.weather import EnsembleExtremeForecast
 
+from .analytics import PaperAnalytics
 from .models import (
     PaperAccount,
     PaperClosedTrade,
@@ -37,6 +38,13 @@ class StationExtrema:
     minimum_celsius: Decimal
     latest_received_at: datetime
     latest_temperature_celsius: Decimal | None = None
+    # The provider fetch time proves when the bot learned the data, while the
+    # observation timestamp proves how current the underlying station report
+    # really is. Entry freshness must use the latter so re-downloading an old
+    # METAR cannot make stale weather look new.
+    latest_observed_at: datetime | None = None
+    latest_provider_received_at: datetime | None = None
+    latest_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +56,13 @@ class PaperCandidate:
     token_id: str
     book: LocalOrderBook
     forecast: EnsembleExtremeForecast | None = None
+    # Exact Daily Observations evidence from the URL named in the contract.
+    # Secondary METAR data remains valuable for speed, but cannot manufacture
+    # monotonic certainty when the contractual table disagrees.
+    primary_extrema: StationExtrema | None = None
+    # Independent secondary feeds are kept separate. Combining their rows into
+    # one daily extreme would make one source look like corroboration by two.
+    secondary_extrema: tuple[StationExtrema, ...] = ()
     outcome: Literal["Yes", "No"] = "No"
     tick_size: Decimal = Decimal("0.01")
     min_order_size: Decimal = Decimal(5)
@@ -56,7 +71,7 @@ class PaperCandidate:
 class PaperTradingEngine:
     """Stateful, deterministic paper/shadow portfolio. It cannot submit exchange orders."""
 
-    model_version = "reference-style-local-clock-v4"
+    model_version = "official-observation-cross-v6"
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -75,8 +90,13 @@ class PaperTradingEngine:
         self.positions: dict[str, PaperPosition] = {}
         self.closed_trades: list[PaperClosedTrade] = []
         self.signals: list[PaperSignal] = []
+        self.analytics = PaperAnalytics()
+        self._recent_buy_trades: dict[str, list[MarketTrade]] = {}
         self.cash = settings.paper_bankroll
         self.realized_pnl = Decimal(0)
+        # Raw realized P&L drives bankroll sizing. The baseline lets the
+        # operator reset displayed/session metrics without falsifying risk.
+        self.metrics_realized_baseline = Decimal(0)
         self.high_water_realized_profit = Decimal(0)
         self.wins = 0
         self.losses = 0
@@ -90,6 +110,7 @@ class PaperTradingEngine:
         *,
         cash: Decimal,
         realized_pnl: Decimal,
+        metrics_realized_baseline: Decimal = Decimal(0),
         high_water_realized_profit: Decimal,
         wins: int,
         losses: int,
@@ -97,9 +118,11 @@ class PaperTradingEngine:
         orders: list[PaperOrder],
         positions: list[PaperPosition],
         closed_trades: list[PaperClosedTrade],
+        analytics: dict[str, object] | None = None,
     ) -> None:
         self.cash = cash
         self.realized_pnl = realized_pnl
+        self.metrics_realized_baseline = metrics_realized_baseline
         self.high_water_realized_profit = high_water_realized_profit
         self.wins = wins
         self.losses = losses
@@ -110,27 +133,83 @@ class PaperTradingEngine:
         # close normally after a service restart.
         self.positions = {item.market_id: item for item in positions}
         self.closed_trades = closed_trades
+        self.analytics.restore(analytics)
+        analytics_has_history = bool(
+            isinstance(analytics, dict) and (analytics.get("calibration") or analytics.get("exits"))
+        )
+        if not analytics_has_history:
+            # Backfill the execution model from the bounded trade history when
+            # restoring an older checkpoint that predates analytics snapshots.
+            for trade in closed_trades:
+                self.analytics.observe_exit(
+                    trial_id=trade.trade_id,
+                    city=trade.city,
+                    station_id=trade.station_id,
+                    entry_price=trade.entry_average,
+                    exit_price=trade.exit_price,
+                    hold_seconds=trade.hold_seconds,
+                )
+                if trade.reason in {
+                    "market_resolution_win",
+                    "market_resolution_loss",
+                }:
+                    self.analytics.observe_resolution(
+                        probability=trade.model_probability,
+                        city=trade.city,
+                        station_id=trade.station_id,
+                        success=trade.reason == "market_resolution_win",
+                    )
 
     def cycle(
         self,
         candidates: list[PaperCandidate],
         now: datetime | None = None,
         trades: list[MarketTrade] | None = None,
+        *,
+        allow_new_entries: bool = True,
+        evaluate_entries: bool = True,
+        entry_candidates: list[PaperCandidate] | None = None,
     ) -> tuple[bool, tuple[PaperSignal, ...]]:
         decision_time = now or datetime.now(UTC)
         books = {item.token_id: item.book for item in candidates}
         market_trades = trades or []
+        self._record_market_trades(market_trades, decision_time)
         before = self._portfolio_fingerprint()
+        analytics_changed = self._observe_quick_exit_timeouts(decision_time)
         signal_start = len(self.signals)
         self._arm_exit_orders(books, decision_time)
         self._process_resting_exits(books, decision_time, market_trades)
         self._mark_and_exit(books, decision_time)
-        self._process_orders(books, decision_time, market_trades)
-        new_order_ids = self._evaluate_entries(candidates, decision_time)
+        if allow_new_entries:
+            self._process_orders(books, decision_time, market_trades)
+            new_order_ids = (
+                self._evaluate_entries(
+                    entry_candidates if entry_candidates is not None else candidates,
+                    decision_time,
+                )
+                if evaluate_entries
+                else set()
+            )
+        else:
+            self._cancel_open_entry_orders("market_stream_disconnected")
+            new_order_ids = set()
         self._process_new_orders_and_exit(books, decision_time, new_order_ids)
         new_signals = tuple(self.signals[signal_start:])
         self._finish_cycle(decision_time)
-        return self._portfolio_fingerprint() != before, new_signals
+        return analytics_changed or self._portfolio_fingerprint() != before, new_signals
+
+    def _cancel_open_entry_orders(self, reason: str) -> None:
+        """Fail closed on buys while preserving independent exit management."""
+
+        for order_id, order in list(self.orders.items()):
+            if (
+                order.status in {"OPEN", "PARTIAL"}
+                and order.side == "BUY"
+                and order.purpose == "ENTRY"
+            ):
+                self.orders[order_id] = order.model_copy(
+                    update={"status": "CANCELLED", "cancel_reason": reason}
+                )
 
     def market_update(
         self,
@@ -143,8 +222,10 @@ class PaperTradingEngine:
 
         decision_time = now or datetime.now(UTC)
         before = self._portfolio_fingerprint()
+        analytics_changed = self._observe_quick_exit_timeouts(decision_time)
         signal_start = len(self.signals)
         market_trades = trades or []
+        self._record_market_trades(market_trades, decision_time)
         self._arm_exit_orders(books, decision_time)
         self._process_resting_exits(books, decision_time, market_trades)
         self._mark_and_exit(books, decision_time)
@@ -158,49 +239,97 @@ class PaperTradingEngine:
         self._process_new_orders_and_exit(books, decision_time, new_order_ids)
         new_signals = tuple(self.signals[signal_start:])
         self._finish_cycle(decision_time)
-        return self._portfolio_fingerprint() != before, new_signals
+        return analytics_changed or self._portfolio_fingerprint() != before, new_signals
+
+    def _observe_quick_exit_timeouts(self, now: datetime) -> bool:
+        changed = False
+        for position in self.positions.values():
+            elapsed = Decimal(str(max(0.0, (now - position.opened_at).total_seconds())))
+            changed = (
+                self.analytics.observe_quick_timeout(
+                    trial_id=position.position_id,
+                    city=position.city,
+                    station_id=position.station_id,
+                    entry_price=position.average_entry,
+                    elapsed_seconds=elapsed,
+                )
+                or changed
+            )
+        return changed
+
+    def _record_market_trades(self, trades: list[MarketTrade], now: datetime) -> None:
+        cutoff = now - timedelta(seconds=self._settings.paper_rapid_exit_flow_window_seconds)
+        for trade in trades:
+            if trade.side == "BUY":
+                self._recent_buy_trades.setdefault(trade.token_id, []).append(trade)
+        for token_id, history in list(self._recent_buy_trades.items()):
+            retained = [trade for trade in history if trade.traded_at >= cutoff]
+            if retained:
+                self._recent_buy_trades[token_id] = retained[-1000:]
+            else:
+                self._recent_buy_trades.pop(token_id, None)
+
+    def _recent_buy_flow(self, token_id: str, minimum_price: Decimal, now: datetime) -> Decimal:
+        cutoff = now - timedelta(seconds=self._settings.paper_rapid_exit_flow_window_seconds)
+        return sum(
+            (
+                trade.size
+                for trade in self._recent_buy_trades.get(token_id, ())
+                if trade.traded_at >= cutoff and trade.price >= minimum_price
+            ),
+            Decimal(0),
+        )
 
     def _evaluate_entries(
         self, candidates: list[PaperCandidate], decision_time: datetime
     ) -> set[str]:
-        existing_markets = (
-            {item.market_id for item in self.positions.values()}
-            | {
-                item.market_id
-                for item in self.orders.values()
-                if item.status in {"OPEN", "PARTIAL"}
-            }
-            | self._entered_markets_today(decision_time)
-        )
+        # Keep two sets with different semantics. A market traded earlier
+        # today must not be re-entered, but it must stop counting toward the
+        # concurrent-open-market cap once its position/order is closed. The
+        # previous implementation mixed both concepts and silently stopped
+        # after six lifetime entries for the day.
+        active_markets = {item.market_id for item in self.positions.values()} | {
+            item.market_id for item in self.orders.values() if item.status in {"OPEN", "PARTIAL"}
+        }
+        existing_markets = active_markets | self._entered_markets_today(decision_time)
         daily_entries = self._daily_entry_count(decision_time)
+        daily_value_entries = self._daily_value_entry_count(decision_time)
         new_order_ids: set[str] = set()
         anomaly_ceiling = self._settings.paper_anomaly_entry_ceiling
         anomaly_open_markets = sum(
-            1
-            for position in self.positions.values()
-            if position.average_entry < anomaly_ceiling
+            1 for position in self.positions.values() if position.average_entry < anomaly_ceiling
         ) + sum(
             1
             for order in self.orders.values()
-            if order.status in {"OPEN", "PARTIAL"}
-            and order.limit_price < anomaly_ceiling
+            if order.status in {"OPEN", "PARTIAL"} and order.limit_price < anomaly_ceiling
         )
         value_open_markets = sum(
             1
             for position in self.positions.values()
-            if anomaly_ceiling
-            <= position.average_entry
-            < self._settings.paper_fast_entry_floor
+            if anomaly_ceiling <= position.average_entry < self._settings.paper_fast_entry_floor
         ) + sum(
             1
             for order in self.orders.values()
             if order.status in {"OPEN", "PARTIAL"}
-            and anomaly_ceiling
-            <= order.limit_price
-            < self._settings.paper_fast_entry_floor
+            and anomaly_ceiling <= order.limit_price < self._settings.paper_fast_entry_floor
         )
         ranked: list[tuple[Decimal, str, PaperCandidate, PaperSignal]] = []
         for candidate in candidates:
+            if self._settings.paper_current_date_only:
+                market_timezone = ZoneInfo(
+                    candidate.spec.timezone or self._settings.paper_trading_timezone
+                )
+                local_today = decision_time.astimezone(market_timezone).date()
+                target_date = candidate.spec.local_date or candidate.extrema.local_date
+                if target_date != local_today:
+                    self.signals.append(
+                        self._signal(
+                            candidate,
+                            decision_time,
+                            forced_reasons=("target_date_not_today",),
+                        )
+                    )
+                    continue
             signal = self._signal(candidate, decision_time)
             self.signals.append(signal)
             if signal.allowed and candidate.market.market_id not in existing_markets:
@@ -208,11 +337,15 @@ class PaperTradingEngine:
                 # by edge systematically preferred cheap contracts, so favor
                 # executable prices near that observed center while preserving
                 # a small edge tie-breaker.
-                distance = abs(
-                    signal.ask_price - self._settings.paper_reference_target_entry
-                )
+                distance = abs(signal.ask_price - self._settings.paper_reference_target_entry)
                 if signal.ask_price < anomaly_ceiling:
                     lane = "anomaly"
+                elif self._is_observation_cross_signal(signal):
+                    # An official observation has made this outcome
+                    # irreversible. These are the reference-style stale-quote
+                    # captures and must not be blocked by the small quota used
+                    # for speculative ensemble-only value entries.
+                    lane = "monotonic"
                 elif signal.ask_price < self._settings.paper_fast_entry_floor:
                     lane = "value"
                 else:
@@ -220,18 +353,21 @@ class PaperTradingEngine:
                 # Do not give 97–98¢ contracts or already-prefilled exits a
                 # special rank. Confidence, edge and similarity to the
                 # reference price distribution decide across all lanes.
-                lane_bonus = Decimal(0)
+                lane_bonus = Decimal("0.25") if lane == "monotonic" else Decimal(0)
                 reference_score = (
                     Decimal(1)
                     - distance
                     + signal.net_edge * Decimal("0.05")
+                    + signal.quick_exit_probability * Decimal("0.10")
+                    - min(signal.quick_exit_expected_seconds, Decimal("900")) / Decimal("9000")
+                    + signal.local_time_priority
                     + lane_bonus
+                    + (Decimal("0.20") if signal.first_mover_observation else Decimal(0))
                 )
                 ranked.append((reference_score, lane, candidate, signal))
-        for _, lane, candidate, signal in sorted(
-            ranked, key=lambda item: item[0], reverse=True
-        ):
-            if len(existing_markets) >= self._settings.paper_max_open_markets:
+        for _, lane, candidate, signal in sorted(ranked, key=lambda item: item[0], reverse=True):
+            max_open_markets = self._settings.paper_max_open_markets
+            if max_open_markets > 0 and len(active_markets) >= max_open_markets:
                 break
             if daily_entries >= self._settings.paper_daily_entry_limit:
                 break
@@ -239,14 +375,17 @@ class PaperTradingEngine:
                 break
             if (
                 lane == "value"
-                and value_open_markets
-                >= self._settings.paper_max_value_open_markets
+                and value_open_markets >= self._settings.paper_max_value_open_markets
+            ):
+                continue
+            if (
+                lane == "value"
+                and daily_value_entries >= self._settings.paper_daily_value_entry_limit
             ):
                 continue
             if (
                 lane == "anomaly"
-                and anomaly_open_markets
-                >= self._settings.paper_max_anomaly_open_markets
+                and anomaly_open_markets >= self._settings.paper_max_anomaly_open_markets
             ):
                 continue
             order = self._entry_order(candidate, signal, decision_time)
@@ -254,7 +393,9 @@ class PaperTradingEngine:
                 self.orders[order.order_id] = order
                 new_order_ids.add(order.order_id)
                 existing_markets.add(order.market_id)
+                active_markets.add(order.market_id)
                 daily_entries += 1
+                daily_value_entries += int(lane == "value")
                 value_open_markets += int(lane == "value")
                 anomaly_open_markets += int(lane == "anomaly")
         return new_order_ids
@@ -299,7 +440,6 @@ class PaperTradingEngine:
                         position.shares,
                         position.cost_basis,
                         position.exit_order_submitted_at,
-                        position.exit_queue_ahead_shares,
                     )
                     for market_id, position in self.positions.items()
                 )
@@ -307,20 +447,210 @@ class PaperTradingEngine:
             len(self.closed_trades),
         )
 
-    def _signal(self, candidate: PaperCandidate, now: datetime) -> PaperSignal:
+    def _outcome_is_monotonic_for_extrema(
+        self, candidate: PaperCandidate, extrema: StationExtrema
+    ) -> bool:
         impossible = yes_is_monotonically_impossible(
             candidate.represented,
-            observed_maximum_celsius=candidate.extrema.maximum_celsius,
-            observed_minimum_celsius=candidate.extrema.minimum_celsius,
+            observed_maximum_celsius=extrema.maximum_celsius,
+            observed_minimum_celsius=extrema.minimum_celsius,
             correction_buffer=self._settings.paper_monotonic_correction_buffer,
         )
         certain = yes_is_monotonically_certain(
             candidate.represented,
-            observed_maximum_celsius=candidate.extrema.maximum_celsius,
-            observed_minimum_celsius=candidate.extrema.minimum_celsius,
+            observed_maximum_celsius=extrema.maximum_celsius,
+            observed_minimum_celsius=extrema.minimum_celsius,
             correction_buffer=self._settings.paper_monotonic_correction_buffer,
         )
+        return (candidate.outcome == "No" and impossible) or (
+            candidate.outcome == "Yes" and certain
+        )
+
+    def _fresh_first_mover_extrema(self, extrema: StationExtrema, now: datetime) -> bool:
+        observed_at = extrema.latest_observed_at or extrema.latest_received_at
+        arrival_age = max(0, int((now - extrema.latest_received_at).total_seconds()))
+        observation_lag = max(
+            0,
+            int((extrema.latest_received_at - observed_at).total_seconds()),
+        )
+        return bool(
+            arrival_age <= self._settings.paper_first_mover_max_arrival_age_seconds
+            and observation_lag
+            <= self._settings.paper_first_mover_max_observation_lag_seconds
+        )
+
+    @staticmethod
+    def _is_observation_cross_signal(signal: PaperSignal) -> bool:
+        return signal.model_version == PaperTradingEngine.model_version or signal.first_mover_tier in {
+            "contractual",
+            "two_source",
+            "single_source",
+        }
+
+    def _signal(
+        self,
+        candidate: PaperCandidate,
+        now: datetime,
+        forced_reasons: tuple[str, ...] = (),
+    ) -> PaperSignal:
+        primary = candidate.primary_extrema
+        primary_fetch_age = (
+            max(0, int((now - primary.latest_received_at).total_seconds()))
+            if primary is not None
+            else None
+        )
+        primary_identity_matches = bool(
+            primary is not None
+            and primary.station_id.upper() == candidate.extrema.station_id.upper()
+            and primary.local_date == candidate.extrema.local_date
+        )
+        primary_fresh = bool(
+            primary_identity_matches
+            and primary_fetch_age is not None
+            and primary_fetch_age <= self._settings.paper_primary_source_max_fetch_age_seconds
+        )
+        represented_primary_difference = (
+            abs(primary.maximum_celsius - candidate.extrema.maximum_celsius)
+            if primary is not None and candidate.represented.kind == "maximum"
+            else (
+                abs(primary.minimum_celsius - candidate.extrema.minimum_celsius)
+                if primary is not None
+                else None
+            )
+        )
+        source_disagreement = bool(
+            represented_primary_difference is not None
+            and represented_primary_difference
+            > self._settings.paper_primary_source_max_disagreement_celsius
+        )
+        primary_ready = bool(primary_fresh and not source_disagreement)
+
+        primary_impossible = bool(
+            primary_ready
+            and primary is not None
+            and yes_is_monotonically_impossible(
+                candidate.represented,
+                observed_maximum_celsius=primary.maximum_celsius,
+                observed_minimum_celsius=primary.minimum_celsius,
+                correction_buffer=self._settings.paper_monotonic_correction_buffer,
+            )
+        )
+        primary_certain = bool(
+            primary_ready
+            and primary is not None
+            and yes_is_monotonically_certain(
+                candidate.represented,
+                observed_maximum_celsius=primary.maximum_celsius,
+                observed_minimum_celsius=primary.minimum_celsius,
+                correction_buffer=self._settings.paper_monotonic_correction_buffer,
+            )
+        )
+        primary_monotonic_confirmation = (
+            candidate.outcome == "No" and primary_impossible
+        ) or (candidate.outcome == "Yes" and primary_certain)
+
+        confirmation_sources = {
+            item.strip()
+            for item in self._settings.paper_first_mover_confirmation_sources.split(",")
+            if item.strip()
+        }
+        single_sources = {
+            item.strip()
+            for item in self._settings.paper_first_mover_single_sources.split(",")
+            if item.strip()
+        }
+        source_extrema = candidate.secondary_extrema or (candidate.extrema,)
+        fresh_supporting_extrema = tuple(
+            extrema
+            for extrema in source_extrema
+            if (extrema.latest_source or "") in confirmation_sources
+            and self._fresh_first_mover_extrema(extrema, now)
+            and self._outcome_is_monotonic_for_extrema(candidate, extrema)
+        )
+        supporting_sources = tuple(
+            sorted({extrema.latest_source or "" for extrema in fresh_supporting_extrema})
+        )
+        secondary_first_mover_tier: Literal["none", "two_source", "single_source"] = (
+            "none"
+        )
+        if (
+            self._settings.paper_first_mover_enabled
+            and self._settings.paper_first_mover_secondary_enabled
+            and len(supporting_sources) >= 2
+        ):
+            secondary_first_mover_tier = "two_source"
+        elif (
+            self._settings.paper_first_mover_enabled
+            and self._settings.paper_first_mover_secondary_enabled
+            and self._settings.paper_first_mover_single_source_enabled
+            and any(source in single_sources for source in supporting_sources)
+        ):
+            secondary_first_mover_tier = "single_source"
+        secondary_first_mover = secondary_first_mover_tier != "none"
+        selected_secondary = (
+            max(fresh_supporting_extrema, key=lambda item: item.latest_received_at)
+            if secondary_first_mover
+            else None
+        )
+
+        source_reasons: list[str] = []
+        if self._settings.paper_require_primary_source_confirmation:
+            if (primary is None or not primary_identity_matches) and not secondary_first_mover:
+                source_reasons.append("primary_source_confirmation_unavailable")
+            elif not primary_fresh and not secondary_first_mover:
+                source_reasons.append("primary_source_confirmation_stale")
+            if source_disagreement and not secondary_first_mover:
+                source_reasons.append("primary_secondary_temperature_disagreement")
+        quarantined_station_ids = {
+            item.strip().upper()
+            for item in self._settings.paper_quarantined_station_ids.split(",")
+            if item.strip()
+        }
+        if candidate.extrema.station_id.upper() in quarantined_station_ids:
+            source_reasons.append("station_quarantined_pending_calibration")
+
+        authoritative_extrema = (
+            primary
+            if self._settings.paper_require_primary_source_confirmation
+            and primary_ready
+            and primary is not None
+            else (selected_secondary if selected_secondary is not None else candidate.extrema)
+        )
+        secondary_impossible = bool(
+            secondary_first_mover
+            and yes_is_monotonically_impossible(
+                candidate.represented,
+                observed_maximum_celsius=authoritative_extrema.maximum_celsius,
+                observed_minimum_celsius=authoritative_extrema.minimum_celsius,
+                correction_buffer=self._settings.paper_monotonic_correction_buffer,
+            )
+        )
+        secondary_certain = bool(
+            secondary_first_mover
+            and yes_is_monotonically_certain(
+                candidate.represented,
+                observed_maximum_celsius=authoritative_extrema.maximum_celsius,
+                observed_minimum_celsius=authoritative_extrema.minimum_celsius,
+                correction_buffer=self._settings.paper_monotonic_correction_buffer,
+            )
+        )
+        impossible = primary_impossible or secondary_impossible
+        certain = primary_certain or secondary_certain
+        if not self._settings.paper_require_primary_source_confirmation:
+            impossible = yes_is_monotonically_impossible(
+            candidate.represented,
+            observed_maximum_celsius=authoritative_extrema.maximum_celsius,
+            observed_minimum_celsius=authoritative_extrema.minimum_celsius,
+            correction_buffer=self._settings.paper_monotonic_correction_buffer,
+            )
+            certain = yes_is_monotonically_certain(
+                candidate.represented,
+                observed_maximum_celsius=authoritative_extrema.maximum_celsius,
+                observed_minimum_celsius=authoritative_extrema.minimum_celsius,
+                correction_buffer=self._settings.paper_monotonic_correction_buffer,
+            )
         local_hour = now.astimezone(ZoneInfo(candidate.spec.timezone or "UTC")).hour
+        local_time_priority = self._local_time_priority(candidate, now)
         forecast_probability_yes = self._forecast_probability_yes(candidate)
         probability_no = (
             Decimal("0.999")
@@ -342,13 +672,60 @@ class PaperTradingEngine:
                 )
             )
         )
-        probability = (
-            probability_no if candidate.outcome == "No" else Decimal(1) - probability_no
+        raw_probability = (
+            self._settings.paper_first_mover_two_source_probability
+            if secondary_first_mover_tier == "two_source"
+            else (
+                self._settings.paper_first_mover_single_source_probability
+                if secondary_first_mover_tier == "single_source"
+                else (
+                    probability_no
+                    if candidate.outcome == "No"
+                    else Decimal(1) - probability_no
+                )
+            )
+        )
+        station_id = candidate.spec.station_id or candidate.extrema.station_id
+        probability, calibration_samples, _ = self.analytics.calibrate(
+            raw_probability,
+            city=candidate.spec.city or "Unknown",
+            station_id=station_id,
+        )
+        quick_exit_probability, historical_exit_seconds, _ = self.analytics.quick_exit_estimate(
+            city=candidate.spec.city or "Unknown",
+            station_id=station_id,
+            entry_price=(candidate.book.best_ask or Decimal("1")),
         )
         bid = candidate.book.best_bid
         ask = candidate.book.best_ask
-        monotonic_confirmation = (candidate.outcome == "No" and impossible) or (
-            candidate.outcome == "Yes" and certain
+        visible_exit_queue = candidate.book.ask_depth_at_price(self._settings.paper_exit_final)
+        recent_buy_flow = self._recent_buy_flow(
+            candidate.token_id,
+            ask if ask is not None else self._settings.paper_rapid_exit_min_entry_ask,
+            now,
+        )
+        estimated_entry_shares = max(
+            candidate.min_order_size,
+            (
+                self._max_order_notional() / ask
+                if ask is not None and ask > 0
+                else candidate.min_order_size
+            ),
+        )
+        projected_exit_seconds = (
+            (visible_exit_queue + estimated_entry_shares)
+            * Decimal(self._settings.paper_rapid_exit_flow_window_seconds)
+            / recent_buy_flow
+            if recent_buy_flow > 0
+            else Decimal(900)
+        )
+        quick_exit_expected_seconds = min(
+            historical_exit_seconds,
+            projected_exit_seconds,
+        )
+        monotonic_confirmation = primary_monotonic_confirmation or secondary_first_mover or (
+            not self._settings.paper_require_primary_source_confirmation
+            and ((candidate.outcome == "No" and impossible) or (candidate.outcome == "Yes" and certain))
         )
         maker_quote = self._maker_limit(candidate.book, candidate.tick_size)
         anomaly_maker_quote = bool(
@@ -367,35 +744,83 @@ class PaperTradingEngine:
             if anomaly_maker_quote and maker_quote is not None
             else (ask if ask is not None else Decimal(1))
         )
-        weather_age = max(
-            0, int((now - candidate.extrema.latest_received_at).total_seconds())
+        weather_timestamp = (
+            authoritative_extrema.latest_observed_at or authoritative_extrema.latest_received_at
+        )
+        weather_age = max(0, int((now - weather_timestamp).total_seconds()))
+        provider_delay_seconds = (
+            max(
+                0,
+                int(
+                    (
+                        authoritative_extrema.latest_provider_received_at - weather_timestamp
+                    ).total_seconds()
+                ),
+            )
+            if authoritative_extrema.latest_provider_received_at is not None
+            else None
+        )
+        source_received_at = authoritative_extrema.latest_provider_received_at or weather_timestamp
+        detection_delay_seconds = max(
+            0,
+            int((authoritative_extrema.latest_received_at - source_received_at).total_seconds()),
+        )
+        arrival_age_seconds = max(
+            0,
+            int((now - authoritative_extrema.latest_received_at).total_seconds()),
+        )
+        observation_lag_seconds = max(
+            0,
+            int((authoritative_extrema.latest_received_at - weather_timestamp).total_seconds()),
+        )
+        first_mover_observation = bool(
+            self._settings.paper_first_mover_enabled
+            and monotonic_confirmation
+            and arrival_age_seconds <= self._settings.paper_first_mover_max_arrival_age_seconds
+            and observation_lag_seconds
+            <= self._settings.paper_first_mover_max_observation_lag_seconds
+        )
+        first_mover_observation = first_mover_observation or secondary_first_mover
+        first_mover_tier: Literal[
+            "none", "contractual", "two_source", "single_source"
+        ] = (
+            secondary_first_mover_tier
+            if secondary_first_mover
+            else ("contractual" if first_mover_observation else "none")
+        )
+        confirming_sources = (
+            supporting_sources
+            if secondary_first_mover
+            else (
+                (authoritative_extrema.latest_source or "",)
+                if first_mover_tier == "contractual"
+                else ()
+            )
         )
         spread = candidate.book.spread
         bid_depth = candidate.book.cumulative_depth("BUY", 5)
-        final_exit_depth = candidate.book.bid_depth_at_or_above(
-            self._settings.paper_exit_final
-        )
+        final_exit_depth = candidate.book.bid_depth_at_or_above(self._settings.paper_exit_final)
         now_timestamp_ms = int(now.timestamp() * 1000)
-        book_freshness_ms = candidate.book.received_at_ms
+        book_freshness_ms = candidate.book.validated_at_ms or candidate.book.received_at_ms
         if book_freshness_ms is None or book_freshness_ms > now_timestamp_ms + 1000:
             # Deterministic backtests may replay an exchange snapshot whose
             # decision clock predates the wall-clock receipt time.
             book_freshness_ms = candidate.book.timestamp_ms
         book_age_ms = (
-            now_timestamp_ms - book_freshness_ms
-            if book_freshness_ms is not None
-            else None
+            now_timestamp_ms - book_freshness_ms if book_freshness_ms is not None else None
         )
         entry_book_fresh = bool(
             book_age_ms is not None
-            and -1000
-            <= book_age_ms
-            <= self._settings.paper_entry_book_max_age_seconds * 1000
+            and -1000 <= book_age_ms <= self._settings.paper_entry_book_max_age_seconds * 1000
         )
         gate = (
             self._high_confidence_gate
             if probability >= self._settings.paper_high_confidence_min_probability
             else self._gate
+        )
+        station_matches = bool(
+            candidate.spec.station_id
+            and candidate.spec.station_id.upper() == candidate.extrema.station_id.upper()
         )
         decision = gate.evaluate(
             SignalInput(
@@ -410,25 +835,32 @@ class PaperTradingEngine:
                 resolution_confidence=(
                     Decimal("0.98")
                     if self._paper_spec_complete(candidate.spec)
+                    and station_matches
+                    and (
+                        not self._settings.paper_require_primary_source_confirmation
+                        or primary_ready
+                        or secondary_first_mover
+                    )
                     else Decimal(0)
                 ),
                 exit_liquidity_satisfied=bid_depth >= candidate.min_order_size,
                 maximum_spread_satisfied=(
-                    spread is not None
-                    and spread <= self._settings.paper_max_entry_spread
+                    spread is not None and spread <= self._settings.paper_max_entry_spread
                 )
                 or anomaly_maker_quote
                 or (ask is None and bid is not None),
-                daily_loss_limit_reached=self.realized_pnl
+                daily_loss_limit_reached=self._daily_realized_pnl(now)
                 <= -(self._settings.paper_bankroll * Decimal("0.05")),
                 market_loss_limit_reached=False,
-                station_disagreement=False,
-                rules_unchanged="rules_changed"
-                not in candidate.market.no_trade_reasons,
+                station_disagreement=source_disagreement and not secondary_first_mover,
+                rules_unchanged="rules_changed" not in candidate.market.no_trade_reasons,
                 orderbook_synchronized=candidate.book.synchronized and entry_book_fresh,
             )
         )
-        reasons = list(decision.reasons)
+        forced_reasons = (*forced_reasons, *source_reasons)
+        reasons = [*forced_reasons, *decision.reasons]
+        if not station_matches:
+            reasons.append("market_station_mismatch")
         if not entry_book_fresh:
             reasons.append("entry_book_stale")
         forecast_age = (
@@ -446,10 +878,8 @@ class PaperTradingEngine:
             candidate.forecast is not None
             and forecast_probability_yes is not None
             and forecast_window_open
-            and candidate.forecast.member_count
-            >= self._settings.paper_forecast_min_members
-            and candidate.forecast.model_count
-            >= self._settings.paper_forecast_min_models
+            and candidate.forecast.member_count >= self._settings.paper_forecast_min_members
+            and candidate.forecast.model_count >= self._settings.paper_forecast_min_models
             and forecast_age <= self._settings.paper_forecast_max_age_seconds
             and probability >= self._settings.paper_forecast_min_probability
         )
@@ -499,15 +929,9 @@ class PaperTradingEngine:
                 reasons.append("ensemble_forecast_unavailable")
             elif not forecast_window_open:
                 reasons.append("ensemble_local_entry_window_not_open")
-            elif (
-                candidate.forecast.member_count
-                < self._settings.paper_forecast_min_members
-            ):
+            elif candidate.forecast.member_count < self._settings.paper_forecast_min_members:
                 reasons.append("ensemble_members_insufficient")
-            elif (
-                candidate.forecast.model_count
-                < self._settings.paper_forecast_min_models
-            ):
+            elif candidate.forecast.model_count < self._settings.paper_forecast_min_models:
                 reasons.append("ensemble_models_insufficient")
             elif forecast_age > self._settings.paper_forecast_max_age_seconds:
                 reasons.append("ensemble_forecast_stale")
@@ -527,8 +951,7 @@ class PaperTradingEngine:
             and reference_price <= Decimal("0.98")
         )
         prefilled_exit_required = bool(
-            self._settings.paper_require_fast_exit_liquidity
-            and not irreversible_flash_entry
+            self._settings.paper_require_fast_exit_liquidity and not irreversible_flash_entry
         )
         if prefilled_exit_required and not fast_exit_ready:
             reasons.append("fast_exit_liquidity_insufficient")
@@ -545,17 +968,72 @@ class PaperTradingEngine:
         if strict_price_entry and round_trip_net <= 0:
             reasons.append("price_985_has_no_net_round_trip_profit")
             strict_price_criteria = False
-        signal_id = self._id(
-            candidate.market.market_id, candidate.token_id, now.isoformat()
+        # A strict 0.99 exit is only useful for live-like short holds when the
+        # entry itself has a credible, auditable path to that price. We cannot
+        # know the future order flow, so use observable proxies instead of
+        # pretending a buyer already exists: fresh book, tight spread,
+        # executable entry depth, positive edge and either an irreversible
+        # station threshold or an uncapped high-agreement ensemble.
+        fast_entry_depth = candidate.book.ask_depth_between(
+            style_floor, self._settings.paper_max_entry_price
         )
+        fast_forecast_confirmation = bool(
+            forecast_confirmation
+            and candidate.forecast is not None
+            and not candidate.forecast.bias_capped
+        )
+        fast_path_confirmation = monotonic_confirmation or fast_forecast_confirmation
+        fast_path_ready = bool(
+            fast_path_confirmation
+            and probability >= self._settings.paper_fast_exit_min_probability
+            and decision.net_edge >= self._settings.paper_fast_exit_min_net_edge
+            and ask is not None
+            and ask <= self._settings.paper_fast_exit_max_ask
+            and spread is not None
+            and spread <= self._settings.paper_fast_exit_max_spread
+            and weather_age <= self._settings.paper_fast_exit_max_weather_age_seconds
+            and candidate.book.synchronized
+            and entry_book_fresh
+            and fast_entry_depth >= candidate.min_order_size
+        )
+        if self._settings.paper_require_fast_exit_path and not fast_path_ready:
+            reasons.append("fast_exit_path_not_ready")
+        projected_flow_ready = bool(
+            visible_exit_queue <= self._settings.paper_rapid_exit_thin_queue_shares
+            or projected_exit_seconds
+            <= Decimal(self._settings.paper_rapid_exit_max_projected_seconds)
+            or first_mover_observation
+        )
+        rapid_confirmation = bool(
+            monotonic_confirmation
+            or (
+                fast_forecast_confirmation
+                and probability >= self._settings.paper_fast_exit_min_probability
+            )
+        )
+        rapid_exit_book_ready = bool(
+            rapid_confirmation
+            and ask is not None
+            and bid is not None
+            and ask >= self._settings.paper_rapid_exit_min_entry_ask
+            and ask <= self._settings.paper_max_entry_price
+            and bid >= self._settings.paper_rapid_exit_min_best_bid
+            and spread is not None
+            and spread <= self._settings.paper_fast_exit_max_spread
+            and visible_exit_queue <= self._settings.paper_rapid_exit_max_visible_queue_shares
+            and projected_flow_ready
+            and candidate.book.synchronized
+            and entry_book_fresh
+        )
+        if self._settings.paper_require_rapid_exit_book and not rapid_exit_book_ready:
+            reasons.append("rapid_exit_book_not_ready")
+            if not projected_flow_ready:
+                reasons.append("rapid_exit_flow_too_slow")
+        signal_id = self._id(candidate.market.market_id, candidate.token_id, now.isoformat())
         observed = (
-            celsius_to_unit(
-                candidate.extrema.maximum_celsius, candidate.represented.unit
-            )
+            celsius_to_unit(authoritative_extrema.maximum_celsius, candidate.represented.unit)
             if candidate.represented.kind == "maximum"
-            else celsius_to_unit(
-                candidate.extrema.minimum_celsius, candidate.represented.unit
-            )
+            else celsius_to_unit(authoritative_extrema.minimum_celsius, candidate.represented.unit)
         )
         return PaperSignal(
             signal_id=signal_id,
@@ -575,24 +1053,77 @@ class PaperTradingEngine:
             observed_extreme=observed,
             observed_unit=candidate.represented.unit,
             model_version=(
-                self.model_version
-                if monotonic_confirmation
+                "secondary-observation-cross-v1"
+                if secondary_first_mover_tier == "two_source"
                 else (
-                    candidate.forecast.model_version
-                    if forecast_confirmation and candidate.forecast is not None
-                    else self._intraday_model.version
+                    "single-secondary-observation-cross-v1"
+                    if secondary_first_mover_tier == "single_source"
+                    else (
+                        self.model_version
+                        if monotonic_confirmation
+                        else (
+                            candidate.forecast.model_version
+                            if forecast_confirmation and candidate.forecast is not None
+                            else self._intraday_model.version
+                        )
+                    )
                 )
             ),
             allowed=(
                 decision.allowed
+                and not forced_reasons
                 and reference_price >= style_floor
+                and station_matches
                 and confirmation_satisfied
                 and value_confirmation_satisfied
                 and (not prefilled_exit_required or fast_exit_ready)
                 and strict_price_criteria
+                and (not self._settings.paper_require_fast_exit_path or fast_path_ready)
+                and (not self._settings.paper_require_rapid_exit_book or rapid_exit_book_ready)
             ),
             reasons=tuple(sorted(set(reasons))),
+            station_id=station_id,
+            raw_model_probability=raw_probability,
+            calibration_samples=calibration_samples,
+            quick_exit_probability=quick_exit_probability,
+            quick_exit_expected_seconds=quick_exit_expected_seconds,
+            recent_buy_flow_shares=recent_buy_flow,
+            visible_exit_queue_shares=visible_exit_queue,
+            projected_exit_seconds=projected_exit_seconds,
+            provider_delay_seconds=provider_delay_seconds,
+            detection_delay_seconds=detection_delay_seconds,
+            local_time_priority=local_time_priority,
+            first_mover_observation=first_mover_observation,
+            observation_source=authoritative_extrema.latest_source or "",
+            first_mover_tier=first_mover_tier,
+            confirming_sources=confirming_sources,
+            primary_source_disagreement=source_disagreement,
         )
+
+    @staticmethod
+    def _local_time_priority(candidate: PaperCandidate, decision_time: datetime) -> Decimal:
+        """Prefer the reference wallet's city-local information windows.
+
+        Analysis of 1,038 reference BUYs in maximum-temperature markets placed
+        80.7% between 11:00 and 16:59 local time, with the highest density from
+        13:00 to 15:59. Minimum-temperature BUYs centered near 05:00. This is a
+        ranking bonus only: exceptional high-confidence signals remain eligible
+        outside the window, and no additional weather request is made.
+        """
+
+        local = decision_time.astimezone(ZoneInfo(candidate.spec.timezone or "UTC"))
+        hour = Decimal(local.hour) + Decimal(local.minute) / Decimal(60)
+        if candidate.represented.kind == "maximum":
+            if Decimal(13) <= hour < Decimal(16):
+                return Decimal("0.16")
+            if Decimal(11) <= hour < Decimal(18):
+                return Decimal("0.10")
+            return Decimal(0)
+        if Decimal(3) <= hour < Decimal(7):
+            return Decimal("0.16")
+        if Decimal(0) <= hour < Decimal(9):
+            return Decimal("0.08")
+        return Decimal(0)
 
     @staticmethod
     def _forecast_probability_yes(candidate: PaperCandidate) -> Decimal | None:
@@ -608,22 +1139,16 @@ class PaperTradingEngine:
             return None
         successes = 0
         for extreme in extremes:
-            rounded = celsius_to_unit(
-                extreme, candidate.represented.unit
-            ).to_integral_value(rounding=ROUND_HALF_UP)
-            if (
-                candidate.represented.lower is None
-                or rounded >= candidate.represented.lower
-            ) and (
-                candidate.represented.upper is None
-                or rounded <= candidate.represented.upper
+            rounded = celsius_to_unit(extreme, candidate.represented.unit).to_integral_value(
+                rounding=ROUND_HALF_UP
+            )
+            if (candidate.represented.lower is None or rounded >= candidate.represented.lower) and (
+                candidate.represented.upper is None or rounded <= candidate.represented.upper
             ):
                 successes += 1
         # Jeffreys-style smoothing prevents a finite ensemble from claiming
         # literal certainty while allowing 119/119 agreement to exceed 0.995.
-        return (Decimal(successes) + Decimal("0.5")) / (
-            Decimal(len(extremes)) + Decimal(1)
-        )
+        return (Decimal(successes) + Decimal("0.5")) / (Decimal(len(extremes)) + Decimal(1))
 
     def _entry_order(
         self, candidate: PaperCandidate, signal: PaperSignal, now: datetime
@@ -637,7 +1162,7 @@ class PaperTradingEngine:
                 self._settings.paper_monotonic_entry_floor,
                 self._settings.paper_anomaly_entry_floor,
             )
-            if signal.model_version == self.model_version
+            if self._is_observation_cross_signal(signal)
             else (
                 self._settings.paper_ensemble_entry_floor
                 if signal.model_version != self._intraday_model.version
@@ -659,13 +1184,35 @@ class PaperTradingEngine:
             ),
             Decimal(0),
         )
+        city_date_deployed = sum(
+            (
+                position.cost_basis
+                for position in self.positions.values()
+                if position.city == signal.city and position.target_date == signal.target_date
+            ),
+            Decimal(0),
+        ) + sum(
+            (
+                self._reserved_cost(order)
+                for order in self.orders.values()
+                if order.city == signal.city
+                and order.target_date == signal.target_date
+                and order.status in {"OPEN", "PARTIAL"}
+            ),
+            Decimal(0),
+        )
         anomaly_entry = bool(
-            signal.model_version == self.model_version
+            self._is_observation_cross_signal(signal)
             and min(limit, ask if ask is not None else limit)
             < self._settings.paper_anomaly_entry_ceiling
         )
         budget = min(
             self._max_order_notional(),
+            (
+                self._settings.paper_first_mover_single_source_max_order_notional
+                if signal.first_mover_tier == "single_source"
+                else self._max_order_notional()
+            ),
             (
                 self._settings.paper_anomaly_max_order_notional
                 if anomaly_entry
@@ -673,10 +1220,12 @@ class PaperTradingEngine:
             ),
             self._available_to_deploy(),
             max(Decimal(0), self._settings.paper_max_city_notional - city_deployed),
+            max(
+                Decimal(0),
+                self._settings.paper_max_city_date_notional - city_date_deployed,
+            ),
         )
-        exit_depth = candidate.book.bid_depth_at_or_above(
-            self._settings.paper_exit_final
-        )
+        exit_depth = candidate.book.bid_depth_at_or_above(self._settings.paper_exit_final)
         entry_depth = candidate.book.ask_depth_between(
             style_floor, self._settings.paper_max_entry_price
         )
@@ -688,13 +1237,10 @@ class PaperTradingEngine:
         )
         monotonic_flash_ready = bool(
             self._settings.paper_monotonic_flash_entry
-            and signal.model_version == self.model_version
+            and self._is_observation_cross_signal(signal)
             and ask is not None
             and style_floor <= ask <= self._settings.paper_max_entry_price
-            and (
-                ask <= Decimal("0.98")
-                or fast_capacity >= candidate.min_order_size
-            )
+            and (ask <= Decimal("0.98") or fast_capacity >= candidate.min_order_size)
         )
         forecast_model = signal.model_version not in {
             self.model_version,
@@ -709,12 +1255,9 @@ class PaperTradingEngine:
         forecast_flash_ready = bool(
             self._settings.paper_forecast_flash_entry
             and forecast_model
-            and signal.model_probability
-            >= self._settings.paper_forecast_min_probability
+            and signal.model_probability >= self._settings.paper_forecast_min_probability
             and ask is not None
-            and style_floor
-            <= ask
-            <= self._settings.paper_max_entry_price
+            and style_floor <= ask <= self._settings.paper_max_entry_price
             and entry_depth >= candidate.min_order_size
             and forecast_round_trip_net > 0
         )
@@ -725,10 +1268,15 @@ class PaperTradingEngine:
             shares = min(budget / entry_all_in_price, executable_capacity).quantize(
                 Decimal("0.0001"), rounding=ROUND_DOWN
             )
+            minimum_notional = (
+                Decimal(0)
+                if signal.first_mover_tier == "single_source"
+                else self._settings.paper_min_order_notional
+            )
             if (
                 shares < candidate.min_order_size
                 or shares * entry_all_in_price + Decimal("0.01")
-                < self._settings.paper_min_order_notional
+                < minimum_notional
             ):
                 return None
             # A verified 0.99 exit turns this into a short-lived taker entry.
@@ -741,31 +1289,33 @@ class PaperTradingEngine:
             shares = (budget / maximum_all_in_price).quantize(
                 Decimal("0.0001"), rounding=ROUND_DOWN
             )
+            minimum_notional = (
+                Decimal(0)
+                if signal.first_mover_tier == "single_source"
+                else self._settings.paper_min_order_notional
+            )
             if (
                 shares < candidate.min_order_size
                 or shares * maximum_all_in_price + Decimal("0.01")
-                < self._settings.paper_min_order_notional
+                < minimum_notional
             ):
                 return None
         if limit < style_floor:
             return None
         if not immediate_entry and ask is not None and limit >= ask:
             return None
-        queue = (
-            Decimal(0)
-            if immediate_entry
-            else candidate.book.bids.get(limit, Decimal(0))
-        )
+        queue = Decimal(0) if immediate_entry else candidate.book.bids.get(limit, Decimal(0))
         order_id = self._id(signal.signal_id, "ENTRY", str(limit), str(shares))
         ttl_deadline = now + timedelta(seconds=self._settings.paper_order_ttl_seconds)
-        weather_deadline = candidate.extrema.latest_received_at + timedelta(
+        weather_timestamp = (
+            candidate.extrema.latest_observed_at or candidate.extrema.latest_received_at
+        )
+        weather_deadline = weather_timestamp + timedelta(
             seconds=self._settings.paper_weather_max_age_seconds
         )
         expires_at = min(ttl_deadline, weather_deadline)
         expiry_reason: Literal["maker_ttl_expired", "weather_data_stale"] = (
-            "weather_data_stale"
-            if weather_deadline <= ttl_deadline
-            else "maker_ttl_expired"
+            "weather_data_stale" if weather_deadline <= ttl_deadline else "maker_ttl_expired"
         )
         return PaperOrder(
             order_id=order_id,
@@ -790,18 +1340,20 @@ class PaperTradingEngine:
                 else (
                     now
                     if immediate_entry
-                    else now
-                    + timedelta(seconds=self._settings.paper_aggressive_after_seconds)
+                    else now + timedelta(seconds=self._settings.paper_aggressive_after_seconds)
                 )
             ),
             model_probability=signal.model_probability,
             minimum_entry_price=style_floor,
-            max_entry_price=(
-                limit if anomaly_entry else self._settings.paper_max_entry_price
-            ),
+            max_entry_price=(limit if anomaly_entry else self._settings.paper_max_entry_price),
             expiry_reason=expiry_reason,
             book_hash_at_submit=candidate.book.snapshot_hash,
             last_level_size=candidate.book.bids.get(limit, Decimal(0)),
+            station_id=signal.station_id,
+            quick_exit_probability=signal.quick_exit_probability,
+            quick_exit_expected_seconds=signal.quick_exit_expected_seconds,
+            first_mover_tier=signal.first_mover_tier,
+            confirming_sources=signal.confirming_sources,
         )
 
     def _process_orders(
@@ -904,11 +1456,7 @@ class PaperTradingEngine:
                     if remaining_after_maker <= 0:
                         break
             remaining = order.remaining_shares - filled
-            status = (
-                "FILLED"
-                if remaining == 0
-                else ("PARTIAL" if filled > 0 else order.status)
-            )
+            status = "FILLED" if remaining == 0 else ("PARTIAL" if filled > 0 else order.status)
             self.orders[order_id] = order.model_copy(
                 update={
                     "remaining_shares": remaining,
@@ -950,6 +1498,12 @@ class PaperTradingEngine:
                 mark_price=price,
                 unrealized_pnl=Decimal(0),
                 entry_fees=fee,
+                station_id=order.station_id,
+                model_probability=order.model_probability,
+                quick_exit_probability=order.quick_exit_probability,
+                quick_exit_expected_seconds=order.quick_exit_expected_seconds,
+                first_mover_tier=order.first_mover_tier,
+                confirming_sources=order.confirming_sources,
             )
             return True
         total_shares = position.shares + shares
@@ -964,13 +1518,15 @@ class PaperTradingEngine:
                 # live cancel/replace by re-arming one full-size 0.99 exit.
                 "exit_order_submitted_at": None,
                 "exit_queue_ahead_shares": Decimal(0),
+                "station_id": position.station_id or order.station_id,
+                "model_probability": position.model_probability,
+                "quick_exit_probability": position.quick_exit_probability,
+                "quick_exit_expected_seconds": position.quick_exit_expected_seconds,
             }
         )
         return True
 
-    def _arm_exit_orders(
-        self, books: dict[str, LocalOrderBook], now: datetime
-    ) -> None:
+    def _arm_exit_orders(self, books: dict[str, LocalOrderBook], now: datetime) -> None:
         """Post a paper GTC SELL for 100% of every filled position at 0.99."""
 
         target = self._settings.paper_exit_final
@@ -979,7 +1535,7 @@ class PaperTradingEngine:
                 continue
             book = books.get(position.token_id)
             queue_ahead = (
-                book.ask_depth_at_or_below(target)
+                book.ask_depth_at_price(target)
                 if book is not None and book.synchronized
                 else Decimal(0)
             )
@@ -1030,7 +1586,7 @@ class PaperTradingEngine:
                 # an already-posted 0.99 order.
                 queue = min(
                     queue,
-                    book.ask_depth_at_or_below(position.exit_order_price),
+                    book.ask_depth_at_price(position.exit_order_price),
                 )
             if executable >= position.shares:
                 self._close(
@@ -1055,6 +1611,57 @@ class PaperTradingEngine:
 
         return self._mark_and_exit(books, now or datetime.now(UTC))
 
+    def reconcile_closed_market(
+        self,
+        market_id: str,
+        outcome_prices: dict[str, Decimal],
+        now: datetime | None = None,
+    ) -> str:
+        """Cancel stale entries and settle an unequivocally resolved market.
+
+        ``outcome_prices`` must already come from a closed, final Gamma
+        snapshot. Keeping that validation in the provider/runtime boundary
+        prevents a transient last trade or an indicative 99c quote from being
+        mistaken for official settlement.
+        """
+
+        decision_time = now or datetime.now(UTC)
+        cancelled = False
+        for order_id, order in list(self.orders.items()):
+            if order.market_id == market_id and order.status in {"OPEN", "PARTIAL"}:
+                self.orders[order_id] = order.model_copy(
+                    update={
+                        "status": "CANCELLED",
+                        "cancel_reason": "market_closed",
+                    }
+                )
+                cancelled = True
+        position = self.positions.get(market_id)
+        if position is None:
+            return "orders_cancelled" if cancelled else "no_inventory"
+        reported_price = outcome_prices.get(position.outcome.casefold())
+        if reported_price is None:
+            return "closed_unresolved_orders_cancelled" if cancelled else "closed_unresolved"
+        if reported_price >= Decimal("0.999"):
+            settlement_price = Decimal(1)
+        elif reported_price <= Decimal("0.001"):
+            settlement_price = Decimal(0)
+        else:
+            return "closed_unresolved_orders_cancelled" if cancelled else "closed_unresolved"
+        self._close(
+            market_id,
+            position,
+            position.shares,
+            settlement_price,
+            decision_time,
+            (
+                "market_resolution_win"
+                if settlement_price == Decimal(1)
+                else "market_resolution_loss"
+            ),
+        )
+        return "settled_win" if settlement_price == Decimal(1) else "settled_loss"
+
     def _mark_and_exit(self, books: dict[str, LocalOrderBook], now: datetime) -> int:
         closed = 0
         for market_id, position in list(self.positions.items()):
@@ -1066,7 +1673,7 @@ class PaperTradingEngine:
             best_ask = book.best_ask
             mark = best_bid if best_bid is not None else position.mark_price
             exit_depth = book.bid_depth_at_or_above(target)
-            received_at_ms = book.received_at_ms or book.timestamp_ms
+            received_at_ms = book.validated_at_ms or book.received_at_ms or book.timestamp_ms
             received_at = (
                 datetime.fromtimestamp(received_at_ms / 1000, UTC)
                 if received_at_ms is not None
@@ -1086,16 +1693,11 @@ class PaperTradingEngine:
             )
             opened_timestamp_ms = int(position.opened_at.timestamp() * 1000)
             now_timestamp_ms = int(now.timestamp() * 1000)
-            book_freshness_ms = book.received_at_ms
-            if (
-                book_freshness_ms is None
-                or book_freshness_ms > now_timestamp_ms + 1000
-            ):
+            book_freshness_ms = book.validated_at_ms or book.received_at_ms
+            if book_freshness_ms is None or book_freshness_ms > now_timestamp_ms + 1000:
                 book_freshness_ms = book.timestamp_ms
             book_age_ms = (
-                now_timestamp_ms - book_freshness_ms
-                if book_freshness_ms is not None
-                else None
+                now_timestamp_ms - book_freshness_ms if book_freshness_ms is not None else None
             )
             confirmation_elapsed = (
                 now - position.opened_at
@@ -1104,14 +1706,25 @@ class PaperTradingEngine:
                 book_freshness_ms is not None
                 and book_freshness_ms > opened_timestamp_ms
                 and book_age_ms is not None
-                and -1000
-                <= book_age_ms
-                <= self._settings.paper_exit_book_max_age_seconds * 1000
+                and -1000 <= book_age_ms <= self._settings.paper_exit_book_max_age_seconds * 1000
+            )
+            immediate_bid_ready = bool(
+                self._settings.paper_exit_use_immediate_bid
+                and best_bid is not None
+                and best_bid >= target
+                and exit_depth >= updated.shares
+                and confirmation_elapsed
+                and fresh_post_entry_book
             )
             if not confirmation_elapsed:
                 exit_status = "confirming_entry"
             elif not fresh_post_entry_book:
                 exit_status = "waiting_fresh_book"
+            elif immediate_bid_ready:
+                # This is an executable FOK-style path. The passive ask queue
+                # shown in telemetry is irrelevant once a complete real bid
+                # is visible; waiting for a maker trade would add latency.
+                exit_status = "executable_0.99_taker"
             elif best_bid is None or best_bid < target:
                 exit_status = "waiting_buyer_0.99"
             elif exit_depth < updated.shares:
@@ -1119,13 +1732,7 @@ class PaperTradingEngine:
             else:
                 exit_status = "executable_0.99"
             updated = updated.model_copy(update={"exit_status": exit_status})
-            if (
-                best_bid is not None
-                and best_bid >= target
-                and exit_depth >= updated.shares
-                and confirmation_elapsed
-                and fresh_post_entry_book
-            ):
+            if immediate_bid_ready:
                 # Liquidate the complete position only at the reference's
                 # final target after a separately refreshed book confirms the
                 # FOK-sized buyer. The entry snapshot cannot fill both legs.
@@ -1170,6 +1777,7 @@ class PaperTradingEngine:
             PaperClosedTrade(
                 trade_id=self._id(market_id, now.isoformat(), str(shares)),
                 market_id=market_id,
+                token_id=position.token_id,
                 title=position.title,
                 city=position.city,
                 target_date=position.target_date,
@@ -1184,8 +1792,28 @@ class PaperTradingEngine:
                 hold_seconds=Decimal(str((now - position.opened_at).total_seconds())),
                 entry_fee=allocated_entry_fee,
                 exit_fee=exit_fee,
+                station_id=position.station_id,
+                model_probability=position.model_probability,
+                first_mover_tier=position.first_mover_tier,
+                confirming_sources=position.confirming_sources,
             )
         )
+        trade = self.closed_trades[-1]
+        self.analytics.observe_exit(
+            trial_id=position.position_id,
+            city=trade.city,
+            station_id=trade.station_id,
+            entry_price=trade.entry_average,
+            exit_price=trade.exit_price,
+            hold_seconds=trade.hold_seconds,
+        )
+        if reason in {"market_resolution_win", "market_resolution_loss"}:
+            self.analytics.observe_resolution(
+                probability=trade.model_probability,
+                city=trade.city,
+                station_id=trade.station_id,
+                success=price >= Decimal("1"),
+            )
         remaining = position.shares - shares
         if remaining <= 0:
             del self.positions[market_id]
@@ -1208,19 +1836,14 @@ class PaperTradingEngine:
 
     def account(self, now: datetime | None = None) -> PaperAccount:
         timestamp = now or datetime.now(UTC)
-        deployed = sum(
-            (position.cost_basis for position in self.positions.values()), Decimal(0)
-        )
+        deployed = sum((position.cost_basis for position in self.positions.values()), Decimal(0))
         reserved = self._reserved_for_orders()
         unrealized = sum(
             (position.unrealized_pnl for position in self.positions.values()),
             Decimal(0),
         )
         equity = self.cash + sum(
-            (
-                position.shares * position.mark_price
-                for position in self.positions.values()
-            ),
+            (position.shares * position.mark_price for position in self.positions.values()),
             Decimal(0),
         )
         deploy_limit = self._deploy_limit()
@@ -1236,13 +1859,11 @@ class PaperTradingEngine:
             deployed=deployed,
             reserved_for_orders=reserved,
             available_to_deploy=self._available_to_deploy(),
-            realized_pnl=self.realized_pnl,
+            realized_pnl=self.realized_pnl - self.metrics_realized_baseline,
             unrealized_pnl=unrealized,
             high_water_realized_profit=self.high_water_realized_profit,
             open_positions=len(self.positions),
-            open_orders=sum(
-                order.status in {"OPEN", "PARTIAL"} for order in self.orders.values()
-            ),
+            open_orders=sum(order.status in {"OPEN", "PARTIAL"} for order in self.orders.values()),
             wins=self.wins,
             losses=self.losses,
             signals_today=sum(
@@ -1256,9 +1877,7 @@ class PaperTradingEngine:
         )
 
     def _available_to_deploy(self) -> Decimal:
-        deployed = sum(
-            (position.cost_basis for position in self.positions.values()), Decimal(0)
-        )
+        deployed = sum((position.cost_basis for position in self.positions.values()), Decimal(0))
         reserved = self._reserved_for_orders()
         return max(
             Decimal(0),
@@ -1292,6 +1911,42 @@ class PaperTradingEngine:
             )
         )
 
+    def _daily_value_entry_count(self, now: datetime) -> int:
+        """Count filled/open lower-priced entries for the operator's day.
+
+        The submitted limit is the executable price actually risked. A maker
+        order resting one tick below a 70–96c ask is therefore classified as a
+        value entry too. Unfilled expired orders do not consume the quota.
+        """
+
+        timezone = ZoneInfo(self._settings.paper_trading_timezone)
+        target_date = now.astimezone(timezone).date()
+        value_floor = self._settings.paper_anomaly_entry_ceiling
+        value_ceiling = self._settings.paper_fast_entry_floor
+        return sum(
+            1
+            for order in self.orders.values()
+            if order.purpose == "ENTRY"
+            and value_floor <= order.limit_price < value_ceiling
+            and order.submitted_at.astimezone(timezone).date() == target_date
+            and (
+                order.status in {"OPEN", "PARTIAL", "FILLED"}
+                or order.remaining_shares < order.original_shares
+            )
+        )
+
+    def _daily_realized_pnl(self, now: datetime) -> Decimal:
+        timezone = ZoneInfo(self._settings.paper_trading_timezone)
+        target_date = now.astimezone(timezone).date()
+        return sum(
+            (
+                trade.pnl
+                for trade in self.closed_trades
+                if trade.closed_at.astimezone(timezone).date() == target_date
+            ),
+            Decimal(0),
+        )
+
     def _entered_markets_today(self, now: datetime) -> set[str]:
         timezone = ZoneInfo(self._settings.paper_trading_timezone)
         target_date = now.astimezone(timezone).date()
@@ -1307,9 +1962,13 @@ class PaperTradingEngine:
         }
 
     def _deploy_limit(self) -> Decimal:
-        return (
+        # Scale from current locked-in P&L, not the historical peak. A loss
+        # therefore reduces subsequent exposure instead of leaving the bot at
+        # a stale high-water risk level.
+        return max(
+            Decimal(0),
             self._settings.paper_deploy_limit
-            + self.high_water_realized_profit * self._settings.paper_profit_deploy_share
+            + self.realized_pnl * self._settings.paper_profit_deploy_share,
         )
 
     def _max_order_notional(self) -> Decimal:
@@ -1317,14 +1976,13 @@ class PaperTradingEngine:
 
         return (
             self._settings.paper_max_order_notional
-            + self.high_water_realized_profit * self._settings.paper_profit_order_share
+            + max(self.realized_pnl, Decimal(0)) * self._settings.paper_profit_order_share
         )
 
     def _reserve(self) -> Decimal:
         return (
             self._settings.paper_reserve
-            + self.high_water_realized_profit
-            * self._settings.paper_profit_reserve_share
+            + max(self.realized_pnl, Decimal(0)) * self._settings.paper_profit_reserve_share
         )
 
     def _reserved_cost(self, order: PaperOrder) -> Decimal:

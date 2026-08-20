@@ -1,9 +1,10 @@
 from .aviation_weather import AviationWeatherProvider, WeatherProviderError
+from .checkwx import CheckWxObservationProvider
 from .contracts import WeatherProvider
 from .ensemble import (
     EnsembleExtremeForecast,
-    EnsembleForecastRequest,
     EnsembleForecastError,
+    EnsembleForecastRequest,
     OpenMeteoEnsembleProvider,
 )
 from .nws import NationalWeatherServiceProvider
@@ -16,24 +17,30 @@ from .validation import (
     StationValidation,
     StationValidator,
 )
+from .weather_company import WeatherCompanyObservationProvider
+from .wunderground import PrimaryDailyExtrema, WeatherUndergroundDailyProvider
 
 __all__ = [
     "AviationWeatherProvider",
+    "CheckWxObservationProvider",
     "DailyMaximumTracker",
     "DailyStationState",
     "EnsembleExtremeForecast",
-    "EnsembleForecastRequest",
     "EnsembleForecastError",
+    "EnsembleForecastRequest",
     "NationalWeatherServiceProvider",
     "ObservationReconciler",
     "OpenMeteoEnsembleProvider",
+    "PrimaryDailyExtrema",
     "ProviderBinding",
     "ReconciliationResult",
     "ResolutionSourceVerifier",
     "SourceHealth",
     "StationValidation",
     "StationValidator",
+    "WeatherCompanyObservationProvider",
     "WeatherProvider",
     "WeatherProviderError",
     "WeatherProviderRegistry",
+    "WeatherUndergroundDailyProvider",
 ]

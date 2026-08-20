@@ -26,6 +26,7 @@ state/
 *.sqlite3
 data/local/
 backend/data/
+backend/paper-state*.json
 .local-logs/
 
 # Frontend
