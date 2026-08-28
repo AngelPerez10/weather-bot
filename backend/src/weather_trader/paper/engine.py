@@ -1539,6 +1539,47 @@ class PaperTradingEngine:
                     and recent_buy_flow == 0
                 ):
                     reasons.append("thin_exit_queue_without_real_buy_flow")
+            if not rapid_exit_structural_ready:
+                # "Structurally not ready" spans nine independent book
+                # conditions, so the aggregate reason alone cannot say which one
+                # rejected a signal that already cleared the weather gates.
+                # Naming the failing condition is what separates a book that is
+                # merely stale from one whose spread is too wide to qualify.
+                reasons.extend(
+                    f"rapid_exit_structural_{name}"
+                    for name, satisfied in (
+                        ("confirmation_missing", rapid_confirmation),
+                        ("no_ask", ask is not None),
+                        ("no_bid", bid is not None),
+                        (
+                            "ask_below_floor",
+                            ask is None
+                            or ask >= self._settings.paper_rapid_exit_min_entry_ask,
+                        ),
+                        (
+                            "ask_above_max_entry",
+                            ask is None or ask <= self._settings.paper_max_entry_price,
+                        ),
+                        (
+                            "bid_below_floor",
+                            bid is None
+                            or bid >= self._settings.paper_rapid_exit_min_best_bid,
+                        ),
+                        (
+                            "spread_too_wide",
+                            spread is not None
+                            and spread <= self._settings.paper_fast_exit_max_spread,
+                        ),
+                        (
+                            "exit_queue_too_deep",
+                            visible_exit_queue
+                            <= self._settings.paper_rapid_exit_max_visible_queue_shares,
+                        ),
+                        ("book_desynchronized", candidate.book.synchronized),
+                        ("book_stale", entry_book_fresh),
+                    )
+                    if not satisfied
+                )
         signal_id = self._id(candidate.market.market_id, candidate.token_id, now.isoformat())
         observed = (
             celsius_to_unit(authoritative_extrema.maximum_celsius, candidate.represented.unit)
@@ -1733,13 +1774,22 @@ class PaperTradingEngine:
             and min(limit, ask if ask is not None else limit)
             < self._settings.paper_anomaly_entry_ceiling
         )
+        # ``None`` means the single-source lane is not separately capped and
+        # rides the general per-order cap, growing with realized profit.
+        configured_single_source_cap = (
+            self._settings.paper_first_mover_single_source_max_order_notional
+        )
+        single_source_cap = (
+            configured_single_source_cap
+            if (
+                signal.first_mover_tier == "single_source"
+                and configured_single_source_cap is not None
+            )
+            else self._max_order_notional()
+        )
         budget = min(
             self._max_order_notional(),
-            (
-                self._settings.paper_first_mover_single_source_max_order_notional
-                if signal.first_mover_tier == "single_source"
-                else self._max_order_notional()
-            ),
+            single_source_cap,
             (
                 self._settings.paper_anomaly_max_order_notional
                 if anomaly_entry

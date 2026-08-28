@@ -1,18 +1,18 @@
 import asyncio
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 from weather_trader.config import Settings
 from weather_trader.domain.models import Observation, ResolutionSpec
 from weather_trader.market_data import LocalOrderBook
-from weather_trader.weather import WeatherProviderError
 from weather_trader.paper import PaperSignal
 from weather_trader.runtime import (
     DiscoveryRuntime,
     _average,
     _PaperPersistenceBatch,
 )
+from weather_trader.weather import WeatherProviderError
 
 
 class _RepositoryStub:
@@ -400,3 +400,67 @@ def test_primary_source_stopwatch_window_stays_bounded() -> None:
     assert samples[-1] == 249.0
     assert _average(samples) == 149.5
     assert _average([]) is None
+
+
+def test_confirmation_marks_only_wunderground_contracted_stations() -> None:
+    """A changed NOAA-timeseries station must never be parked here.
+
+    _refresh_primary_sources only ever fetches the Wunderground-page source,
+    so marking a NOAA-timeseries station here left it permanently pending:
+    never fetched, never popped, and inflating paper_primary_source_pending_
+    confirmations with stations that were never going to move through it.
+    NOAA-timeseries markets are confirmed through the METAR itself instead.
+    """
+
+    now = datetime(2026, 8, 28, 12, 0, tzinfo=UTC)
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._primary_source_full_refreshed_at = now - timedelta(minutes=1)
+    runtime._primary_source_retry_until = {}
+    runtime._primary_source_marked_at = {}
+    runtime._weather_cache = {}
+    runtime._weather_confirmed_at = {}
+    runtime._read_model = type(
+        "ReadModelStub",
+        (),
+        {
+            "specs": {
+                "wu-market": ResolutionSpec(
+                    market_id="wu-market",
+                    station_id="RCSS",
+                    timezone="UTC",
+                    local_date=now.date(),
+                    resolution_source="https://www.wunderground.com/history/daily/tw/taipei/RCSS",
+                    original_rules="rules",
+                    rules_hash="hash",
+                ),
+                "noaa-market": ResolutionSpec(
+                    market_id="noaa-market",
+                    station_id="KMIA",
+                    timezone="UTC",
+                    local_date=now.date(),
+                    resolution_source="https://www.weather.gov/wrh/timeseries?site=kmia",
+                    original_rules="rules",
+                    rules_hash="hash",
+                ),
+            }
+        },
+    )()
+
+    def observation(station_id: str) -> Observation:
+        return Observation(
+            station_id=station_id,
+            observed_at=now,
+            received_at=now,
+            temperature_celsius=Decimal(30),
+            temperature_original=Decimal(30),
+            original_unit="C",
+            source="nws_tgftp_metar",
+        )
+
+    runtime._ingest_weather_observations([observation("RCSS"), observation("KMIA")], now)
+
+    assert "RCSS" in runtime._primary_source_marked_at
+    assert "RCSS" in runtime._primary_source_retry_until
+    assert "KMIA" not in runtime._primary_source_marked_at
+    assert "KMIA" not in runtime._primary_source_retry_until

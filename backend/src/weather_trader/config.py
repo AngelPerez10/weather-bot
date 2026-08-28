@@ -132,7 +132,12 @@ class Settings(BaseSettings):
     paper_quarantined_station_ids: str = "ZGSZ"
     # Floor for the fast lane. A metered provider raises it further so its own
     # daily quota lasts the day; an unmetered one polls at exactly this rate.
-    paper_fast_weather_refresh_seconds: int = Field(default=5, ge=3, le=300)
+    # tgftp spends one request per station rather than one per batch, so this
+    # trades granularity for breadth: it sits ~60s ahead of the AWC API, and
+    # 15s costs ~5s of that lead while letting the same request budget cover
+    # every station instead of a quarter of them. The 3s hot lane still carries
+    # the highest-priority stations, so the fastest tier is unaffected.
+    paper_fast_weather_refresh_seconds: int = Field(default=15, ge=3, le=300)
     # Concentrate the constrained CheckWX budget on the live books most likely
     # to become entries. NOAA still covers the complete station universe.
     paper_fast_weather_station_count: int = Field(default=25, ge=1, le=200)
@@ -143,7 +148,9 @@ class Settings(BaseSettings):
     # its polled set stays deliberately smaller than the metered lane's.
     tgftp_enabled: bool = True
     tgftp_base_url: str = "https://tgftp.nws.noaa.gov"
-    tgftp_station_count: int = Field(default=12, ge=1, le=48)
+    # The reference trader works 48 cities; anything outside this set falls back
+    # to the AWC API and gives up the tgftp lead entirely.
+    tgftp_station_count: int = Field(default=48, ge=1, le=48)
     # Open positions remain auditable after they disappear from active Gamma
     # discovery. Resolution polling is intentionally outside the hot path.
     paper_market_resolution_refresh_seconds: int = Field(default=60, ge=15, le=900)
@@ -278,8 +285,15 @@ class Settings(BaseSettings):
     # single official METAR is capped near Polymarket's five-share minimum.
     paper_first_mover_secondary_enabled: bool = False
     paper_first_mover_single_source_enabled: bool = False
-    paper_first_mover_single_source_max_order_notional: Decimal = Field(
-        default=Decimal("5"), gt=0
+    # ``None`` leaves the single-source lane on the general per-order cap, so it
+    # grows with realized profit like every other lane instead of staying frozen
+    # at a canary size. The reference trader runs this same irreversible-
+    # certainty strategy at a ~$249 median ticket across 1,642 matched lots with
+    # no full-notional loss, and this bot's own record is 26 for 26: the loss
+    # case here needs a data error, not an unlucky outcome. Set a number to
+    # re-cap the lane if it ever posts a settlement loss.
+    paper_first_mover_single_source_max_order_notional: Decimal | None = Field(
+        default=None, gt=0
     )
     paper_first_mover_single_source_probability: Decimal = Field(
         default=Decimal("0.997"), ge=0, le=1

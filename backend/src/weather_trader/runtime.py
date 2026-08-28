@@ -135,6 +135,44 @@ class _PaperPersistenceBatch:
     fills: tuple[dict[str, object], ...]
 
 
+def _closed_trade_route_counts(trades: Sequence[PaperClosedTrade]) -> dict[str, object]:
+    """Break the closed-trade record down by the path that authorized entry.
+
+    A first-mover tier of ``none`` means the trade entered through the ordinary
+    confirmed route rather than by being early, so the split answers whether the
+    bot earns from speed or from patience - the two demand different tuning.
+    """
+
+    tiers = Counter(trade.first_mover_tier for trade in trades)
+    sources = Counter(
+        source for trade in trades for source in trade.confirming_sources
+    )
+    profitable = [trade for trade in trades if trade.pnl > 0]
+    return {
+        "paper_closed_trade_count": len(trades),
+        "paper_closed_trade_win_count": len(profitable),
+        "paper_closed_by_first_mover_tier": ",".join(
+            f"{tier}:{count}" for tier, count in sorted(tiers.items())
+        ),
+        "paper_closed_by_confirming_source": ",".join(
+            f"{source}:{count}" for source, count in sources.most_common()
+        ),
+        "paper_closed_median_hold_seconds": _median(
+            [float(trade.hold_seconds) for trade in trades]
+        ),
+    }
+
+
+def _median(samples: list[float]) -> float | None:
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return round(ordered[middle], 3)
+    return round((ordered[middle - 1] + ordered[middle]) / 2, 3)
+
+
 def _average(samples: list[float]) -> float | None:
     return round(sum(samples) / len(samples), 3) if samples else None
 
@@ -1760,9 +1798,19 @@ class DiscoveryRuntime:
             changed_station_ids
             and getattr(self, "_primary_source_full_refreshed_at", None) is not None
         ):
+            # Only a station with an active Wunderground-page contract will
+            # ever be picked up by _refresh_primary_sources, which filters to
+            # that source alone. Marking every changed station regardless left
+            # every NOAA-timeseries station (93% of markets, confirmed instead
+            # through the METAR itself) parked here permanently: never fetched,
+            # never popped, inflating the pending count without meaning
+            # anything.
+            contractual_station_ids = {
+                station_id for station_id, _ in self._active_primary_source_specs(now)
+            }
             retry_until = now + timedelta(seconds=self._settings.paper_primary_source_retry_seconds)
             marked_at = getattr(self, "_primary_source_marked_at", None)
-            for station_id in changed_station_ids:
+            for station_id in changed_station_ids & contractual_station_ids:
                 self._primary_source_retry_until[station_id] = retry_until
                 # First mark wins: re-marking on a later report would hide how
                 # long the original one waited for its confirmation.
@@ -3039,6 +3087,11 @@ class DiscoveryRuntime:
             "paper_recent_first_mover_two_source_count": sum(
                 signal.first_mover_tier == "two_source" for signal in recent_signals
             ),
+            # Which route actually produced money, not just which route the
+            # live signal window happened to catch. Signals are transient and
+            # refill on every restart; closed trades are the durable record of
+            # what worked, so the entry path is aggregated over them too.
+            **_closed_trade_route_counts(self._paper.closed_trades),
             "paper_recent_rapid_exit_bootstrap_count": sum(
                 signal.rapid_exit_tier == "bootstrap" for signal in recent_signals
             ),

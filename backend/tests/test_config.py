@@ -53,7 +53,11 @@ def test_paper_cycle_and_weather_tolerance_match_operational_feeds() -> None:
     assert settings.twc_enabled is False
     assert settings.twc_daily_request_budget == 50_000
     assert settings.twc_refresh_seconds == 5
-    assert settings.paper_fast_weather_refresh_seconds == 5
+    # tgftp costs one request per station, so the fast lane trades granularity
+    # for covering every station rather than a quarter of them; the 3s hot lane
+    # still carries the highest-priority stations.
+    assert settings.paper_fast_weather_refresh_seconds == 15
+    assert settings.tgftp_station_count == 48
     assert settings.paper_fast_weather_station_count == 25
     assert settings.paper_first_mover_enabled is True
     assert settings.paper_hot_weather_refresh_seconds == 3
@@ -69,4 +73,8 @@ def test_paper_cycle_and_weather_tolerance_match_operational_feeds() -> None:
     assert settings.twc_priority_station_count == 5
     assert settings.paper_first_mover_secondary_enabled is False
     assert settings.paper_first_mover_single_source_enabled is False
-    assert settings.paper_first_mover_single_source_max_order_notional == Decimal(5)
+    # None: the single-source lane rides the general per-order cap and grows
+    # with realized profit. Its loss case needs a data error, not an unlucky
+    # outcome, and 1,668 combined reference and paper trades have produced no
+    # full-notional loss.
+    assert settings.paper_first_mover_single_source_max_order_notional is None

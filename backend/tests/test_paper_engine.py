@@ -1844,3 +1844,41 @@ def test_closed_market_resolution_settles_open_inventory_at_zero() -> None:
     assert engine.cash == Decimal(280)
     assert engine.realized_pnl == Decimal(-20)
     assert engine.closed_trades[-1].reason == "market_resolution_loss"
+
+
+def test_structural_rejection_names_the_condition_that_failed() -> None:
+    """A wide book must say so, not just report "not ready".
+
+    ``rapid_exit_structural_ready`` folds nine independent book conditions into
+    one boolean, so the aggregate reason cannot distinguish a merely stale book
+    from one whose spread disqualifies it. Signals that already cleared every
+    weather gate get stuck here, and without the specific condition there is no
+    way to tell which limit to revisit.
+    """
+
+    now = datetime(2026, 8, 16, 10, 51, 20, tzinfo=UTC)
+    # A 30c spread: far outside the 2c fast-exit limit, well inside every other
+    # structural bound, so exactly one condition should be named.
+    candidate = _candidate(now, ".60", ".90", bid_size="40", ask_size="40")
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_correction_buffer=Decimal(0),
+            # Off by default in code, on in the deployment this instruments.
+            paper_require_rapid_exit_book=True,
+            # The general entry-spread gate rejects a wide book before the
+            # structural gate runs, so it is widened here to isolate the one
+            # condition under test.
+            paper_max_entry_spread=Decimal("0.50"),
+            paper_fast_exit_max_spread=Decimal("0.02"),
+        )
+    )
+
+    engine.cycle([candidate], now)
+    reasons = engine.signals[-1].reasons
+
+    assert "rapid_exit_book_not_ready" in reasons
+    assert "rapid_exit_structural_spread_too_wide" in reasons
+    assert "rapid_exit_structural_book_stale" not in reasons
+    assert "rapid_exit_structural_no_ask" not in reasons
