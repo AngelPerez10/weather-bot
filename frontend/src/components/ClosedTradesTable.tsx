@@ -58,7 +58,10 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
               const entry = Number(trade.entry_average);
               const invested = shares * entry;
               return (
-                <tr key={trade.trade_id} className="border-b border-ink/6 dark:border-white/6">
+                <tr
+                  key={trade.trade_id}
+                  className="station-row border-b border-ink/6 dark:border-white/6"
+                >
                   <td
                     className={`px-4 py-3 font-semibold sm:px-5 ${
                       win ? "text-edge dark:text-edge-dark" : "text-[#f0a06a]"

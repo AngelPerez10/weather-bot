@@ -21,9 +21,13 @@ def test_paper_cycle_and_weather_tolerance_match_operational_feeds() -> None:
     assert settings.paper_weather_max_age_seconds == 3600
     assert settings.paper_forecast_flash_entry is True
     assert settings.paper_forecast_refresh_seconds == 600
+    assert settings.paper_forecast_batch_size == 5
+    assert settings.paper_forecast_max_concurrency == 4
     assert settings.open_meteo_daily_weighted_call_budget == 140_000
     assert "google_weathernext2_ensemble" in settings.open_meteo_ensemble_models
-    assert settings.paper_reference_entry_floor == Decimal("0.70")
+    assert settings.paper_reference_entry_floor == Decimal("0.001")
+    assert settings.paper_ensemble_entry_floor == Decimal("0.001")
+    assert settings.paper_monotonic_entry_floor == Decimal("0.001")
     assert settings.paper_max_city_notional == Decimal("60")
     assert settings.paper_max_open_markets == 0
     assert settings.paper_deploy_limit == Decimal("150")
@@ -33,19 +37,35 @@ def test_paper_cycle_and_weather_tolerance_match_operational_feeds() -> None:
     assert settings.paper_market_stream_max_connections == 4
     assert settings.paper_market_reactor_coalesce_ms == 50
     assert settings.paper_persistence_coalesce_ms == 500
-    assert settings.paper_anomaly_entry_floor == Decimal("0.50")
-    assert settings.paper_anomaly_max_order_notional == Decimal(10)
+    assert settings.paper_anomaly_entry_floor == Decimal("0.001")
     assert settings.paper_monotonic_correction_buffer == Decimal("0.5")
-    assert settings.paper_max_value_open_markets == 2
+    assert settings.paper_daily_entry_limit == 0
+    assert settings.paper_daily_value_entry_limit == 0
+    assert settings.paper_max_value_open_markets == 0
+    # 0 means "no cap" for this lane, so the most speculative band stays bounded
+    # by both a market count and its own per-order notional ceiling.
+    assert settings.paper_max_anomaly_open_markets == 1
+    assert settings.paper_anomaly_max_order_notional == Decimal(10)
+    # Every winning trade on record entered at 0.985 or below; above 0.9889 the
+    # 0.99 exit's round-trip fee turns net-negative even on a correct call.
     assert settings.paper_max_entry_price == Decimal("0.985")
     assert settings.checkwx_daily_request_budget == 3_000
     assert settings.twc_enabled is False
     assert settings.twc_daily_request_budget == 50_000
     assert settings.twc_refresh_seconds == 5
     assert settings.paper_fast_weather_refresh_seconds == 5
+    assert settings.paper_fast_weather_station_count == 25
     assert settings.paper_first_mover_enabled is True
     assert settings.paper_hot_weather_refresh_seconds == 3
     assert settings.paper_hot_weather_station_count == 8
+    assert settings.paper_actionable_station_promotion_seconds == 180
+    assert settings.paper_require_passive_burst is False
+    assert settings.paper_passive_burst_min_samples == 20
+    assert settings.paper_passive_burst_max_contexts_per_token == 8
+    assert settings.paper_passive_burst_checkpoint_seconds == 30
+    assert settings.paper_passive_burst_min_feature_count == 2
+    assert settings.paper_passive_burst_min_probability_5s == Decimal("0.50")
+    assert settings.paper_passive_burst_min_probability_15s == Decimal("0.70")
     assert settings.twc_priority_station_count == 5
     assert settings.paper_first_mover_secondary_enabled is False
     assert settings.paper_first_mover_single_source_enabled is False

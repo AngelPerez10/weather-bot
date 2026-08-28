@@ -49,11 +49,16 @@ export default function App() {
 
         <div className="mt-4 space-y-3 sm:mt-6 sm:space-y-5">
           <PnlStrip account={bot.account} />
-          <WeatherMarketsPanel
-            markets={bot.markets}
-            targetDate={bot.targetDate}
-          />
-          <PositionsPanel positions={bot.positions} account={bot.account} />
+          {/* Markets and open bets read together: what the desk is watching
+              beside what it actually holds. */}
+          <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:items-start">
+            <WeatherMarketsPanel
+              markets={bot.markets}
+              signals={bot.signals}
+              targetDate={bot.targetDate}
+            />
+            <PositionsPanel positions={bot.positions} account={bot.account} />
+          </div>
           <ClosedTradesTable trades={bot.trades} />
           <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.35fr)] lg:items-stretch lg:min-h-[24rem]">
             <PerformanceCalendar history={pnl.daily} />

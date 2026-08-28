@@ -117,7 +117,7 @@ export function PositionsPanel({
               return (
                 <li
                   key={position.position_id}
-                  className="bg-frost/80 px-4 py-3.5 motion-safe:animate-rise sm:px-5 dark:bg-frost-dark/80"
+                  className="station-row bg-frost/80 px-4 py-3.5 motion-safe:animate-rise sm:px-5 dark:bg-frost-dark/80"
                   style={{ animationDelay: `${200 + i * 35}ms` }}
                 >
                   <div className="flex items-start justify-between gap-3">
@@ -178,6 +178,26 @@ export function PositionsPanel({
                         cobras {formatUsd(payout)} · marca {Number(position.mark_price).toFixed(3)}
                       </p>
                     </div>
+                  </div>
+
+                  {/* Distance from the live bid to the 0.99 exit, as a bar.
+                      Empty when there is no book yet — never a guessed width. */}
+                  <div className="mt-3 flex items-center gap-3">
+                    <div className="h-2.5 min-w-0 flex-1 border border-ink/15 dark:border-white/15">
+                      {bestBid == null ? null : (
+                        <div
+                          className="h-full origin-left bg-edge motion-safe:animate-barup dark:bg-edge-dark"
+                          style={{
+                            width: `${Math.max(0, Math.min(100, (bestBid / exitPrice) * 100))}%`,
+                          }}
+                        />
+                      )}
+                    </div>
+                    <span className="label-mono m-0 shrink-0">
+                      {bestBid == null
+                        ? "sin libro"
+                        : `${Math.round(bestBid * 100)}¢ → ${Math.round(exitPrice * 100)}¢`}
+                    </span>
                   </div>
 
                   <div className="mt-3 border-t border-ink/8 pt-3 text-sm dark:border-white/8">

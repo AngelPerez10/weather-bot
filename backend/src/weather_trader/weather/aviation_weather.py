@@ -25,7 +25,11 @@ class AviationWeatherProvider:
 
     name = "noaa_aviation_weather"
     _base_url = "https://aviationweather.gov"
-    _station_chunk_size = 8
+    # A measured full-universe request returned 48 stations in ~70ms, so the
+    # old 8-station split cost six round trips for no latency benefit. Two
+    # chunks keep one transient 502 from taking the whole universe with it,
+    # which is what the halving recovery below exists to contain.
+    _station_chunk_size = 24
     _max_chunk_attempts = 3
 
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:

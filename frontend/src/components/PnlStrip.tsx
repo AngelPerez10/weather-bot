@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { IconBadge } from "@/components/IconBadge";
+import { useCountUp } from "@/hooks/useCountUp";
 
 function formatUsd(n: number, decimals = 2): string {
   return `$${n.toFixed(decimals)}`;
@@ -20,6 +21,7 @@ function signedUsd(n: number): string {
 }
 
 export function PnlStrip({ account }: { account: PaperAccount | null }) {
+  const k = useCountUp();
   const equity = Number(account?.equity ?? 0);
   const bank = Number(account?.starting_bankroll ?? equity) + Number(account?.realized_pnl ?? 0);
   const deployed = Number(account?.deployed ?? 0);
@@ -54,7 +56,9 @@ export function PnlStrip({ account }: { account: PaperAccount | null }) {
       hint: account
         ? `Dinero total del ejercicio ${formatUsd(equity)}`
         : "Dinero total del ejercicio",
-      value: account ? formatUsd(Number.isFinite(bank) ? bank : equity, 0) : "—",
+      value: account
+        ? formatUsd((Number.isFinite(bank) ? bank : equity) * k, 0)
+        : "—",
       icon: Landmark,
     },
     {
@@ -62,7 +66,7 @@ export function PnlStrip({ account }: { account: PaperAccount | null }) {
       hint: account
         ? `Límite dinámico ${formatUsd(Number(account.deploy_limit))}`
         : "Dinero en posiciones abiertas",
-      value: account ? formatUsd(deployed + reserved) : "—",
+      value: account ? formatUsd((deployed + reserved) * k) : "—",
       icon: Wallet,
     },
     {
@@ -70,7 +74,7 @@ export function PnlStrip({ account }: { account: PaperAccount | null }) {
       hint: account
         ? `Cerrado ${signedUsd(realized)} · abierto ${signedUsd(unrealized)}`
         : "Resultado neto de toda la cartera",
-      value: account ? signedUsd(net) : "—",
+      value: account ? signedUsd(net * k) : "—",
       icon: PnlIcon,
       tone: pnlTone,
     },
@@ -117,7 +121,7 @@ export function PnlStrip({ account }: { account: PaperAccount | null }) {
             <p className="label-mono m-0">{c.label}</p>
           </div>
           <p
-            className={`m-0 break-words font-tape text-[1.5rem] tabular-nums min-[390px]:text-2xl sm:text-3xl md:text-4xl ${c.tone ?? ""}`}
+            className={`m-0 break-words font-tape text-[1.75rem] leading-none tabular-nums min-[390px]:text-[2rem] sm:text-[2.5rem] md:text-[3rem] ${c.tone ?? ""}`}
           >
             {c.value}
           </p>

@@ -5,8 +5,14 @@ from typing import Any
 
 from weather_trader.config import Settings
 from weather_trader.domain.models import Observation, ResolutionSpec
+from weather_trader.market_data import LocalOrderBook
+from weather_trader.weather import WeatherProviderError
 from weather_trader.paper import PaperSignal
-from weather_trader.runtime import DiscoveryRuntime, _PaperPersistenceBatch
+from weather_trader.runtime import (
+    DiscoveryRuntime,
+    _average,
+    _PaperPersistenceBatch,
+)
 
 
 class _RepositoryStub:
@@ -209,6 +215,7 @@ async def test_weather_refresh_bootstraps_once_then_fetches_incrementally() -> N
     )()
     runtime._weather = WeatherStub()
     runtime._weather_cache = {}
+    runtime._weather_confirmed_at = {}
     runtime._paper_weather_refresh_error = None
     runtime._weather_refreshed_at = None
     runtime._paper = type("PaperStub", (), {"last_weather_at": None})()
@@ -224,3 +231,172 @@ async def test_weather_refresh_bootstraps_once_then_fetches_incrementally() -> N
     assert runtime._weather.calls == [(('KDEN',), 48), (('KDEN',), 2)]
     assert runtime._paper_weather_bootstrap_station_count == 0
     assert runtime._paper_weather_incremental_station_count == 1
+
+
+def test_actionable_book_promotes_station_into_hot_weather_lane() -> None:
+    now = datetime(2026, 8, 20, 19, tzinfo=UTC)
+    spec = ResolutionSpec(
+        market_id="panama-33",
+        station_id="MPMG",
+        timezone="UTC",
+        local_date=now.date(),
+        original_rules="rules",
+        rules_hash="hash",
+    )
+    book = LocalOrderBook("no-token")
+    book.apply(
+        {
+            "event_type": "book",
+            "asset_id": "no-token",
+            "bids": [{"price": "0.85", "size": "50"}],
+            "asks": [{"price": "0.86", "size": "50"}],
+            "hash": "actionable",
+            "timestamp": int(now.timestamp() * 1000),
+        }
+    )
+    candidate = type("CandidateStub", (), {"spec": spec, "book": book})()
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._paper_promoted_station_until = {}
+    runtime._paper_actionable_station_promotions = 0
+    runtime._paper_hot_weather_wakeup = asyncio.Event()
+    runtime._paper_candidates = {}
+    runtime._read_model = type("ReadModelStub", (), {"specs": {"market": spec}})()
+
+    runtime._promote_actionable_stations([candidate], now)
+
+    assert runtime._paper_hot_weather_wakeup.is_set()
+    assert runtime._paper_actionable_station_promotions == 1
+    assert runtime._priority_observation_station_ids(now)[0] == "MPMG"
+
+
+def _contractual_runtime(now: datetime) -> DiscoveryRuntime:
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._primary_extrema_cache = {}
+    runtime._twc_weather_cache = {}
+    runtime._weather_confirmed_at = {}
+    runtime._weather = type("WeatherStub", (), {"name": "noaa_aviation_weather"})()
+    runtime._weather_cache = {
+        ("RCSS", "obs-1"): Observation(
+            station_id="RCSS",
+            observed_at=now,
+            received_at=now,
+            provider_received_at=now,
+            temperature_celsius=Decimal(30),
+            temperature_original=Decimal(30),
+            original_unit="C",
+            source="noaa_aviation_weather",
+            raw_report="METAR RCSS",
+        )
+    }
+    return runtime
+
+
+def test_noaa_timeseries_market_uses_noaa_as_its_contractual_source() -> None:
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+    spec = ResolutionSpec(
+        market_id="taipei-noaa",
+        station_id="RCSS",
+        timezone="UTC",
+        local_date=now.date(),
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=rcss",
+        original_rules="rules",
+        rules_hash="hash",
+    )
+
+    runtime = _contractual_runtime(now)
+    secondary = runtime._secondary_extrema_by_source("RCSS", "UTC", now.date())
+    extrema = runtime._contractual_extrema(spec, secondary)
+
+    assert extrema is not None
+    assert extrema.latest_source == "noaa_aviation_weather"
+    assert extrema.maximum_celsius == Decimal(30)
+
+
+def test_wunderground_market_still_requires_the_wunderground_table() -> None:
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+    spec = ResolutionSpec(
+        market_id="taipei-wu",
+        station_id="RCSS",
+        timezone="UTC",
+        local_date=now.date(),
+        resolution_source="https://www.wunderground.com/history/daily/tw/taipei/RCSS",
+        original_rules="rules",
+        rules_hash="hash",
+    )
+
+    # NOAA observations are cached, but they must not stand in for the
+    # contractual Wunderground table this market names.
+    runtime = _contractual_runtime(now)
+    secondary = runtime._secondary_extrema_by_source("RCSS", "UTC", now.date())
+    assert runtime._contractual_extrema(spec, secondary) is None
+
+
+class _AwcStub:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, ...]] = []
+
+    async def observations_for_stations(
+        self, station_ids: list[str], *, hours: int
+    ) -> list[Observation]:
+        self.calls.append(tuple(station_ids))
+        return []
+
+
+def _hot_lane_runtime(fast: object | None) -> DiscoveryRuntime:
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._fast_weather = fast
+    runtime._weather = _AwcStub()
+    return runtime
+
+
+async def test_hot_lane_reads_the_fast_source_before_the_slower_api() -> None:
+    class FastStub:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        async def latest_observations_for_stations(
+            self, station_ids: list[str]
+        ) -> list[Observation]:
+            self.calls.append(tuple(station_ids))
+            return []
+
+    fast = FastStub()
+    runtime = _hot_lane_runtime(fast)
+
+    await runtime._hot_weather_observations(["KMIA"])
+
+    # The 3s priority loop is the most latency-critical path in the bot, so it
+    # must not sit on the slower of two configured sources.
+    assert fast.calls == [("KMIA",)]
+    assert runtime._weather.calls == []
+
+
+async def test_hot_lane_falls_back_when_the_fast_source_fails() -> None:
+    class FailingFast:
+        async def latest_observations_for_stations(
+            self, station_ids: list[str]
+        ) -> list[Observation]:
+            raise WeatherProviderError("down")
+
+    runtime = _hot_lane_runtime(FailingFast())
+
+    await runtime._hot_weather_observations(["KMIA"])
+
+    # A fast-lane outage may cost this loop latency, never the loop itself.
+    assert runtime._weather.calls == [("KMIA",)]
+
+
+def test_primary_source_stopwatch_window_stays_bounded() -> None:
+    samples: list[float] = []
+    for value in range(250):
+        DiscoveryRuntime._record_primary_sample(samples, float(value))
+
+    # The trader runs for days; an unbounded sample list would leak, and old
+    # samples would drag the averages away from current health.
+    assert len(samples) == 200
+    assert samples[0] == 50.0
+    assert samples[-1] == 249.0
+    assert _average(samples) == 149.5
+    assert _average([]) is None

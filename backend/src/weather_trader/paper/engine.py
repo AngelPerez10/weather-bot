@@ -45,6 +45,12 @@ class StationExtrema:
     latest_observed_at: datetime | None = None
     latest_provider_received_at: datetime | None = None
     latest_source: str | None = None
+    # Last time the source was polled and still reported this observation, as
+    # opposed to when the report first arrived. Hourly feeds keep one report for
+    # up to an hour, so first-arrival ages out even while the poll loop is
+    # healthy. Only the primary-source *fetch* gate may use this; entry
+    # freshness stays on latest_observed_at per the note above.
+    latest_confirmed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,25 @@ class PaperCandidate:
     outcome: Literal["Yes", "No"] = "No"
     tick_size: Decimal = Decimal("0.01")
     min_order_size: Decimal = Decimal(5)
+
+
+@dataclass(frozen=True)
+class _BurstBookObservation:
+    observed_at: datetime
+    event_id: str
+    best_bid: Decimal | None
+    best_ask: Decimal | None
+    exit_queue: Decimal
+
+
+@dataclass(frozen=True)
+class _PassiveBurstFeatures:
+    context_key: str = "w0-d0-b0-q0-s0"
+    weather_recent: bool = False
+    ask_discount: Decimal = Decimal(0)
+    buy_acceleration: Decimal = Decimal(0)
+    exit_queue_reduction: Decimal = Decimal(0)
+    sibling_moves: int = 0
 
 
 class PaperTradingEngine:
@@ -92,6 +117,10 @@ class PaperTradingEngine:
         self.signals: list[PaperSignal] = []
         self.analytics = PaperAnalytics()
         self._recent_buy_trades: dict[str, list[MarketTrade]] = {}
+        self._burst_book_history: dict[str, list[_BurstBookObservation]] = {}
+        self._passive_burst_features: dict[str, _PassiveBurstFeatures] = {}
+        self._passive_analytics_dirty = False
+        self._last_passive_checkpoint_at: datetime | None = None
         self.cash = settings.paper_bankroll
         self.realized_pnl = Decimal(0)
         # Raw realized P&L drives bankroll sizing. The baseline lets the
@@ -137,6 +166,9 @@ class PaperTradingEngine:
         analytics_has_history = bool(
             isinstance(analytics, dict) and (analytics.get("calibration") or analytics.get("exits"))
         )
+        analytics_has_horizon_history = bool(
+            isinstance(analytics, dict) and analytics.get("horizon_trial_ids")
+        )
         if not analytics_has_history:
             # Backfill the execution model from the bounded trade history when
             # restoring an older checkpoint that predates analytics snapshots.
@@ -159,6 +191,16 @@ class PaperTradingEngine:
                         station_id=trade.station_id,
                         success=trade.reason == "market_resolution_win",
                     )
+        elif not analytics_has_horizon_history:
+            for trade in closed_trades:
+                self.analytics.observe_exit_horizons(
+                    trial_id=trade.trade_id,
+                    city=trade.city,
+                    station_id=trade.station_id,
+                    entry_price=trade.entry_average,
+                    exit_price=trade.exit_price,
+                    hold_seconds=trade.hold_seconds,
+                )
 
     def cycle(
         self,
@@ -176,6 +218,11 @@ class PaperTradingEngine:
         self._record_market_trades(market_trades, decision_time)
         before = self._portfolio_fingerprint()
         analytics_changed = self._observe_quick_exit_timeouts(decision_time)
+        self._passive_analytics_dirty = (
+            self._observe_passive_candidates(candidates, decision_time)
+            or self._passive_analytics_dirty
+        )
+        analytics_changed = self._passive_checkpoint_due(decision_time) or analytics_changed
         signal_start = len(self.signals)
         self._arm_exit_orders(books, decision_time)
         self._process_resting_exits(books, decision_time, market_trades)
@@ -226,6 +273,11 @@ class PaperTradingEngine:
         signal_start = len(self.signals)
         market_trades = trades or []
         self._record_market_trades(market_trades, decision_time)
+        self._passive_analytics_dirty = (
+            self._observe_passive_candidates(candidates, decision_time)
+            or self._passive_analytics_dirty
+        )
+        analytics_changed = self._passive_checkpoint_due(decision_time) or analytics_changed
         self._arm_exit_orders(books, decision_time)
         self._process_resting_exits(books, decision_time, market_trades)
         self._mark_and_exit(books, decision_time)
@@ -247,6 +299,16 @@ class PaperTradingEngine:
             elapsed = Decimal(str(max(0.0, (now - position.opened_at).total_seconds())))
             changed = (
                 self.analytics.observe_quick_timeout(
+                    trial_id=position.position_id,
+                    city=position.city,
+                    station_id=position.station_id,
+                    entry_price=position.average_entry,
+                    elapsed_seconds=elapsed,
+                )
+                or changed
+            )
+            changed = (
+                self.analytics.observe_horizon_timeouts(
                     trial_id=position.position_id,
                     city=position.city,
                     station_id=position.station_id,
@@ -279,6 +341,293 @@ class PaperTradingEngine:
             ),
             Decimal(0),
         )
+
+    def _buy_flow_between(
+        self,
+        token_id: str,
+        start: datetime,
+        end: datetime,
+        *,
+        minimum_price: Decimal | None = None,
+    ) -> Decimal:
+        return sum(
+            (
+                trade.size
+                for trade in self._recent_buy_trades.get(token_id, ())
+                if start <= trade.traded_at < end
+                and (minimum_price is None or trade.price >= minimum_price)
+            ),
+            Decimal(0),
+        )
+
+    def _observe_passive_candidates(
+        self, candidates: list[PaperCandidate], now: datetime
+    ) -> bool:
+        """Learn time-to-99 from public books without opening paper positions."""
+
+        changed = False
+        history_seconds = self._settings.paper_passive_burst_history_seconds
+        flow_seconds = self._settings.paper_passive_burst_flow_seconds
+        cutoff = now - timedelta(seconds=history_seconds)
+        recent_start = now - timedelta(seconds=flow_seconds)
+        for token_id, history in list(self._burst_book_history.items()):
+            retained = [item for item in history if item.observed_at >= cutoff]
+            if retained:
+                self._burst_book_history[token_id] = retained[-200:]
+            else:
+                self._burst_book_history.pop(token_id, None)
+
+        moving_tokens_by_event: dict[str, set[str]] = {}
+        for token_id, history in self._burst_book_history.items():
+            if not history:
+                continue
+            latest = history[-1]
+            earlier = next(
+                (
+                    item
+                    for item in reversed(history)
+                    if item.observed_at <= recent_start
+                ),
+                None,
+            )
+            if earlier is None:
+                continue
+            bid_up = (
+                latest.best_bid is not None
+                and earlier.best_bid is not None
+                and latest.best_bid - earlier.best_bid >= Decimal("0.01")
+            )
+            ask_up = (
+                latest.best_ask is not None
+                and earlier.best_ask is not None
+                and latest.best_ask - earlier.best_ask >= Decimal("0.01")
+            )
+            if bid_up or ask_up:
+                moving_tokens_by_event.setdefault(latest.event_id, set()).add(token_id)
+
+        for candidate in candidates:
+            history = self._burst_book_history.get(candidate.token_id, [])
+            earlier = next(
+                (
+                    item
+                    for item in reversed(history)
+                    if item.observed_at <= recent_start
+                ),
+                None,
+            )
+            if earlier is None:
+                continue
+            current_bid = candidate.book.best_bid
+            current_ask = candidate.book.best_ask
+            bid_up = (
+                current_bid is not None
+                and earlier.best_bid is not None
+                and current_bid - earlier.best_bid >= Decimal("0.01")
+            )
+            ask_up = (
+                current_ask is not None
+                and earlier.best_ask is not None
+                and current_ask - earlier.best_ask >= Decimal("0.01")
+            )
+            if bid_up or ask_up:
+                moving_tokens_by_event.setdefault(
+                    candidate.market.event_id, set()
+                ).add(candidate.token_id)
+
+        for candidate in candidates:
+            book = candidate.book
+            ask = book.best_ask
+            bid = book.best_bid
+            if not book.synchronized or ask is None or bid is None:
+                continue
+            history = self._burst_book_history.get(candidate.token_id, [])
+            prior_asks = [
+                item.best_ask
+                for item in history
+                if item.best_ask is not None and item.observed_at >= cutoff
+            ]
+            ask_discount = max(
+                Decimal(0),
+                (max(prior_asks) - ask) if prior_asks else Decimal(0),
+            )
+            previous_start = now - timedelta(seconds=flow_seconds * 2)
+            recent_flow = self._buy_flow_between(
+                candidate.token_id,
+                recent_start,
+                now + timedelta(microseconds=1),
+                minimum_price=self._settings.paper_exit_final,
+            )
+            previous_flow = self._buy_flow_between(
+                candidate.token_id,
+                previous_start,
+                recent_start,
+                minimum_price=self._settings.paper_exit_final,
+            )
+            buy_acceleration = max(Decimal(0), recent_flow - previous_flow)
+
+            current_queue = book.ask_depth_at_price(self._settings.paper_exit_final)
+            queue_reference = next(
+                (
+                    item
+                    for item in reversed(history)
+                    if item.observed_at <= recent_start
+                ),
+                None,
+            )
+            queue_reduction = max(
+                Decimal(0),
+                (
+                    queue_reference.exit_queue - current_queue
+                    if queue_reference is not None
+                    else Decimal(0)
+                ),
+            )
+
+            sibling_moves = len(
+                moving_tokens_by_event.get(candidate.market.event_id, set())
+                - {candidate.token_id}
+            )
+
+            observation_at = candidate.extrema.latest_observed_at
+            observation_recent = bool(
+                observation_at is not None
+                and 0
+                <= (now - observation_at).total_seconds()
+                <= self._settings.paper_passive_burst_observation_seconds
+            )
+            forecast_recent = bool(
+                candidate.forecast is not None
+                and 0
+                <= (now - candidate.forecast.generated_at).total_seconds()
+                <= self._settings.paper_passive_burst_ensemble_seconds
+            )
+            weather_recent = observation_recent or forecast_recent
+            ask_temporarily_cheap = (
+                ask_discount >= self._settings.paper_passive_burst_min_ask_discount
+            )
+            buying_accelerated = (
+                buy_acceleration
+                >= self._settings.paper_passive_burst_min_buy_acceleration
+            )
+            queue_reducing = (
+                queue_reduction
+                >= self._settings.paper_passive_burst_min_queue_reduction
+            )
+            siblings_moving = (
+                sibling_moves >= self._settings.paper_passive_burst_min_sibling_moves
+            )
+            context_key = (
+                f"w{int(weather_recent)}-d{int(ask_temporarily_cheap)}-"
+                f"b{int(buying_accelerated)}-q{int(queue_reducing)}-"
+                f"s{int(siblings_moving)}"
+            )
+            features = _PassiveBurstFeatures(
+                context_key=context_key,
+                weather_recent=weather_recent,
+                ask_discount=ask_discount,
+                buy_acceleration=buy_acceleration,
+                exit_queue_reduction=queue_reduction,
+                sibling_moves=sibling_moves,
+            )
+            self._passive_burst_features[candidate.token_id] = features
+            microstructure_feature_count = sum(
+                int(value)
+                for value in (
+                    ask_temporarily_cheap,
+                    buying_accelerated,
+                    queue_reducing,
+                    siblings_moving,
+                )
+            )
+            actionable_snapshot = False
+            burst_structure_ready = bool(
+                weather_recent
+                and book.spread is not None
+                and book.spread <= self._settings.paper_fast_exit_max_spread
+                and microstructure_feature_count
+                >= self._settings.paper_passive_burst_min_feature_count
+            )
+            # Ensemble projection loops over every member. Run it only for the
+            # small subset whose live book already resembles a burst, keeping
+            # the three-second safety sweep cheap across ~1,800 tokens.
+            if burst_structure_ready:
+                forecast_probability_yes = self._forecast_probability_yes(candidate)
+                forecast_probability = (
+                    (
+                        Decimal(1) - forecast_probability_yes
+                        if candidate.outcome == "No"
+                        else forecast_probability_yes
+                    )
+                    if forecast_probability_yes is not None
+                    else Decimal(0)
+                )
+                authoritative = (
+                    candidate.primary_extrema
+                    if self._settings.paper_require_primary_source_confirmation
+                    else candidate.extrema
+                )
+                monotonic_candidate = False
+                if authoritative is not None:
+                    impossible = yes_is_monotonically_impossible(
+                        candidate.represented,
+                        observed_maximum_celsius=authoritative.maximum_celsius,
+                        observed_minimum_celsius=authoritative.minimum_celsius,
+                        correction_buffer=self._settings.paper_monotonic_correction_buffer,
+                    )
+                    certain = yes_is_monotonically_certain(
+                        candidate.represented,
+                        observed_maximum_celsius=authoritative.maximum_celsius,
+                        observed_minimum_celsius=authoritative.minimum_celsius,
+                        correction_buffer=self._settings.paper_monotonic_correction_buffer,
+                    )
+                    monotonic_candidate = (
+                        impossible if candidate.outcome == "No" else certain
+                    )
+                actionable_snapshot = bool(
+                    monotonic_candidate
+                    or forecast_probability
+                    >= self._settings.paper_fast_exit_min_probability
+                )
+            changed = self.analytics.observe_passive_candidate(
+                token_id=candidate.token_id,
+                city=candidate.spec.city or "Unknown",
+                station_id=candidate.spec.station_id or candidate.extrema.station_id,
+                entry_price=ask,
+                exit_bid_depth=book.bid_depth_at_or_above(
+                    self._settings.paper_exit_final
+                ),
+                minimum_exit_shares=candidate.min_order_size,
+                observed_at=now,
+                context_key=context_key,
+                max_contexts_per_token=(
+                    self._settings.paper_passive_burst_max_contexts_per_token
+                ),
+                start_new_trial=actionable_snapshot,
+            ) or changed
+            history.append(
+                _BurstBookObservation(
+                    observed_at=now,
+                    event_id=candidate.market.event_id,
+                    best_bid=bid,
+                    best_ask=ask,
+                    exit_queue=current_queue,
+                )
+            )
+            self._burst_book_history[candidate.token_id] = history[-200:]
+        return changed
+
+    def _passive_checkpoint_due(self, now: datetime) -> bool:
+        if not self._passive_analytics_dirty:
+            return False
+        if (
+            self._last_passive_checkpoint_at is not None
+            and (now - self._last_passive_checkpoint_at).total_seconds()
+            < self._settings.paper_passive_burst_checkpoint_seconds
+        ):
+            return False
+        self._last_passive_checkpoint_at = now
+        self._passive_analytics_dirty = False
+        return True
 
     def _evaluate_entries(
         self, candidates: list[PaperCandidate], decision_time: datetime
@@ -354,11 +703,33 @@ class PaperTradingEngine:
                 # special rank. Confidence, edge and similarity to the
                 # reference price distribution decide across all lanes.
                 lane_bonus = Decimal("0.25") if lane == "monotonic" else Decimal(0)
+                rapid_horizon_score = (
+                    signal.quick_exit_probability_5s * Decimal("0.12")
+                    + signal.quick_exit_probability_15s * Decimal("0.08")
+                    + signal.quick_exit_probability_60s * Decimal("0.04")
+                    + signal.quick_exit_probability_300s * Decimal("0.01")
+                )
+                live_burst_score = Decimal("0.04") * Decimal(
+                    sum(
+                        int(value)
+                        for value in (
+                            signal.burst_ask_discount
+                            >= self._settings.paper_passive_burst_min_ask_discount,
+                            signal.burst_buy_acceleration
+                            >= self._settings.paper_passive_burst_min_buy_acceleration,
+                            signal.burst_exit_queue_reduction
+                            >= self._settings.paper_passive_burst_min_queue_reduction,
+                            signal.burst_sibling_moves
+                            >= self._settings.paper_passive_burst_min_sibling_moves,
+                        )
+                    )
+                )
                 reference_score = (
                     Decimal(1)
                     - distance
                     + signal.net_edge * Decimal("0.05")
-                    + signal.quick_exit_probability * Decimal("0.10")
+                    + rapid_horizon_score
+                    + live_burst_score
                     - min(signal.quick_exit_expected_seconds, Decimal("900")) / Decimal("9000")
                     + signal.local_time_priority
                     + lane_bonus
@@ -369,22 +740,28 @@ class PaperTradingEngine:
             max_open_markets = self._settings.paper_max_open_markets
             if max_open_markets > 0 and len(active_markets) >= max_open_markets:
                 break
-            if daily_entries >= self._settings.paper_daily_entry_limit:
+            if (
+                self._settings.paper_daily_entry_limit > 0
+                and daily_entries >= self._settings.paper_daily_entry_limit
+            ):
                 break
             if self._available_to_deploy() < Decimal(1):
                 break
             if (
                 lane == "value"
+                and self._settings.paper_max_value_open_markets > 0
                 and value_open_markets >= self._settings.paper_max_value_open_markets
             ):
                 continue
             if (
                 lane == "value"
+                and self._settings.paper_daily_value_entry_limit > 0
                 and daily_value_entries >= self._settings.paper_daily_value_entry_limit
             ):
                 continue
             if (
                 lane == "anomaly"
+                and self._settings.paper_max_anomaly_open_markets > 0
                 and anomaly_open_markets >= self._settings.paper_max_anomaly_open_markets
             ):
                 continue
@@ -440,6 +817,11 @@ class PaperTradingEngine:
                         position.shares,
                         position.cost_basis,
                         position.exit_order_submitted_at,
+                        # _process_resting_exits shrinks this on its own, with no
+                        # other field moving. Omitting it reports "unchanged", so
+                        # the smaller queue is never checkpointed and a restart
+                        # reloads a longer queue than really sits ahead of us.
+                        position.exit_queue_ahead_shares,
                     )
                     for market_id, position in self.positions.items()
                 )
@@ -495,7 +877,14 @@ class PaperTradingEngine:
     ) -> PaperSignal:
         primary = candidate.primary_extrema
         primary_fetch_age = (
-            max(0, int((now - primary.latest_received_at).total_seconds()))
+            max(
+                0,
+                int(
+                    (
+                        now - (primary.latest_confirmed_at or primary.latest_received_at)
+                    ).total_seconds()
+                ),
+            )
             if primary is not None
             else None
         )
@@ -691,17 +1080,34 @@ class PaperTradingEngine:
             city=candidate.spec.city or "Unknown",
             station_id=station_id,
         )
-        quick_exit_probability, historical_exit_seconds, _ = self.analytics.quick_exit_estimate(
+        burst_features = self._passive_burst_features.get(
+            candidate.token_id, _PassiveBurstFeatures()
+        )
+        (
+            quick_exit_probability,
+            historical_exit_seconds,
+            quick_exit_sample_count,
+        ) = self.analytics.passive_exit_estimate(
             city=candidate.spec.city or "Unknown",
             station_id=station_id,
             entry_price=(candidate.book.best_ask or Decimal("1")),
+            context_key=burst_features.context_key,
+        )
+        quick_exit_horizons = self.analytics.passive_exit_horizon_estimates(
+            city=candidate.spec.city or "Unknown",
+            station_id=station_id,
+            entry_price=(candidate.book.best_ask or Decimal("1")),
+            context_key=burst_features.context_key,
         )
         bid = candidate.book.best_bid
         ask = candidate.book.best_ask
         visible_exit_queue = candidate.book.ask_depth_at_price(self._settings.paper_exit_final)
         recent_buy_flow = self._recent_buy_flow(
             candidate.token_id,
-            ask if ask is not None else self._settings.paper_rapid_exit_min_entry_ask,
+            # Only BUYs at the intended exit can consume a resting 0.99 ask.
+            # Lower-price prints remain useful burst features, but must not
+            # make the projected time-to-exit look artificially short.
+            self._settings.paper_exit_final,
             now,
         )
         estimated_entry_shares = max(
@@ -734,7 +1140,7 @@ class PaperTradingEngine:
             and self._settings.paper_anomaly_entry_floor
             <= maker_quote
             < self._settings.paper_anomaly_entry_ceiling
-            and (ask is None or ask > self._settings.paper_max_entry_price)
+            and (ask is None or ask >= self._settings.paper_exit_final)
         )
         # Once the station has irreversibly crossed the contract boundary, a
         # small resting maker bid can wait for a temporary CLOB dislocation.
@@ -890,11 +1296,10 @@ class PaperTradingEngine:
             and self._settings.paper_allow_ensemble_confirmation
             and forecast_confirmation
         )
-        # Forecast-only entries remain eligible across the reference's observed
-        # 70-98.5c range when the ensemble is fresh, unanimous enough and the
-        # executable price has positive net value. The price itself is not a
-        # substitute for confidence; cheap signals still fail closed below the
-        # ensemble probability/edge gates.
+        # Forecast-only entries remain eligible across the complete valid CLOB
+        # price domain when the ensemble is fresh, unanimous enough and the
+        # executable quote has positive net value. Price is never a substitute
+        # for confidence, freshness, liquidity or edge after fees.
         value_entry = reference_price < self._settings.paper_reference_target_entry
         value_confirmation_satisfied = (
             not value_entry
@@ -962,11 +1367,15 @@ class PaperTradingEngine:
             - self._taker_fee_per_share(reference_price)
         )
         strict_price_criteria = True
+        # Above 98c the base gate only demands expected value > 0, which reduces
+        # to probability > ask: a razor-thin test with no room for model error,
+        # while a wrong-side settlement costs ~99c against a ~1c win. Keep an
+        # explicit confidence floor as that missing margin.
         if strict_price_entry and probability < Decimal("0.999"):
-            reasons.append("price_985_requires_probability_0.999")
+            reasons.append("strict_price_requires_probability_0.999")
             strict_price_criteria = False
         if strict_price_entry and round_trip_net <= 0:
-            reasons.append("price_985_has_no_net_round_trip_profit")
+            reasons.append("entry_has_no_net_round_trip_profit")
             strict_price_criteria = False
         # A strict 0.99 exit is only useful for live-like short holds when the
         # entry itself has a credible, auditable path to that price. We cannot
@@ -998,12 +1407,6 @@ class PaperTradingEngine:
         )
         if self._settings.paper_require_fast_exit_path and not fast_path_ready:
             reasons.append("fast_exit_path_not_ready")
-        projected_flow_ready = bool(
-            visible_exit_queue <= self._settings.paper_rapid_exit_thin_queue_shares
-            or projected_exit_seconds
-            <= Decimal(self._settings.paper_rapid_exit_max_projected_seconds)
-            or first_mover_observation
-        )
         rapid_confirmation = bool(
             monotonic_confirmation
             or (
@@ -1011,7 +1414,7 @@ class PaperTradingEngine:
                 and probability >= self._settings.paper_fast_exit_min_probability
             )
         )
-        rapid_exit_book_ready = bool(
+        rapid_exit_structural_ready = bool(
             rapid_confirmation
             and ask is not None
             and bid is not None
@@ -1021,14 +1424,121 @@ class PaperTradingEngine:
             and spread is not None
             and spread <= self._settings.paper_fast_exit_max_spread
             and visible_exit_queue <= self._settings.paper_rapid_exit_max_visible_queue_shares
-            and projected_flow_ready
             and candidate.book.synchronized
             and entry_book_fresh
         )
-        if self._settings.paper_require_rapid_exit_book and not rapid_exit_book_ready:
+        passive_sample_count = min(
+            quick_exit_horizons[5][1], quick_exit_horizons[15][1]
+        )
+        passive_feature_count = sum(
+            int(value)
+            for value in (
+                burst_features.ask_discount
+                >= self._settings.paper_passive_burst_min_ask_discount,
+                burst_features.buy_acceleration
+                >= self._settings.paper_passive_burst_min_buy_acceleration,
+                burst_features.exit_queue_reduction
+                >= self._settings.paper_passive_burst_min_queue_reduction,
+                burst_features.sibling_moves
+                >= self._settings.paper_passive_burst_min_sibling_moves,
+            )
+        )
+        learned_passive_burst_ready = bool(
+            probability >= self._settings.paper_fast_exit_min_probability
+            and burst_features.weather_recent
+            and spread is not None
+            and spread <= self._settings.paper_fast_exit_max_spread
+            and passive_feature_count
+            >= self._settings.paper_passive_burst_min_feature_count
+            and passive_sample_count
+            >= self._settings.paper_passive_burst_min_samples
+            and quick_exit_horizons[5][0]
+            >= self._settings.paper_passive_burst_min_probability_5s
+            and quick_exit_horizons[15][0]
+            >= self._settings.paper_passive_burst_min_probability_15s
+        )
+        # A fresh irreversible report may itself create the demand burst.
+        # Waiting for existing follower flow guarantees arriving late. Normal
+        # confidence, edge, synchronized-book, spread, structural-liquidity,
+        # exposure and bankroll gates still remain in force.
+        passive_burst_ready = first_mover_observation or learned_passive_burst_ready
+        confirmed_exit_flow_ready = bool(
+            recent_buy_flow > 0
+            and projected_exit_seconds
+            <= Decimal(self._settings.paper_rapid_exit_max_projected_seconds)
+            and burst_features.buy_acceleration
+            >= self._settings.paper_passive_burst_min_buy_acceleration
+            and burst_features.exit_queue_reduction
+            >= self._settings.paper_passive_burst_min_queue_reduction
+        )
+        # A thin 0.99 ask queue is useful ranking information, but it does not
+        # predict that a buyer will arrive. Forecast-only candidates need an
+        # observed 0.99 demand burst or a calibrated passive model; only a
+        # newly received irreversible weather report may anticipate that flow.
+        projected_flow_ready = bool(
+            first_mover_observation
+            or confirmed_exit_flow_ready
+            or learned_passive_burst_ready
+        )
+        rapid_exit_book_ready = rapid_exit_structural_ready and projected_flow_ready
+        if self._settings.paper_require_passive_burst and not passive_burst_ready:
+            reasons.append("passive_burst_not_ready")
+            if passive_sample_count < self._settings.paper_passive_burst_min_samples:
+                reasons.append("passive_burst_samples_insufficient")
+            if not burst_features.weather_recent:
+                reasons.append("passive_burst_weather_change_missing")
+            if (
+                burst_features.ask_discount
+                < self._settings.paper_passive_burst_min_ask_discount
+            ):
+                reasons.append("passive_burst_ask_not_temporarily_cheap")
+            if (
+                burst_features.buy_acceleration
+                < self._settings.paper_passive_burst_min_buy_acceleration
+            ):
+                reasons.append("passive_burst_buy_flow_not_accelerating")
+            if (
+                burst_features.exit_queue_reduction
+                < self._settings.paper_passive_burst_min_queue_reduction
+            ):
+                reasons.append("passive_burst_exit_queue_not_reducing")
+            if (
+                burst_features.sibling_moves
+                < self._settings.paper_passive_burst_min_sibling_moves
+            ):
+                reasons.append("passive_burst_sibling_markets_not_moving")
+            if (
+                quick_exit_horizons[5][0]
+                < self._settings.paper_passive_burst_min_probability_5s
+                or quick_exit_horizons[15][0]
+                < self._settings.paper_passive_burst_min_probability_15s
+            ):
+                reasons.append("passive_burst_probability_below_threshold")
+        rapid_exit_gate_ready = rapid_exit_book_ready
+        burst_gate_satisfied = (
+            passive_burst_ready or not self._settings.paper_require_passive_burst
+        )
+        rapid_exit_tier: Literal[
+            "not_ready", "bootstrap", "confirmed", "first_mover"
+        ] = (
+            "first_mover"
+            if rapid_exit_book_ready and burst_gate_satisfied and first_mover_observation
+            else (
+                "confirmed"
+                if rapid_exit_book_ready and burst_gate_satisfied
+                else "not_ready"
+            )
+        )
+        if self._settings.paper_require_rapid_exit_book and not rapid_exit_gate_ready:
             reasons.append("rapid_exit_book_not_ready")
             if not projected_flow_ready:
                 reasons.append("rapid_exit_flow_too_slow")
+                if (
+                    visible_exit_queue
+                    <= self._settings.paper_rapid_exit_thin_queue_shares
+                    and recent_buy_flow == 0
+                ):
+                    reasons.append("thin_exit_queue_without_real_buy_flow")
         signal_id = self._id(candidate.market.market_id, candidate.token_id, now.isoformat())
         observed = (
             celsius_to_unit(authoritative_extrema.maximum_celsius, candidate.represented.unit)
@@ -1079,7 +1589,11 @@ class PaperTradingEngine:
                 and (not prefilled_exit_required or fast_exit_ready)
                 and strict_price_criteria
                 and (not self._settings.paper_require_fast_exit_path or fast_path_ready)
-                and (not self._settings.paper_require_rapid_exit_book or rapid_exit_book_ready)
+                and (not self._settings.paper_require_rapid_exit_book or rapid_exit_gate_ready)
+                and (
+                    not self._settings.paper_require_passive_burst
+                    or passive_burst_ready
+                )
             ),
             reasons=tuple(sorted(set(reasons))),
             station_id=station_id,
@@ -1087,6 +1601,19 @@ class PaperTradingEngine:
             calibration_samples=calibration_samples,
             quick_exit_probability=quick_exit_probability,
             quick_exit_expected_seconds=quick_exit_expected_seconds,
+            quick_exit_sample_count=quick_exit_sample_count,
+            quick_exit_probability_5s=quick_exit_horizons[5][0],
+            quick_exit_probability_15s=quick_exit_horizons[15][0],
+            quick_exit_probability_60s=quick_exit_horizons[60][0],
+            quick_exit_probability_300s=quick_exit_horizons[300][0],
+            rapid_exit_tier=rapid_exit_tier,
+            passive_burst_context=burst_features.context_key,
+            passive_burst_samples=passive_sample_count,
+            passive_burst_ready=passive_burst_ready,
+            burst_ask_discount=burst_features.ask_discount,
+            burst_buy_acceleration=burst_features.buy_acceleration,
+            burst_exit_queue_reduction=burst_features.exit_queue_reduction,
+            burst_sibling_moves=burst_features.sibling_moves,
             recent_buy_flow_shares=recent_buy_flow,
             visible_exit_queue_shares=visible_exit_queue,
             projected_exit_seconds=projected_exit_seconds,

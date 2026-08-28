@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -12,6 +11,7 @@ import httpx
 from weather_trader.domain.models import Observation
 
 from .aviation_weather import WeatherProviderError
+from .metar_text import decode_temperature_celsius
 
 
 class CheckWxObservationProvider:
@@ -26,19 +26,24 @@ class CheckWxObservationProvider:
     name = "checkwx_metar"
     _station_chunk_size = 25
     _max_chunk_attempts = 2
-    _precise_temperature = re.compile(r"(?:^|\s)T([01])(\d{3})[01]\d{3}(?:\s|$)")
-    _whole_temperature = re.compile(r"(?:^|\s)(M?\d{2})/(?:M?\d{2}|//)(?:\s|$)")
+    # CheckWX bills per request, so the runtime spreads its calls across the
+    # configured daily quota instead of polling on a fixed interval.
+    daily_request_budget: int | None = None
 
     def __init__(
         self,
         api_key: str,
         *,
         base_url: str = "https://api.checkwx.com",
+        station_limit: int = 25,
+        daily_request_budget: int | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         if not api_key.strip():
             raise ValueError("CheckWX API key cannot be empty")
         self._api_key = api_key
+        self.station_limit = max(1, station_limit)
+        self.daily_request_budget = daily_request_budget
         self._client = client or httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers={
@@ -153,17 +158,13 @@ class CheckWxObservationProvider:
             corrected="correction" in flags,
         )
 
+    def requests_per_refresh(self, station_count: int) -> int:
+        chunk = self._station_chunk_size
+        return max(1, -(-station_count // chunk))
+
     @classmethod
     def _temperature_celsius(cls, raw_report: str) -> Decimal | None:
-        precise = cls._precise_temperature.search(raw_report)
-        if precise is not None:
-            magnitude = Decimal(precise.group(2)) / Decimal(10)
-            return -magnitude if precise.group(1) == "1" else magnitude
-        whole = cls._whole_temperature.search(raw_report)
-        if whole is None:
-            return None
-        token = whole.group(1)
-        return Decimal(-int(token[1:]) if token.startswith("M") else int(token))
+        return decode_temperature_celsius(raw_report)
 
     @staticmethod
     def _timestamp(value: Any) -> datetime | None:

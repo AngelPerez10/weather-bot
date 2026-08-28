@@ -331,6 +331,8 @@ export function PnlChart({
             </defs>
 
             <path d={chart.paths.area} fill={`url(#fill-${gid})`} />
+            {/* The bank curve draws itself once on mount; the dash length is a
+                generous over-estimate so any real path finishes the sweep. */}
             <path
               d={chart.paths.line}
               fill="none"
@@ -338,6 +340,8 @@ export function PnlChart({
               strokeWidth="2.75"
               strokeLinecap="round"
               strokeLinejoin="round"
+              className="motion-safe:animate-draw"
+              style={{ strokeDasharray: 2600, ["--spark-len" as string]: 2600 }}
             />
 
             {active ? (

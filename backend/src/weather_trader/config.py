@@ -3,9 +3,10 @@ from __future__ import annotations
 from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
+from typing import Annotated
 
 from pydantic import Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class ExecutionMode(StrEnum):
@@ -57,7 +58,9 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     discovery_interval_seconds: int = Field(default=300, ge=60)
     http_timeout_seconds: float = Field(default=10, gt=0, le=60)
-    allowed_resolution_hosts: frozenset[str] = frozenset()
+    # NoDecode: a comma-separated env/.env string is not valid JSON, which is
+    # what pydantic-settings would otherwise require for a complex-typed field.
+    allowed_resolution_hosts: Annotated[frozenset[str], NoDecode] = frozenset()
     execution_mode: ExecutionMode = ExecutionMode.DISABLED
     # The authenticated adapter is prepared but cannot transmit while this is
     # false. Secrets are read only from the VPS environment and never logged.
@@ -106,12 +109,15 @@ class Settings(BaseSettings):
     # avoids one network round trip for every order-book micro-update.
     paper_persistence_coalesce_ms: int = Field(default=500, ge=0, le=5000)
     paper_store_actionable_signal_events: bool = False
-    paper_weather_refresh_seconds: int = Field(default=30, ge=10, le=900)
+    paper_weather_refresh_seconds: int = Field(default=10, ge=3, le=900)
     # Keep a small, dynamically ranked set of stations on a faster official
     # METAR loop.  The remaining universe continues on the normal grouped
     # refresh, so first-mover latency improves without multiplying all traffic.
     paper_hot_weather_refresh_seconds: int = Field(default=3, ge=2, le=30)
     paper_hot_weather_station_count: int = Field(default=8, ge=1, le=25)
+    paper_actionable_station_promotion_seconds: int = Field(
+        default=180, ge=30, le=900
+    )
     # The contractual Weather Underground Daily Observations table is the
     # authority for monotonic certainty. METAR/CheckWX may trigger a refresh,
     # but cannot authorize an entry by itself.
@@ -124,10 +130,20 @@ class Settings(BaseSettings):
     # ZGSZ demonstrated a contractual-feed mismatch on 2026-08-20. Keep it
     # fail-closed until station-specific calibration explicitly removes it.
     paper_quarantined_station_ids: str = "ZGSZ"
-    # CheckWX batches 25 ICAO stations per request. The runtime automatically
-    # raises this interval when necessary to stay inside the configured daily
-    # request budget (for example, about 29 seconds for one 3,000/day batch).
-    paper_fast_weather_refresh_seconds: int = Field(default=5, ge=5, le=300)
+    # Floor for the fast lane. A metered provider raises it further so its own
+    # daily quota lasts the day; an unmetered one polls at exactly this rate.
+    paper_fast_weather_refresh_seconds: int = Field(default=5, ge=3, le=300)
+    # Concentrate the constrained CheckWX budget on the live books most likely
+    # to become entries. NOAA still covers the complete station universe.
+    paper_fast_weather_station_count: int = Field(default=25, ge=1, le=200)
+    # The NWS raw-text server publishes straight out of the text pipeline and
+    # measured 21-87s ahead of the aviationweather.gov API on the same reports,
+    # at no cost, so it takes the fast lane ahead of CheckWX by default. It
+    # spends one conditional request per station instead of one per batch, so
+    # its polled set stays deliberately smaller than the metered lane's.
+    tgftp_enabled: bool = True
+    tgftp_base_url: str = "https://tgftp.nws.noaa.gov"
+    tgftp_station_count: int = Field(default=12, ge=1, le=48)
     # Open positions remain auditable after they disappear from active Gamma
     # discovery. Resolution polling is intentionally outside the hot path.
     paper_market_resolution_refresh_seconds: int = Field(default=60, ge=15, le=900)
@@ -152,9 +168,11 @@ class Settings(BaseSettings):
     paper_max_city_notional: Decimal = Field(default=Decimal(60), gt=0)
     paper_max_city_date_notional: Decimal = Field(default=Decimal(60), gt=0)
     # Zero means unlimited simultaneous paper markets. Capital, order size,
-    # daily entries, price, edge and liquidity checks remain in force.
+    # edge, book quality, liquidity and correlated exposure remain in force.
     paper_max_open_markets: int = Field(default=0, ge=0, le=1000)
-    paper_daily_entry_limit: int = Field(default=24, ge=1, le=200)
+    # Zero disables the artificial daily entry quota. A positive value remains
+    # available for bounded backtests and canary runs.
+    paper_daily_entry_limit: int = Field(default=0, ge=0, le=10_000)
     paper_trading_timezone: str = Field(default="America/Mexico_City", min_length=1)
     # Kept opt-in in the library defaults so historical/backtest replays can
     # use their synthetic dates. When enabled, "today" is evaluated in each
@@ -166,8 +184,8 @@ class Settings(BaseSettings):
     # waiting for an additional whole-degree cushion.
     paper_monotonic_correction_buffer: Decimal = Field(default=Decimal("0.5"), ge=0, le=5)
     paper_monotonic_flash_entry: bool = False
-    # A unanimous, fresh multi-model ensemble may cross the visible ask in the
-    # reference 97-98.5c lane and then rest the full exit at 99c. This does not
+    # A unanimous, fresh multi-model ensemble may cross an economically valid
+    # visible ask and then rest the full exit at 99c. This does not
     # require a 99c buyer to exist before entry; the paper engine still requires
     # positive edge, executable entry depth, a fresh book and valid weather.
     paper_forecast_flash_entry: bool = True
@@ -176,6 +194,10 @@ class Settings(BaseSettings):
     # refreshes preserve fresh bias calibration while staying inside a 5M
     # weighted-call monthly budget; books still react over WebSocket in <1s.
     paper_forecast_refresh_seconds: int = Field(default=600, ge=60, le=3600)
+    # Parallelism reduces wall-clock latency without increasing Open-Meteo's
+    # weighted call count. Five-coordinate batches keep payloads bounded.
+    paper_forecast_batch_size: int = Field(default=5, ge=1, le=10)
+    paper_forecast_max_concurrency: int = Field(default=4, ge=1, le=8)
     paper_forecast_max_age_seconds: int = Field(default=900, ge=300, le=3600)
     paper_forecast_min_probability: Decimal = Field(default=Decimal("0.995"), ge=0, le=1)
     paper_forecast_min_members: int = Field(default=100, ge=20, le=500)
@@ -193,22 +215,57 @@ class Settings(BaseSettings):
     paper_fast_exit_min_probability: Decimal = Field(default=Decimal("0.997"), ge=0, le=1)
     paper_fast_exit_min_net_edge: Decimal = Field(default=Decimal("0.01"), ge=0, le=1)
     paper_fast_exit_max_spread: Decimal = Field(default=Decimal("0.02"), ge=0, le=1)
-    paper_fast_exit_max_ask: Decimal = Field(default=Decimal("0.985"), gt=0, lt=1)
+    paper_fast_exit_max_ask: Decimal = Field(default=Decimal("0.999"), gt=0, lt=1)
     paper_fast_exit_max_weather_age_seconds: int = Field(default=1800, ge=60, le=7200)
     # Optional execution-quality gate for an intentionally sparse strategy.
     # It does not claim to predict future buyers; it only admits books already
     # close to 0.99 with a small visible ask queue that a short demand burst can
     # plausibly consume. This is stricter than meteorological correctness.
     paper_require_rapid_exit_book: bool = False
-    paper_rapid_exit_min_entry_ask: Decimal = Field(default=Decimal("0.70"), gt=0, lt=1)
-    paper_rapid_exit_min_best_bid: Decimal = Field(default=Decimal("0.50"), gt=0, lt=1)
+    paper_rapid_exit_min_entry_ask: Decimal = Field(default=Decimal("0.001"), gt=0, lt=1)
+    paper_rapid_exit_min_best_bid: Decimal = Field(default=Decimal("0.001"), gt=0, lt=1)
     paper_rapid_exit_max_visible_queue_shares: Decimal = Field(default=Decimal(1000), gt=0)
     # A large nominal queue is acceptable only when recent BUY flow can clear
-    # it quickly. A very small queue may still qualify before the first burst
-    # arrives, which preserves the stale-quote observation strategy.
+    # it quickly. A small queue remains useful for ranking and diagnostics, but
+    # never authorizes a forecast-only entry without real 0.99 flow or a
+    # calibrated passive burst model.
     paper_rapid_exit_thin_queue_shares: Decimal = Field(default=Decimal(50), ge=0)
     paper_rapid_exit_flow_window_seconds: int = Field(default=30, ge=5, le=300)
     paper_rapid_exit_max_projected_seconds: int = Field(default=60, ge=5, le=900)
+    # Passive burst learning observes public books without opening a position.
+    # The production override enables this gate after the passive model has
+    # enough samples; library defaults remain opt-in for deterministic replays.
+    paper_require_passive_burst: bool = False
+    paper_passive_burst_min_samples: int = Field(default=20, ge=5, le=10_000)
+    paper_passive_burst_max_contexts_per_token: int = Field(
+        default=8, ge=1, le=32
+    )
+    paper_passive_burst_checkpoint_seconds: int = Field(
+        default=30, ge=5, le=300
+    )
+    paper_passive_burst_observation_seconds: int = Field(default=180, ge=10, le=1800)
+    paper_passive_burst_ensemble_seconds: int = Field(default=900, ge=60, le=3600)
+    paper_passive_burst_history_seconds: int = Field(default=60, ge=15, le=300)
+    paper_passive_burst_flow_seconds: int = Field(default=5, ge=1, le=30)
+    paper_passive_burst_min_ask_discount: Decimal = Field(
+        default=Decimal("0.01"), ge=0, le=1
+    )
+    paper_passive_burst_min_buy_acceleration: Decimal = Field(
+        default=Decimal("5"), ge=0
+    )
+    paper_passive_burst_min_queue_reduction: Decimal = Field(
+        default=Decimal("5"), ge=0
+    )
+    paper_passive_burst_min_sibling_moves: int = Field(default=1, ge=0, le=100)
+    # Start passive trials only after several independent microstructure
+    # changes, instead of labeling every inert public book as a failed burst.
+    paper_passive_burst_min_feature_count: int = Field(default=2, ge=1, le=4)
+    paper_passive_burst_min_probability_5s: Decimal = Field(
+        default=Decimal("0.50"), ge=0, le=1
+    )
+    paper_passive_burst_min_probability_15s: Decimal = Field(
+        default=Decimal("0.70"), ge=0, le=1
+    )
     # A newly detected official report can itself be the event that creates
     # demand. During this very short window, require an irreversible threshold
     # breach but do not require BUY flow to have appeared before our entry.
@@ -234,32 +291,37 @@ class Settings(BaseSettings):
     paper_first_mover_confirmation_sources: str = (
         "noaa_aviation_weather,checkwx_metar,twc_currents_on_demand"
     )
-    # Keep the paper selector open to the lower-priced, high-confidence entries
-    # observed in the reference feed (including ~0.71), while probability,
-    # edge, liquidity and bankroll gates still protect execution.
-    paper_reference_entry_floor: Decimal = Field(default=Decimal("0.70"), gt=0, lt=1)
-    paper_ensemble_entry_floor: Decimal = Field(default=Decimal("0.70"), gt=0, lt=1)
-    paper_monotonic_entry_floor: Decimal = Field(default=Decimal("0.70"), gt=0, lt=1)
+    # These bounds now cover the complete valid CLOB price domain. Admission is
+    # determined by probability, net edge after fees, fresh data, book quality,
+    # liquidity and exposure rather than by an arbitrary quote band.
+    paper_reference_entry_floor: Decimal = Field(default=Decimal("0.001"), gt=0, lt=1)
+    paper_ensemble_entry_floor: Decimal = Field(default=Decimal("0.001"), gt=0, lt=1)
+    paper_monotonic_entry_floor: Decimal = Field(default=Decimal("0.001"), gt=0, lt=1)
     # Two entry lanes balance turnaround and value. Lower-priced value entries
     # are capped and require an irreversible observed threshold breach rather
     # than an ensemble forecast alone.
     paper_fast_entry_floor: Decimal = Field(default=Decimal("0.97"), gt=0, lt=1)
-    # Lower-priced reference-style value entries are deliberately scarce. This
-    # is a daily quota, separate from the concurrent-open-market guard below.
-    # It increases opportunity without turning every 70–96c signal into an
-    # entry; the normal probability, edge, book and bankroll gates still apply.
-    paper_daily_value_entry_limit: int = Field(default=2, ge=0, le=10)
-    paper_max_value_open_markets: int = Field(default=2, ge=0, le=20)
+    # Zero means unlimited. Positive values remain available for explicit
+    # canary/backtest overrides; production paper uses the common risk gates.
+    paper_daily_value_entry_limit: int = Field(default=0, ge=0, le=10_000)
+    paper_max_value_open_markets: int = Field(default=0, ge=0, le=1000)
     # A separate, deliberately small lane catches temporary CLOB dislocations.
     # It is only available after a direct irreversible station observation;
     # ensemble-only signals can never use it.
-    paper_anomaly_entry_floor: Decimal = Field(default=Decimal("0.50"), gt=0, lt=1)
+    paper_anomaly_entry_floor: Decimal = Field(default=Decimal("0.001"), gt=0, lt=1)
     paper_anomaly_entry_ceiling: Decimal = Field(default=Decimal("0.70"), gt=0, lt=1)
-    paper_max_anomaly_open_markets: int = Field(default=1, ge=0, le=5)
+    # 0 disables the cap entirely, so the lane must default to a bounded count:
+    # this is the most speculative band and its aggregate exposure is otherwise
+    # limited only by the general per-order cap, which grows with realized profit.
+    paper_max_anomaly_open_markets: int = Field(default=1, ge=0, le=1000)
     paper_anomaly_max_order_notional: Decimal = Field(default=Decimal(10), gt=0)
     paper_reference_target_entry: Decimal = Field(default=Decimal("0.96"), gt=0, lt=1)
     paper_order_ttl_seconds: int = Field(default=30, ge=10, le=300)
     paper_aggressive_after_seconds: int = Field(default=5, ge=1, le=120)
+    # Every winning trade on record entered at 98.5c or below. Above 98.89c the
+    # 0.99 resting-exit fee round-trip turns net-negative even on a correct
+    # call, so raising this past 0.985 only admits entries whose margin is a
+    # fraction of what the bot has actually made money on.
     paper_max_entry_price: Decimal = Field(default=Decimal("0.985"), gt=0, lt=1)
     paper_high_confidence_min_probability: Decimal = Field(default=Decimal("0.99"), ge=0, le=1)
     paper_high_confidence_min_net_edge: Decimal = Field(default=Decimal("0.01"), ge=0, le=1)

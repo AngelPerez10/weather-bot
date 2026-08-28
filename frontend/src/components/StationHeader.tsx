@@ -86,7 +86,10 @@ export function StationHeader({
             <CloudSun size={14} strokeWidth={1.5} className="shrink-0" aria-hidden />
             <span className="min-w-0">Mercados de temperatura · paper/shadow</span>
           </p>
-          <h1 className="font-display text-[clamp(1.4rem,6vw,2.75rem)] text-edge dark:text-edge-dark">
+          <h1
+            className="font-display text-[clamp(1.4rem,6vw,2.75rem)] text-edge dark:text-edge-dark"
+            style={{ textShadow: "4px 4px 0 rgba(0,0,0,0.28)" }}
+          >
             WEATHER
           </h1>
           <p className="plain mt-3 m-0 max-w-xl text-pretty">

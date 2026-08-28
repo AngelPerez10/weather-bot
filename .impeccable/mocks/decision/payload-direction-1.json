@@ -1,0 +1,175 @@
+{
+  "title": "Elige el mundo visual del Weather desk",
+  "question": "El rollo asignó Radiofax Plotter. ¿Lo guardamos, tomamos una alternativa, o re-tiramos?",
+  "options": [
+    {
+      "id": "assigned",
+      "label": "Radiofax Plotter",
+      "kicker": "THE ROLL",
+      "lineage": "mapas radiofax marinos / plotters térmicos de estación",
+      "thesis": "El desk es una hoja de fax térmico: la banca se lee como el encabezado de estación y el P&L se traza como isóbaras.",
+      "palette": ["#0b1218", "#d7e6ef", "#3ec7ff", "#f0a06a", "#1f8a5a"],
+      "materials": ["papel térmico cian", "placa carbón mate", "trazo de plotter"],
+      "viewport": "Encabezado fijo: Banca · En juego · Neto · Cierres a escala de instrumento; debajo, posiciones como trazos; mercados e historial como bandas de fax.",
+      "risk": "Si el trazo se vuelve decoración, se siente ‘tema clima’ en vez de instrumento.",
+      "raised": [
+        {
+          "from": "challenger-tensegrity",
+          "raise": "Cada cifra de banca anota su contrafuerza: operable ↔ desplegado ↔ reserva, como tensión vs compresión."
+        },
+        {
+          "from": "challenger-cracktro",
+          "raise": "Sin cajas anidadas: las placas viven sobre el campo del plot, sin card-dentro-de-card."
+        },
+        {
+          "from": "challenger-drum",
+          "raise": "Un pulso de ciclo marca ‘ahora’ en el último refresh del motor, como luz de chase."
+        }
+      ],
+      "wireframe": {
+        "cols": 12,
+        "rows": 10,
+        "regions": [
+          { "label": "estación · paper/shadow", "x": 0, "y": 0, "w": 12, "h": 1 },
+          { "label": "BANCA / P&L / CIERRES", "x": 0, "y": 1, "w": 12, "h": 2, "accent": true },
+          { "label": "posiciones (trazos)", "x": 0, "y": 3, "w": 7, "h": 3, "accent": true },
+          { "label": "mercados hoy", "x": 7, "y": 3, "w": 5, "h": 3 },
+          { "label": "historial 10", "x": 0, "y": 6, "w": 12, "h": 2 },
+          { "label": "calendario · curva", "x": 0, "y": 8, "w": 12, "h": 2 }
+        ]
+      },
+      "comp": ".impeccable/mocks/decision/assigned.webp"
+    },
+    {
+      "id": "model-pick",
+      "label": "METAR Ticker Wall",
+      "kicker": "IMPECCABLE’S PICK",
+      "lineage": "cintas METAR / paredes ASOS de torre",
+      "thesis": "La banca es la primera línea del ticker; el resto del desk desfila como observaciones.",
+      "palette": ["#101820", "#c8d6e0", "#7dffb3", "#ffb454"],
+      "materials": ["LED matrix", "aluminio cepillado", "cinta continua"],
+      "viewport": "Franja ticker a todo ancho con equity y PnL; debajo, filas de mercados/posiciones como METAR.",
+      "risk": "Es la dirección más familiar para un bot climático; muchos runs caen aquí.",
+      "wireframe": {
+        "cols": 12,
+        "rows": 10,
+        "regions": [
+          { "label": "TICKER BANCA→PNL", "x": 0, "y": 0, "w": 12, "h": 2, "accent": true },
+          { "label": "filas METAR mercados", "x": 0, "y": 2, "w": 12, "h": 3 },
+          { "label": "posiciones", "x": 0, "y": 5, "w": 6, "h": 3, "accent": true },
+          { "label": "historial", "x": 6, "y": 5, "w": 6, "h": 3 },
+          { "label": "curva", "x": 0, "y": 8, "w": 12, "h": 2 }
+        ]
+      },
+      "comp": ".impeccable/mocks/decision/model-pick.webp"
+    },
+    {
+      "id": "challenger-acetate",
+      "label": "Manual de acetato",
+      "verdict": "wins",
+      "lineage": "manuales de software en caja · hojas de acetato tabuladas",
+      "thesis": "El desk es un manual abierto: cada sección es un tab de color; la banca es la primera hoja.",
+      "palette": ["#f4f0e6", "#0f6f8f", "#e8a12a", "#2f6b3a", "#1a1a1a"],
+      "materials": ["acetato punch", "tablero de sección", "Univers + Sabon"],
+      "viewport": "Rail de tabs (Banca · Posiciones · Mercados · Historial); la hoja Banca llena el viewport con cifras instrumentales.",
+      "case": "Gana identificación (operador con manual de evidencia) y claridad (secciones tabuladas sin perder el dinero primero).",
+      "risk": "Si los tabs se vuelven nav genérica, pierde el craft del acetato.",
+      "wireframe": {
+        "cols": 12,
+        "rows": 10,
+        "regions": [
+          { "label": "tabs · board hue", "x": 10, "y": 0, "w": 2, "h": 10, "accent": true },
+          { "label": "hoja BANCA", "x": 0, "y": 0, "w": 10, "h": 4, "accent": true },
+          { "label": "posiciones ply", "x": 0, "y": 4, "w": 10, "h": 3 },
+          { "label": "mercados / historial", "x": 0, "y": 7, "w": 10, "h": 3 }
+        ]
+      },
+      "comp": ".impeccable/mocks/decision/challenger-acetate.webp",
+      "hero": "https://impeccable.style/worlds/cards/rw-manual-acetate-tab-board-hero.webp",
+      "board": "https://impeccable.style/worlds/cards/rw-manual-acetate-tab-board.webp"
+    },
+    {
+      "id": "challenger-mecha",
+      "label": "Crisis Wall 99¢",
+      "verdict": "competitive",
+      "lineage": "muro de crisis mecha-anime de los 90",
+      "thesis": "La banca es un countdown de siete segmentos; el desk es un muro de alerta bilingüe hacia 99¢.",
+      "palette": ["#000000", "#ff6a00", "#39ff14", "#ff0033"],
+      "materials": ["fósforo naranja", "chevrons de hazard", "dígitos 7-seg"],
+      "viewport": "Banca monumental en 7-seg; chevrons de estado paper/shadow; posiciones como lecturas con caliper.",
+      "case": "Mantiene claridad de dinero a escala monumental; pierde algo de identificación con un operador de evidencia.",
+      "risk": "Puede leerse cosplay si no se ata a paper/shadow y evidencia real.",
+      "wireframe": {
+        "cols": 12,
+        "rows": 10,
+        "regions": [
+          { "label": "BANCA 7-SEG", "x": 0, "y": 0, "w": 8, "h": 3, "accent": true },
+          { "label": "alerta paper", "x": 8, "y": 0, "w": 4, "h": 3 },
+          { "label": "posiciones", "x": 0, "y": 3, "w": 6, "h": 4, "accent": true },
+          { "label": "mercados", "x": 6, "y": 3, "w": 6, "h": 4 },
+          { "label": "historial · curva", "x": 0, "y": 7, "w": 12, "h": 3 }
+        ]
+      },
+      "comp": ".impeccable/mocks/decision/challenger-mecha.webp",
+      "hero": "https://impeccable.style/worlds/cards/pop-culture-shelf-anime-command-center-hero.webp",
+      "board": "https://impeccable.style/worlds/cards/pop-culture-shelf-anime-command-center.webp"
+    },
+    {
+      "id": "challenger-tensegrity",
+      "label": "Columna de tensegridad",
+      "verdict": "declined",
+      "lineage": "escultura cinética · tensegridad",
+      "palette": ["#f2f0eb", "#111111", "#e10600"],
+      "materials": ["carbono mate", "cuerda roja"],
+      "case": "Pierde identificación y claridad frente a un desk de banca/posiciones.",
+      "kept": "Anotaciones de fuerza: cada número muestra su contrafuerza.",
+      "hero": "https://impeccable.style/worlds/cards/kinetic-sculpture-automata-tensegrity-breathing-column-hero.webp"
+    },
+    {
+      "id": "challenger-cracktro",
+      "label": "Cracktro Queue",
+      "verdict": "declined",
+      "lineage": "cracktro / demoscene title screens",
+      "palette": ["#000000", "#e8e0d0", "#ffbf00"],
+      "materials": ["void negro", "polvo gris", "bitmap"],
+      "case": "Sin cajas ayuda ambición, pero hunde la claridad operativa del dinero.",
+      "kept": "Prohibición de cajas anidadas; el rango es profundidad, no borde.",
+      "hero": "https://impeccable.style/worlds/cards/operate-c-cracktro-scroller-queue-hero.webp"
+    },
+    {
+      "id": "challenger-drum",
+      "label": "Step Row",
+      "verdict": "declined",
+      "lineage": "caja de ritmos early-80s",
+      "palette": ["#2a2a2a", "#e10600", "#ff8a00", "#ffd400", "#ffffff"],
+      "materials": ["panel carbón", "teclas candy", "LED chase"],
+      "case": "Buen ‘ahora’, mal mapa para banca y evidencia meteorológica.",
+      "kept": "Pulso de ciclo que marca el instante del motor.",
+      "hero": "https://impeccable.style/worlds/cards/signals-instruments-drum-machine-step-row-hero.webp"
+    }
+  ],
+  "reroll": { "registers": ["safer", "bolder"] },
+  "buildPath": { "value": "code", "toggle": true },
+  "canon": true,
+  "canonCard": {
+    "label": "El estándar de la categoría",
+    "thesis": "Dashboard de trading limpio: cards, KPI strip, tablas — ejecutado con craft impecable.",
+    "palette": ["#ffffff", "#111827", "#2563eb"],
+    "materials": ["grid limpio", "tipografía UI neutra"],
+    "viewport": "Header + 4 KPIs + tablas de posiciones; lo que un visitante espera.",
+    "risk": "Indistinguible de cualquier bot desk por diseño.",
+    "wireframe": {
+      "cols": 12,
+      "rows": 10,
+      "regions": [
+        { "label": "nav", "x": 0, "y": 0, "w": 12, "h": 1 },
+        { "label": "KPI ×4", "x": 0, "y": 1, "w": 12, "h": 2, "accent": true },
+        { "label": "posiciones", "x": 0, "y": 3, "w": 7, "h": 4 },
+        { "label": "chart", "x": 7, "y": 3, "w": 5, "h": 4 },
+        { "label": "tabla", "x": 0, "y": 7, "w": 12, "h": 3 }
+      ]
+    },
+    "comp": ".impeccable/mocks/decision/canon.webp"
+  },
+  "steer": true
+}

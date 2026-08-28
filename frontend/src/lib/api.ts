@@ -6,6 +6,7 @@ import type {
   PaperAccount,
   PaperClosedTrade,
   PaperPosition,
+  PaperSignal,
 } from "./types";
 
 const BASE = import.meta.env.VITE_API_URL?.replace(/\/$/, "") ?? "";
@@ -69,3 +70,6 @@ export const getPaperPositions = (signal?: AbortSignal) =>
 
 export const getPaperTrades = (signal?: AbortSignal) =>
   request<PaperClosedTrade[]>("/v1/paper/trades", signal);
+
+export const getPaperSignals = (signal?: AbortSignal) =>
+  request<PaperSignal[]>("/v1/paper/signals", signal);

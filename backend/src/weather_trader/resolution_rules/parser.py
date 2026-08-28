@@ -78,6 +78,7 @@ class ResolutionRulesParser:
         re.IGNORECASE,
     )
     _icao = re.compile(r"\b([A-Z]{4})\b")
+    _site_parameter = re.compile(r"[?&]site=([A-Za-z]{4})\b")
 
     def __init__(self, allowed_source_hosts: Iterable[str] = ()) -> None:
         self._allowed_source_hosts = frozenset(
@@ -172,6 +173,13 @@ class ResolutionRulesParser:
     def _extract_station(
         self, rules: str
     ) -> tuple[str | None, str | None, StationType]:
+        # The ``site=`` query parameter is the authoritative station in NOAA
+        # timeseries rules and is not always uppercase (``?site=rcss``). Read it
+        # case-insensitively first; a bare four-letter scan cannot do the same
+        # without matching ordinary lowercase words in the prose.
+        site = self._site_parameter.search(rules)
+        if site:
+            return None, site.group(1).upper(), StationType.ICAO
         # Rules often mention the provider before the actual station, for
         # example ``NOAA ... ?site=LLBG``. Looking at only the first four-letter
         # token discarded the real ICAO code for every such market.

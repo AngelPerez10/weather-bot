@@ -41,8 +41,10 @@ async def test_noaa_provider_preserves_raw_metar_and_provider_timestamps() -> No
 
 def test_noaa_provider_chunks_and_retries_transient_failures() -> None:
     calls: list[str] = []
+    # Enough stations to span more than one chunk, so the split is exercised
+    # rather than assumed.
     station_ids = [
-        f"K{chr(65 + index)}{chr(75 + index)}{chr(80 + index)}" for index in range(10)
+        f"K{chr(65 + index // 26)}{chr(65 + index % 26)}X" for index in range(30)
     ]
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -72,7 +74,7 @@ def test_noaa_provider_chunks_and_retries_transient_failures() -> None:
 
     assert len(observations) == len(station_ids)
     assert len(calls) >= 3
-    assert all(len(ids.split(",")) <= 8 for ids in calls)
+    assert all(len(ids.split(",")) <= 24 for ids in calls)
 
 
 def test_noaa_provider_splits_persistently_failing_station_chunk() -> None:

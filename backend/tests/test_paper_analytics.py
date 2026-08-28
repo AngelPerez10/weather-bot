@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from weather_trader.paper.analytics import PaperAnalytics
@@ -72,3 +73,126 @@ def test_quick_exit_model_counts_open_timeout_once_and_persists_it() -> None:
     assert probability < Decimal("0.25")
     assert expected_seconds == Decimal("900")
     assert restored.metrics()["quick_exit_failures"] == 1
+
+
+def test_quick_exit_model_tracks_multiple_horizons_without_double_counting() -> None:
+    analytics = PaperAnalytics()
+
+    assert analytics.observe_horizon_timeouts(
+        trial_id="position-horizons",
+        city="Paris",
+        station_id="LFPB",
+        entry_price=Decimal("0.96"),
+        elapsed_seconds=Decimal("16"),
+    )
+    analytics.observe_exit(
+        trial_id="position-horizons",
+        city="Paris",
+        station_id="LFPB",
+        entry_price=Decimal("0.96"),
+        exit_price=Decimal("0.99"),
+        hold_seconds=Decimal("45"),
+    )
+
+    restored = PaperAnalytics()
+    restored.restore(analytics.snapshot())
+    estimates = restored.quick_exit_horizon_estimates(
+        city="Paris", station_id="LFPB", entry_price=Decimal("0.96")
+    )
+    metrics = restored.metrics()
+
+    assert metrics["quick_exit_5s_samples"] == 1
+    assert metrics["quick_exit_5s_successes"] == 0
+    assert metrics["quick_exit_15s_samples"] == 1
+    assert metrics["quick_exit_15s_successes"] == 0
+    assert metrics["quick_exit_60s_samples"] == 1
+    assert metrics["quick_exit_60s_successes"] == 1
+    assert metrics["quick_exit_300s_samples"] == 1
+    assert metrics["quick_exit_300s_successes"] == 1
+    assert estimates[5][0] <= estimates[15][0] <= estimates[60][0] <= estimates[300][0]
+
+
+def test_passive_book_trial_learns_99_without_a_position_and_persists() -> None:
+    analytics = PaperAnalytics()
+    started_at = datetime(2026, 8, 20, 12, tzinfo=UTC)
+
+    assert analytics.observe_passive_candidate(
+        token_id="token-passive",
+        city="Paris",
+        station_id="LFPB",
+        entry_price=Decimal("0.96"),
+        exit_bid_depth=Decimal(0),
+        minimum_exit_shares=Decimal(5),
+        observed_at=started_at,
+        context_key="w1-d1-b1-q1-s1",
+    )
+    assert analytics.observe_passive_candidate(
+        token_id="token-passive",
+        city="Paris",
+        station_id="LFPB",
+        entry_price=Decimal("0.99"),
+        exit_bid_depth=Decimal(10),
+        minimum_exit_shares=Decimal(5),
+        observed_at=started_at + timedelta(seconds=4),
+        context_key="w0-d0-b0-q0-s0",
+    )
+
+    estimates = analytics.passive_exit_horizon_estimates(
+        city="Paris",
+        station_id="LFPB",
+        entry_price=Decimal("0.96"),
+        context_key="w1-d1-b1-q1-s1",
+    )
+    assert estimates[5][1] == 1
+    assert estimates[5][0] > Decimal("0.05")
+    assert analytics.metrics()["execution_samples"] == 0
+    assert analytics.metrics()["passive_successes"] == 1
+
+    restored = PaperAnalytics()
+    restored.restore(analytics.snapshot())
+    assert restored.metrics()["passive_quick_exit_5s_samples"] == 1
+    assert restored.metrics()["passive_active_trials"] == 0
+
+
+def test_passive_observer_can_advance_without_starting_inert_trial() -> None:
+    analytics = PaperAnalytics()
+    now = datetime(2026, 8, 20, 12, tzinfo=UTC)
+
+    changed = analytics.observe_passive_candidate(
+        token_id="quiet-token",
+        city="Paris",
+        station_id="LFPB",
+        entry_price=Decimal("0.96"),
+        exit_bid_depth=Decimal(0),
+        minimum_exit_shares=Decimal(5),
+        observed_at=now,
+        context_key="w1-d0-b0-q0-s0",
+        start_new_trial=False,
+    )
+
+    assert changed is False
+    assert analytics.metrics()["passive_active_trials"] == 0
+    assert analytics.metrics()["passive_started"] == 0
+
+
+def test_legacy_unconditioned_passive_samples_are_not_restored() -> None:
+    analytics = PaperAnalytics()
+    analytics.restore(
+        {
+            "passive_exits": {
+                "global": {
+                    "quick_trials": 3185,
+                    "quick_reached_99": 0,
+                    "horizon_trials": {"5": 3185},
+                    "horizon_reached_99": {"5": 0},
+                }
+            },
+            "passive_started": 3185,
+            "passive_expired": 1475,
+        }
+    )
+
+    metrics = analytics.metrics()
+    assert metrics["passive_started"] == 0
+    assert metrics["passive_expired"] == 0
+    assert metrics["passive_quick_exit_5s_samples"] == 0

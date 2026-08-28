@@ -58,6 +58,25 @@ def test_noaa_provider_name_does_not_hide_station_query_parameter() -> None:
     assert spec.trade_allowed is True
 
 
+def test_lowercase_site_parameter_still_identifies_the_station() -> None:
+    rules = """This market will resolve to the temperature range that contains the lowest
+    temperature recorded by NOAA at the Taipei Songshan Airport Station in degrees Celsius
+    on 24 Aug '26, available here: https://www.weather.gov/wrh/timeseries?site=rcss
+    The resolution source for this market measures temperatures to whole degrees Celsius."""
+
+    spec = ResolutionRulesParser().parse(
+        market_id="taipei-low",
+        question="Will the lowest temperature in Taipei be 22°C on August 24?",
+        rules=rules,
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=rcss",
+        primary_source_accessible=True,
+    )
+
+    assert spec.station_id == "RCSS"
+    assert spec.station_type is StationType.ICAO
+    assert "station_id_unknown" not in spec.ambiguities
+
+
 def test_parenthesized_city_and_new_independent_city_timezones_are_supported() -> None:
     cases = (
         ("Seoul (Incheon)", "RKSI", "Asia/Seoul"),

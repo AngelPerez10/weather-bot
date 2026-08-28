@@ -12,6 +12,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    volumes:
+      - ./data:/var/lib/weather-trader
     security_opt:
       - no-new-privileges:true
 

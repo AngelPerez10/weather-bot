@@ -62,6 +62,32 @@ export interface ResolutionSpec {
   rules_hash: string;
 }
 
+/**
+ * One evaluated candidate. This is where the desk's live weather reading and
+ * executable quote live — /v1/markets carries only the contract and its rules.
+ */
+export interface PaperSignal {
+  signal_id: string;
+  market_id: string;
+  token_id: string;
+  title: string;
+  city: string;
+  target_date: string;
+  outcome: "Yes" | "No";
+  generated_at: string;
+  model_probability: string | number;
+  ask_price: string | number;
+  net_edge: string | number;
+  expected_value: string | number;
+  observed_extreme: string | number;
+  observed_unit: string;
+  station_id: string;
+  allowed: boolean;
+  reasons: string[];
+  first_mover_observation: boolean;
+  rapid_exit_tier: "not_ready" | "bootstrap" | "confirmed" | "first_mover";
+}
+
 export interface ShadowProposal {
   proposal_id: string;
   market_id: string;

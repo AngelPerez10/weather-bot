@@ -8,7 +8,6 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from html import escape
-from math import ceil
 from time import perf_counter
 from zoneinfo import ZoneInfo
 
@@ -66,6 +65,7 @@ from weather_trader.weather import (
     EnsembleForecastRequest,
     OpenMeteoEnsembleProvider,
     PrimaryDailyExtrema,
+    TgftpObservationProvider,
     WeatherCompanyObservationProvider,
     WeatherProviderError,
     WeatherUndergroundDailyProvider,
@@ -135,6 +135,10 @@ class _PaperPersistenceBatch:
     fills: tuple[dict[str, object], ...]
 
 
+def _average(samples: list[float]) -> float | None:
+    return round(sum(samples) / len(samples), 3) if samples else None
+
+
 class DiscoveryRuntime:
     """Keeps the read model and PostgreSQL audit store synchronized with Gamma."""
 
@@ -172,14 +176,25 @@ class DiscoveryRuntime:
             if settings.checkwx_api_key is not None
             else None
         )
-        self._fast_weather = (
-            CheckWxObservationProvider(
+        # tgftp measured ahead of both AWC and CheckWX on the same reports and
+        # is unmetered, so it owns the fast lane unless explicitly disabled.
+        # CheckWX stays as the fallback for deployments without it.
+        if settings.tgftp_enabled:
+            self._fast_weather: (
+                TgftpObservationProvider | CheckWxObservationProvider | None
+            ) = TgftpObservationProvider(
+                base_url=str(settings.tgftp_base_url),
+                station_limit=settings.tgftp_station_count,
+            )
+        elif checkwx_api_key:
+            self._fast_weather = CheckWxObservationProvider(
                 checkwx_api_key,
                 base_url=str(settings.checkwx_base_url),
+                station_limit=settings.paper_fast_weather_station_count,
+                daily_request_budget=settings.checkwx_daily_request_budget,
             )
-            if checkwx_api_key
-            else None
-        )
+        else:
+            self._fast_weather = None
         twc_api_key = (
             settings.twc_api_key.get_secret_value()
             if settings.twc_api_key is not None
@@ -272,6 +287,18 @@ class DiscoveryRuntime:
         # becoming contractual evidence.
         self._twc_weather_cache: dict[str, Observation] = {}
         self._primary_extrema_cache: dict[tuple[str, date], StationExtrema] = {}
+        # Stopwatches for the contractual confirmation path, which measured ~14
+        # minutes behind the observation and is what actually gates entry.
+        # Separating them tells apart a late trigger, a slow fetch, and a
+        # contractual page that is simply published behind - only the first two
+        # are ours to fix.
+        self._primary_source_marked_at: dict[str, datetime] = {}
+        self._primary_source_trigger_delays: list[float] = []
+        self._primary_source_fetch_ms: list[float] = []
+        self._primary_source_page_lags: list[float] = []
+        # Station -> last poll that returned any report for it. Bounded by the
+        # station count, so it needs no pruning.
+        self._weather_confirmed_at: dict[str, datetime] = {}
         self._primary_source_full_refreshed_at: datetime | None = None
         self._primary_source_last_station_refresh: dict[str, datetime] = {}
         self._primary_source_retry_until: dict[str, datetime] = {}
@@ -292,6 +319,9 @@ class DiscoveryRuntime:
         # temperature strikes at once. Wake the paper cycle immediately rather
         # than waiting for the periodic safety scan.
         self._paper_cycle_wakeup = asyncio.Event()
+        self._paper_hot_weather_wakeup = asyncio.Event()
+        self._paper_promoted_station_until: dict[str, datetime] = {}
+        self._paper_actionable_station_promotions = 0
         self._paper_checkpoint = PaperCheckpointStore(settings.paper_checkpoint_path)
         self._paper_checkpoint_lock = asyncio.Lock()
         self._paper_persistence_queue: asyncio.Queue[_PaperPersistenceBatch] = asyncio.Queue(
@@ -523,12 +553,19 @@ class DiscoveryRuntime:
                     async with self._paper_data_lock:
                         now = datetime.now(UTC)
                         if self._fast_weather is not None:
-                            station_count = len(self._active_observation_station_ids(now))
-                            request_batches = max(1, ceil(station_count / 25))
+                            station_count = min(
+                                len(self._active_observation_station_ids(now)),
+                                self._fast_weather.station_limit,
+                            )
+                            # Only a metered provider needs its calls spread
+                            # across the day; an unmetered one runs at the floor.
+                            budget = self._fast_weather.daily_request_budget
                             budget_interval = (
                                 86_400
-                                * request_batches
-                                / self._settings.checkwx_daily_request_budget
+                                * self._fast_weather.requests_per_refresh(station_count)
+                                / budget
+                                if budget
+                                else 0.0
                             )
                             fast_interval = max(
                                 self._settings.paper_fast_weather_refresh_seconds,
@@ -610,7 +647,15 @@ class DiscoveryRuntime:
                     "Priority METAR loop unavailable; full NOAA refresh remains active: %s",
                     type(exc).__name__,
                 )
-            await asyncio.sleep(self._settings.paper_hot_weather_refresh_seconds)
+            try:
+                await asyncio.wait_for(
+                    self._paper_hot_weather_wakeup.wait(),
+                    timeout=self._settings.paper_hot_weather_refresh_seconds,
+                )
+            except TimeoutError:
+                pass
+            finally:
+                self._paper_hot_weather_wakeup.clear()
 
     async def _run_twc_weather(self) -> None:
         """Poll TWC independently so comparison traffic cannot block trading."""
@@ -790,6 +835,7 @@ class DiscoveryRuntime:
                     )
                     self._paper_last_market_update_at = reaction_at
                     self._paper_market_update_count += 1
+                    self._promote_actionable_stations(candidates, reaction_at)
                     changed, signals = self._paper.market_update(
                         candidates,
                         books,
@@ -959,7 +1005,17 @@ class DiscoveryRuntime:
             if no_book is not None and yes_book is not None:
                 merge_complementary_liquidity(no_book, yes_book)
         candidates: list[PaperCandidate] = []
+        # Grouping observations by source scans the whole weather cache, so do
+        # it once per market rather than once per outcome and contractual look-up.
+        secondary_by_station: dict[tuple[str, date], tuple[StationExtrema, ...]] = {}
         for market, spec, represented, extrema, no_token_id, yes_token_id in prepared:
+            station_key = ((spec.station_id or "").upper(), spec.local_date)
+            if station_key not in secondary_by_station:
+                secondary_by_station[station_key] = self._secondary_extrema_by_source(
+                    station_key[0], spec.timezone or "UTC", spec.local_date
+                )
+            secondary = secondary_by_station[station_key]
+            contractual = self._contractual_extrema(spec, secondary)
             if no_token_id in books:
                 no_book = books[no_token_id]
                 candidates.append(
@@ -970,17 +1026,9 @@ class DiscoveryRuntime:
                         extrema=extrema,
                         token_id=no_token_id,
                         book=no_book,
-                        forecast=self._forecast_cache.get(
-                            ((spec.station_id or "").upper(), spec.local_date)
-                        ),
-                        primary_extrema=self._primary_extrema_cache.get(
-                            ((spec.station_id or "").upper(), spec.local_date)
-                        ),
-                        secondary_extrema=self._secondary_extrema_by_source(
-                            (spec.station_id or "").upper(),
-                            spec.timezone or "UTC",
-                            spec.local_date,
-                        ),
+                        forecast=self._forecast_cache.get(station_key),
+                        primary_extrema=contractual,
+                        secondary_extrema=secondary,
                         outcome="No",
                         tick_size=no_book.tick_size,
                         min_order_size=no_book.min_order_size,
@@ -996,17 +1044,9 @@ class DiscoveryRuntime:
                         extrema=extrema,
                         token_id=yes_token_id,
                         book=yes_book,
-                        forecast=self._forecast_cache.get(
-                            ((spec.station_id or "").upper(), spec.local_date)
-                        ),
-                        primary_extrema=self._primary_extrema_cache.get(
-                            ((spec.station_id or "").upper(), spec.local_date)
-                        ),
-                        secondary_extrema=self._secondary_extrema_by_source(
-                            (spec.station_id or "").upper(),
-                            spec.timezone or "UTC",
-                            spec.local_date,
-                        ),
+                        forecast=self._forecast_cache.get(station_key),
+                        primary_extrema=contractual,
+                        secondary_extrema=secondary,
                         outcome="Yes",
                         tick_size=yes_book.tick_size,
                         min_order_size=yes_book.min_order_size,
@@ -1322,7 +1362,10 @@ class DiscoveryRuntime:
     async def _refresh_fast_weather(self, now: datetime) -> None:
         if self._fast_weather is None:
             return
-        station_ids = self._active_observation_station_ids(now)
+        station_ids = self._priority_observation_station_ids(
+            now,
+            limit=self._fast_weather.station_limit,
+        )
         self._paper_fast_weather_station_count = len(station_ids)
         try:
             observations = await self._fast_weather.latest_observations_for_stations(station_ids)
@@ -1344,6 +1387,28 @@ class DiscoveryRuntime:
         finally:
             self._fast_weather_refreshed_at = now
 
+    async def _hot_weather_observations(
+        self, station_ids: list[str]
+    ) -> list[Observation]:
+        """Latest priority reports from the fastest source configured.
+
+        tgftp measured 21-87s ahead of the AWC API on the same reports, so the
+        most latency-critical loop in the bot reads it first. AWC stays as the
+        fallback, so a fast-lane outage costs this loop latency rather than
+        stopping it, and deployments without a fast lane keep today's behaviour.
+        """
+
+        if self._fast_weather is not None:
+            try:
+                return await self._fast_weather.latest_observations_for_stations(
+                    station_ids
+                )
+            except WeatherProviderError as exc:
+                logger.warning(
+                    "Priority METAR refresh degraded to AWC: %s", type(exc).__name__
+                )
+        return await self._weather.observations_for_stations(station_ids, hours=2)
+
     async def _refresh_hot_weather(self, now: datetime) -> None:
         """Poll only the highest-priority official stations on the fast loop."""
 
@@ -1353,9 +1418,7 @@ class DiscoveryRuntime:
             self._hot_weather_refreshed_at = now
             return
         try:
-            observations = await self._weather.observations_for_stations(
-                station_ids, hours=2
-            )
+            observations = await self._hot_weather_observations(station_ids)
         except WeatherProviderError as exc:
             self._paper_hot_weather_refresh_error = type(exc).__name__
             logger.warning("Priority METAR refresh unavailable: %s", type(exc).__name__)
@@ -1428,6 +1491,14 @@ class DiscoveryRuntime:
             specs.setdefault(key, spec)
         return specs
 
+    @staticmethod
+    def _record_primary_sample(samples: list[float], value: float) -> None:
+        """Keep a bounded, recent window so the averages track current health."""
+
+        samples.append(value)
+        if len(samples) > 200:
+            del samples[:-200]
+
     async def _refresh_primary_sources(
         self, now: datetime, *, station_ids: set[str] | None
     ) -> None:
@@ -1449,11 +1520,15 @@ class DiscoveryRuntime:
             assert spec.resolution_source is not None
             assert spec.timezone is not None
             async with semaphore:
+                started = perf_counter()
                 extrema = await self._primary_weather.daily_extrema(
                     source_url=spec.resolution_source,
                     station_id=key[0],
                     timezone=spec.timezone,
                     local_date=key[1],
+                )
+                self._record_primary_sample(
+                    self._primary_source_fetch_ms, (perf_counter() - started) * 1000
                 )
             return key, extrema
 
@@ -1473,6 +1548,19 @@ class DiscoveryRuntime:
                 )
                 continue
             _, primary = result
+            marked_at = self._primary_source_marked_at.pop(station_id, None)
+            if marked_at is not None:
+                self._record_primary_sample(
+                    self._primary_source_trigger_delays,
+                    (now - marked_at).total_seconds(),
+                )
+            # How stale the contractual page's own newest row is at fetch time.
+            # A large value here is the provider publishing late, which no
+            # change on this side can recover.
+            self._record_primary_sample(
+                self._primary_source_page_lags,
+                (primary.fetched_at - primary.latest_observed_at).total_seconds(),
+            )
             converted = StationExtrema(
                 station_id=station_id,
                 local_date=local_date,
@@ -1540,6 +1628,20 @@ class DiscoveryRuntime:
         """Rank a bounded hot set by executable price and city-local timing."""
 
         maximum = limit or self._settings.paper_hot_weather_station_count
+        promoted_until = {
+            station_id: expires_at
+            for station_id, expires_at in getattr(
+                self, "_paper_promoted_station_until", {}
+            ).items()
+            if expires_at > now
+        }
+        self._paper_promoted_station_until = promoted_until
+        selected = [
+            station_id
+            for station_id, _ in sorted(
+                promoted_until.items(), key=lambda item: item[1], reverse=True
+            )[:maximum]
+        ]
         scores: dict[str, tuple[int, Decimal, Decimal]] = {}
         for candidate in self._paper_candidates.values():
             station_id = (candidate.spec.station_id or "").upper()
@@ -1563,15 +1665,56 @@ class DiscoveryRuntime:
             if previous is None or score > previous:
                 scores[station_id] = score
         if not scores:
-            return self._active_observation_station_ids(now)[
-                :maximum
-            ]
-        return [
+            fallback = self._active_observation_station_ids(now)
+            return (selected + [item for item in fallback if item not in selected])[:maximum]
+        ranked = [
             station_id
             for station_id, _ in sorted(
                 scores.items(), key=lambda item: item[1], reverse=True
-            )[:maximum]
+            )
+            if station_id not in selected
         ]
+        return (selected + ranked)[:maximum]
+
+    def _promote_actionable_stations(
+        self, candidates: list[PaperCandidate], now: datetime
+    ) -> None:
+        """Move newly actionable books into the low-latency weather lane."""
+
+        promoted_until = getattr(self, "_paper_promoted_station_until", {})
+        promotion_deadline = now + timedelta(
+            seconds=self._settings.paper_actionable_station_promotion_seconds
+        )
+        newly_promoted = False
+        for candidate in candidates:
+            station_id = (candidate.spec.station_id or "").upper()
+            ask = candidate.book.best_ask
+            spread = candidate.book.spread
+            if (
+                not station_id
+                or not self._is_market_local_today(candidate.spec, now)
+                or not candidate.book.synchronized
+                or ask is None
+                or ask < self._settings.paper_reference_entry_floor
+                or ask > self._settings.paper_max_entry_price
+                or spread is None
+                or spread > self._settings.paper_max_entry_spread
+            ):
+                continue
+            previous_deadline = promoted_until.get(station_id)
+            if previous_deadline is None or previous_deadline <= now:
+                newly_promoted = True
+                self._paper_actionable_station_promotions = (
+                    getattr(self, "_paper_actionable_station_promotions", 0) + 1
+                )
+            promoted_until[station_id] = max(
+                previous_deadline or promotion_deadline,
+                promotion_deadline,
+            )
+        self._paper_promoted_station_until = promoted_until
+        wakeup = getattr(self, "_paper_hot_weather_wakeup", None)
+        if newly_promoted and wakeup is not None:
+            wakeup.set()
 
     def _ingest_weather_observations(
         self, observations: Sequence[Observation], now: datetime
@@ -1580,6 +1723,10 @@ class DiscoveryRuntime:
         changed_station_ids: set[str] = set()
         for observation in observations:
             key = (observation.station_id.upper(), observation.observed_at)
+            # A repeat of the same report still proves the feed answered just
+            # now. Recorded before the equivalence check below, which keeps the
+            # first-arrival timestamp intact for first-mover measurement.
+            self._weather_confirmed_at[observation.station_id.upper()] = now
             previous = self._weather_cache.get(key)
             # Preserve the first arrival of an identical report. Alternating
             # CheckWX and NOAA copies must not fabricate a new observation
@@ -1614,8 +1761,13 @@ class DiscoveryRuntime:
             and getattr(self, "_primary_source_full_refreshed_at", None) is not None
         ):
             retry_until = now + timedelta(seconds=self._settings.paper_primary_source_retry_seconds)
+            marked_at = getattr(self, "_primary_source_marked_at", None)
             for station_id in changed_station_ids:
                 self._primary_source_retry_until[station_id] = retry_until
+                # First mark wins: re-marking on a later report would hide how
+                # long the original one waited for its confirmation.
+                if marked_at is not None:
+                    marked_at.setdefault(station_id, now)
         return weather_changed, changed_station_ids
 
     async def _refresh_forecasts(self, now: datetime) -> None:
@@ -1672,8 +1824,8 @@ class DiscoveryRuntime:
         # paid re-downloads of the valid locations in its batch.
         forecasts = await self._forecast.forecast_extremes_resilient(
             requests,
-            batch_size=5,
-            max_concurrency=2,
+            batch_size=self._settings.paper_forecast_batch_size,
+            max_concurrency=self._settings.paper_forecast_max_concurrency,
         )
         refreshed_forecasts = {
             (forecast.station_id.upper(), forecast.local_date): forecast
@@ -1766,6 +1918,34 @@ class DiscoveryRuntime:
             latest_source=latest.source,
         )
 
+    def _contractual_extrema(
+        self, spec: ResolutionSpec, secondary: tuple[StationExtrema, ...]
+    ) -> StationExtrema | None:
+        """Resolve the contractual observation named by this market's own rules.
+
+        Weather Underground governs only the markets whose rules point at its
+        Daily Observations table. NOAA timeseries markets are governed by the
+        NOAA station feed, so demanding a Wunderground row for them withheld
+        confirmation that the contract never asked for.
+        """
+
+        station_id = (spec.station_id or "").upper()
+        if not station_id or spec.local_date is None:
+            return None
+        source = (spec.resolution_source or "").casefold()
+        if "wunderground.com/history/daily/" in source:
+            return self._primary_extrema_cache.get((station_id, spec.local_date))
+        if "weather.gov/wrh/timeseries" not in source:
+            return None
+        return next(
+            (
+                extrema
+                for extrema in secondary
+                if extrema.latest_source == self._weather.name
+            ),
+            None,
+        )
+
     def _secondary_extrema_by_source(
         self, station_id: str, timezone: str, target_date: date
     ) -> tuple[StationExtrema, ...]:
@@ -1798,6 +1978,7 @@ class DiscoveryRuntime:
                     latest_observed_at=latest.observed_at,
                     latest_provider_received_at=latest.provider_received_at,
                     latest_source=source,
+                    latest_confirmed_at=self._weather_confirmed_at.get(normalized_station),
                 )
             )
 
@@ -2791,26 +2972,31 @@ class DiscoveryRuntime:
         weather_source_counts = Counter(
             observation.source for observation in self._weather_cache.values()
         )
+        # Follow whichever provider actually holds the fast lane; naming one
+        # source here silently blanked these metrics when the lane changed.
+        fast_weather_source = (
+            self._fast_weather.name if self._fast_weather is not None else None
+        )
         fast_weather_lags = [
             max(
                 0.0,
                 (observation.received_at - observation.observed_at).total_seconds(),
             )
             for observation in self._weather_cache.values()
-            if observation.source == "checkwx_metar"
+            if observation.source == fast_weather_source
         ]
-        latest_checkwx_by_station: dict[str, Observation] = {}
+        latest_fast_by_station: dict[str, Observation] = {}
         for observation in self._weather_cache.values():
-            if observation.source != "checkwx_metar":
+            if observation.source != fast_weather_source:
                 continue
             station_id = observation.station_id.upper()
-            previous = latest_checkwx_by_station.get(station_id)
+            previous = latest_fast_by_station.get(station_id)
             if previous is None or observation.observed_at > previous.observed_at:
-                latest_checkwx_by_station[station_id] = observation
-        twc_checkwx_pairs = [
-            (twc, latest_checkwx_by_station[station_id])
+                latest_fast_by_station[station_id] = observation
+        twc_fast_pairs = [
+            (twc, latest_fast_by_station[station_id])
             for station_id, twc in self._twc_weather_cache.items()
-            if station_id in latest_checkwx_by_station
+            if station_id in latest_fast_by_station
         ]
         twc_lags = [
             max(0.0, (observation.received_at - observation.observed_at).total_seconds())
@@ -2853,6 +3039,16 @@ class DiscoveryRuntime:
             "paper_recent_first_mover_two_source_count": sum(
                 signal.first_mover_tier == "two_source" for signal in recent_signals
             ),
+            "paper_recent_rapid_exit_bootstrap_count": sum(
+                signal.rapid_exit_tier == "bootstrap" for signal in recent_signals
+            ),
+            "paper_recent_passive_burst_ready_count": sum(
+                signal.passive_burst_ready for signal in recent_signals
+            ),
+            "paper_recent_rapid_exit_confirmed_count": sum(
+                signal.rapid_exit_tier in {"confirmed", "first_mover"}
+                for signal in recent_signals
+            ),
             "paper_recent_closed_trade_count": len(recent_trades),
             "paper_recent_average_hold_seconds": average_hold_seconds,
             "paper_recent_median_hold_seconds": median_hold_seconds,
@@ -2874,6 +3070,68 @@ class DiscoveryRuntime:
             "paper_quick_exit_samples": analytics_metrics["quick_exit_samples"],
             "paper_quick_exit_successes": analytics_metrics["quick_exit_successes"],
             "paper_quick_exit_failures": analytics_metrics["quick_exit_failures"],
+            "paper_passive_burst_active_trials": analytics_metrics[
+                "passive_active_trials"
+            ],
+            "paper_passive_burst_trials_started": analytics_metrics[
+                "passive_started"
+            ],
+            "paper_passive_burst_successes": analytics_metrics[
+                "passive_successes"
+            ],
+            "paper_passive_burst_expired": analytics_metrics["passive_expired"],
+            "paper_passive_quick_exit_samples": analytics_metrics[
+                "passive_quick_exit_samples"
+            ],
+            "paper_passive_quick_exit_successes": analytics_metrics[
+                "passive_quick_exit_successes"
+            ],
+            "paper_quick_exit_5s_samples": analytics_metrics["quick_exit_5s_samples"],
+            "paper_quick_exit_5s_successes": analytics_metrics[
+                "quick_exit_5s_successes"
+            ],
+            "paper_quick_exit_15s_samples": analytics_metrics[
+                "quick_exit_15s_samples"
+            ],
+            "paper_quick_exit_15s_successes": analytics_metrics[
+                "quick_exit_15s_successes"
+            ],
+            "paper_quick_exit_60s_samples": analytics_metrics[
+                "quick_exit_60s_samples"
+            ],
+            "paper_quick_exit_60s_successes": analytics_metrics[
+                "quick_exit_60s_successes"
+            ],
+            "paper_quick_exit_300s_samples": analytics_metrics[
+                "quick_exit_300s_samples"
+            ],
+            "paper_quick_exit_300s_successes": analytics_metrics[
+                "quick_exit_300s_successes"
+            ],
+            "paper_passive_quick_exit_5s_samples": analytics_metrics[
+                "passive_quick_exit_5s_samples"
+            ],
+            "paper_passive_quick_exit_5s_successes": analytics_metrics[
+                "passive_quick_exit_5s_successes"
+            ],
+            "paper_passive_quick_exit_15s_samples": analytics_metrics[
+                "passive_quick_exit_15s_samples"
+            ],
+            "paper_passive_quick_exit_15s_successes": analytics_metrics[
+                "passive_quick_exit_15s_successes"
+            ],
+            "paper_passive_quick_exit_60s_samples": analytics_metrics[
+                "passive_quick_exit_60s_samples"
+            ],
+            "paper_passive_quick_exit_60s_successes": analytics_metrics[
+                "passive_quick_exit_60s_successes"
+            ],
+            "paper_passive_quick_exit_300s_samples": analytics_metrics[
+                "passive_quick_exit_300s_samples"
+            ],
+            "paper_passive_quick_exit_300s_successes": analytics_metrics[
+                "passive_quick_exit_300s_successes"
+            ],
             "paper_resolution_last_checked_at": (
                 self._paper_resolution_last_checked_at.isoformat()
                 if self._paper_resolution_last_checked_at
@@ -2962,6 +3220,16 @@ class DiscoveryRuntime:
             "paper_hot_weather_station_ids": ",".join(
                 self._priority_observation_station_ids(datetime.now(UTC))
             ),
+            "paper_actionable_station_promotions": (
+                self._paper_actionable_station_promotions
+            ),
+            "paper_promoted_station_ids": ",".join(
+                sorted(
+                    station_id
+                    for station_id, expires_at in self._paper_promoted_station_until.items()
+                    if expires_at > datetime.now(UTC)
+                )
+            ),
             "paper_first_mover_secondary_enabled": int(
                 self._settings.paper_first_mover_secondary_enabled
             ),
@@ -2980,6 +3248,31 @@ class DiscoveryRuntime:
                 self._settings.paper_require_primary_source_confirmation
             ),
             "paper_primary_source_refresh_error": (self._paper_primary_source_refresh_error),
+            # Stopwatches on the contractual confirmation path, which measured
+            # ~14 minutes behind the observation and is what actually gates
+            # entry. trigger = how long a new report waits before its
+            # confirmation is fetched; fetch = how long that request takes;
+            # page_lag = how old the contractual page's own newest row already
+            # is when it answers. Only the first two are ours to fix.
+            "paper_primary_source_trigger_delay_seconds": _average(
+                self._primary_source_trigger_delays
+            ),
+            "paper_primary_source_trigger_delay_max_seconds": (
+                max(self._primary_source_trigger_delays, default=None)
+            ),
+            "paper_primary_source_fetch_ms": _average(self._primary_source_fetch_ms),
+            "paper_primary_source_fetch_max_ms": (
+                max(self._primary_source_fetch_ms, default=None)
+            ),
+            "paper_primary_source_page_lag_seconds": _average(
+                self._primary_source_page_lags
+            ),
+            "paper_primary_source_page_lag_max_seconds": (
+                max(self._primary_source_page_lags, default=None)
+            ),
+            "paper_primary_source_pending_confirmations": len(
+                self._primary_source_marked_at
+            ),
             "paper_primary_source_last_success_at": (
                 self._paper_primary_source_last_success_at.isoformat()
                 if self._paper_primary_source_last_success_at
@@ -3012,8 +3305,13 @@ class DiscoveryRuntime:
             "paper_weather_source_counts": ",".join(
                 f"{source}:{count}" for source, count in weather_source_counts.most_common()
             ),
+            "paper_fast_weather_source": (
+                self._fast_weather.name if self._fast_weather is not None else None
+            ),
             "paper_fast_weather_daily_request_budget": (
-                self._settings.checkwx_daily_request_budget
+                self._fast_weather.daily_request_budget
+                if self._fast_weather is not None
+                else None
             ),
             "paper_twc_weather_enabled": int(self._twc_weather is not None),
             "paper_twc_weather_refresh_error": self._paper_twc_weather_refresh_error,
@@ -3040,10 +3338,10 @@ class DiscoveryRuntime:
             "paper_twc_average_observation_lag_seconds": (
                 sum(twc_lags) / len(twc_lags) if twc_lags else None
             ),
-            "paper_twc_checkwx_compared_station_count": len(twc_checkwx_pairs),
-            "paper_twc_checkwx_temperature_match_count": sum(
-                int(twc.temperature_celsius == checkwx.temperature_celsius)
-                for twc, checkwx in twc_checkwx_pairs
+            "paper_twc_fast_compared_station_count": len(twc_fast_pairs),
+            "paper_twc_fast_temperature_match_count": sum(
+                int(twc.temperature_celsius == fast.temperature_celsius)
+                for twc, fast in twc_fast_pairs
             ),
             "paper_weather_bootstrap_station_count": (self._paper_weather_bootstrap_station_count),
             "paper_weather_incremental_station_count": (

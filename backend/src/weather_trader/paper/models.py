@@ -33,6 +33,21 @@ class PaperSignal(BaseModel):
     calibration_samples: int = 0
     quick_exit_probability: Decimal = Decimal("0.5")
     quick_exit_expected_seconds: Decimal = Decimal("300")
+    quick_exit_sample_count: int = 0
+    quick_exit_probability_5s: Decimal = Decimal("0.05")
+    quick_exit_probability_15s: Decimal = Decimal("0.10")
+    quick_exit_probability_60s: Decimal = Decimal("0.20")
+    quick_exit_probability_300s: Decimal = Decimal("0.35")
+    rapid_exit_tier: Literal["not_ready", "bootstrap", "confirmed", "first_mover"] = (
+        "not_ready"
+    )
+    passive_burst_context: str = "w0-d0-b0-q0-s0"
+    passive_burst_samples: int = 0
+    passive_burst_ready: bool = False
+    burst_ask_discount: Decimal = Decimal(0)
+    burst_buy_acceleration: Decimal = Decimal(0)
+    burst_exit_queue_reduction: Decimal = Decimal(0)
+    burst_sibling_moves: int = 0
     recent_buy_flow_shares: Decimal = Decimal(0)
     visible_exit_queue_shares: Decimal = Decimal(0)
     projected_exit_seconds: Decimal = Decimal("900")

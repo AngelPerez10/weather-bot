@@ -1,0 +1,246 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap">
+  <style>
+    body { margin: 0; }
+    a { color: #6db3e8; text-decoration: none; }
+    a:hover { color: #4ad69a; }
+
+    .deskm {
+      --ink: #e8f1fa;
+      --muted: #93a9bd;
+      --panel: rgba(17, 26, 43, 0.92);
+      --line: rgba(255, 255, 255, 0.12);
+      --hair: rgba(255, 255, 255, 0.08);
+      --cold: #6db3e8;
+      --warm: #f0a06a;
+      --edge: #4ad69a;
+      --shadow: 3px 3px 0 rgba(0, 0, 0, 0.65);
+      --sky-top: #060914;
+      --sky-mid: #0e1628;
+      --sky-bot: #15233a;
+    }
+    .deskm.is-day {
+      --ink: #14324a;
+      --muted: #5a7388;
+      --panel: rgba(244, 249, 252, 0.9);
+      --line: rgba(20, 50, 74, 0.2);
+      --hair: rgba(20, 50, 74, 0.08);
+      --cold: #2f6f9f;
+      --warm: #d66a2e;
+      --edge: #1f8a5a;
+      --shadow: 3px 3px 0 rgba(20, 50, 74, 0.18);
+      --sky-top: #cfe6f7;
+      --sky-mid: #9ec9e8;
+      --sky-bot: #7eb0d6;
+    }
+
+    .pixel { font-family: "Press Start 2P", "VT323", monospace; font-weight: 400; }
+    .panel {
+      background: var(--panel);
+      border: 2px solid var(--line);
+      box-shadow: var(--shadow);
+    }
+    .tapbtn { cursor: pointer; transition: background-color 120ms steps(2,end); }
+    .tapbtn:hover { background: rgba(109, 179, 232, 0.16); }
+
+    @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes twinkle { 0%,100% { opacity: .25; transform: scale(.85); } 50% { opacity: 1; transform: scale(1.15); } }
+    @keyframes livedot { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+    @keyframes scan { from { transform: translateY(-40%); } to { transform: translateY(140%); } }
+    @keyframes floaty { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
+
+    .reveal { animation: rise .5s steps(6, end) both; }
+    .star { animation: twinkle 2.8s ease-in-out infinite; }
+    .live { animation: livedot 1.8s steps(2, end) infinite; }
+    .scanbar { animation: scan 7s linear infinite; }
+    .float { animation: floaty 6s ease-in-out infinite; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .reveal, .star, .live, .scanbar, .float { animation: none !important; }
+    }
+  </style>
+</helmet>
+
+<div class="deskm {{themeClass}}" style="position: relative; width: 390px; min-height: 844px; color: var(--ink); font-family: 'VT323', 'Courier New', monospace; font-size: 19px; line-height: 1.4; overflow: hidden; background-image: linear-gradient(180deg, var(--sky-top) 0%, var(--sky-mid) 52%, var(--sky-bot) 100%);">
+
+  <div style="position: absolute; inset: 0; overflow: hidden; pointer-events: none;">
+    <sc-if value="{{isNight}}" hint-placeholder-val="{{ true }}">
+      <div>
+        <div style="position: absolute; left: -30%; top: 0; height: 40%; width: 90%; border-radius: 9999px; background: radial-gradient(ellipse at center, rgba(80,140,255,0.4) 0%, rgba(40,90,180,0.16) 42%, transparent 70%);"></div>
+        <div class="float" style="position: absolute; right: -20px; top: -20px;">
+          <div style="height: 150px; width: 150px; filter: blur(16px); background: radial-gradient(circle, rgba(244,247,255,0.8) 0%, rgba(210,224,245,0.35) 32%, rgba(180,205,235,0) 72%);"></div>
+        </div>
+        <sc-for list="{{stars}}" as="s" hint-placeholder-count="10">
+          <span class="star" style="{{s.style}}"></span>
+        </sc-for>
+      </div>
+    </sc-if>
+    <sc-if value="{{isDay}}" hint-placeholder-val="{{ false }}">
+      <div class="float" style="position: absolute; right: -20px; top: -20px;">
+        <div style="height: 150px; width: 150px; filter: blur(16px); background: radial-gradient(circle, rgba(255,247,214,0.9) 0%, rgba(255,210,122,0.4) 32%, rgba(255,200,100,0) 72%);"></div>
+      </div>
+    </sc-if>
+  </div>
+
+  <div style="position: absolute; inset: 0; pointer-events: none; z-index: 40; opacity: .45; background-image: repeating-linear-gradient(180deg, rgba(0,0,0,0.16) 0px, rgba(0,0,0,0.16) 1px, transparent 1px, transparent 3px);"></div>
+  <div style="position: absolute; inset: 0; pointer-events: none; z-index: 41; overflow: hidden;">
+    <div class="scanbar" style="position: absolute; left: 0; width: 100%; height: 90px; background: linear-gradient(180deg, transparent 0%, rgba(255,255,255,0.05) 50%, transparent 100%);"></div>
+  </div>
+
+  <div style="position: relative; z-index: 10; display: flex; flex-direction: column; gap: 14px; padding: 20px 16px 24px 16px;">
+
+    <div class="reveal" style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; border-bottom: 2px solid var(--line); padding-bottom: 16px;">
+      <div style="min-width: 0;">
+        <div class="pixel" style="font-size: 8px; letter-spacing: .1em; text-transform: uppercase; color: var(--cold); margin-bottom: 10px;">Paper / shadow</div>
+        <div class="pixel" style="font-size: 24px; line-height: 1.1; color: var(--edge); text-shadow: 3px 3px 0 rgba(0,0,0,0.35);">WEATHER</div>
+        <div style="display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 19px;">
+          <span class="live" style="display: inline-block; width: 8px; height: 8px; background: var(--edge);"></span>
+          Activo · {{clock}}
+        </div>
+      </div>
+      <div class="tapbtn" onClick="{{toggleTheme}}" style="display: flex; align-items: center; gap: 7px; padding: 12px; border: 2px solid var(--line); color: var(--cold); min-width: 44px; min-height: 44px;">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"><path d="{{skyIcon}}"></path></svg>
+        <span class="pixel" style="font-size: 8px; letter-spacing: .08em; text-transform: uppercase;">{{skyLabel}}</span>
+      </div>
+    </div>
+
+    <div class="panel reveal" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); animation-delay: 80ms;">
+      <sc-for list="{{cells}}" as="c" hint-placeholder-count="4">
+        <div style="{{c.cellStyle}}">
+          <div class="pixel" style="font-size: 8px; letter-spacing: .09em; text-transform: uppercase; color: var(--muted); margin-bottom: 10px;">{{c.label}}</div>
+          <div style="{{c.valueStyle}}">{{c.value}}</div>
+        </div>
+      </sc-for>
+    </div>
+
+    <div class="panel reveal" style="animation-delay: 160ms;">
+      <div style="padding: 14px 16px; border-bottom: 1px solid var(--hair);">
+        <div class="pixel" style="font-size: 8px; letter-spacing: .09em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px;">Mercados de hoy</div>
+        <div style="font-size: 22px;">Estaciones en observación</div>
+      </div>
+      <sc-for list="{{markets}}" as="m" hint-placeholder-count="4">
+        <div style="display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 13px 16px; border-bottom: 1px solid var(--hair);">
+          <div style="{{m.tempStyle}}">{{m.temp}}</div>
+          <div style="min-width: 0;">
+            <div style="font-size: 20px;">{{m.city}}</div>
+            <div style="color: var(--muted); font-size: 17px;">{{m.question}}</div>
+          </div>
+          <div style="{{m.verdictStyle}}">{{m.verdict}}</div>
+        </div>
+      </sc-for>
+    </div>
+
+    <div class="panel reveal" style="animation-delay: 240ms;">
+      <div style="padding: 14px 16px; border-bottom: 1px solid var(--hair);">
+        <div class="pixel" style="font-size: 8px; letter-spacing: .09em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px;">Posiciones paper</div>
+        <div style="font-size: 22px;">Apuestas abiertas</div>
+      </div>
+      <sc-for list="{{positions}}" as="p" hint-placeholder-count="3">
+        <div style="padding: 13px 16px; border-bottom: 1px solid var(--hair);">
+          <div style="display: flex; align-items: baseline; justify-content: space-between; gap: 12px;">
+            <div style="font-size: 20px;">{{p.city}}</div>
+            <div style="{{p.pnlStyle}}">{{p.pnl}}</div>
+          </div>
+          <div style="color: var(--muted); font-size: 17px; margin-top: 2px;">{{p.detail}}</div>
+        </div>
+      </sc-for>
+    </div>
+  </div>
+</div>
+</x-dc>
+
+<script data-dc-script data-props='{"night":{"editor":"boolean","default":true,"section":"Tema"},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { night: null, clock: '10:24 p.m.' };
+  }
+
+  componentDidMount() {
+    this.timer = setInterval(() => {
+      const d = new Date();
+      let h = d.getHours();
+      const suffix = h >= 12 ? 'p.m.' : 'a.m.';
+      h = h % 12; if (h === 0) h = 12;
+      this.setState({ clock: String(h).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ' ' + suffix });
+    }, 1000);
+  }
+
+  componentWillUnmount() { if (this.timer) clearInterval(this.timer); }
+
+  renderVals() {
+    const isNight = this.state.night === null ? (this.props.night ?? true) : this.state.night;
+    const muted = isNight ? '#93a9bd' : '#5a7388';
+    const edge = isNight ? '#4ad69a' : '#1f8a5a';
+    const warm = isNight ? '#f0a06a' : '#d66a2e';
+    const cold = isNight ? '#6db3e8' : '#2f6f9f';
+    const hair = isNight ? 'rgba(255,255,255,0.08)' : 'rgba(20,50,74,0.08)';
+
+    const seeded = (i) => { const x = Math.sin(i * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
+    const stars = [];
+    for (let i = 0; i < 44; i++) {
+      const size = 1.2 + seeded(i + 90) * 2.4;
+      const bright = seeded(i + 3) > 0.72;
+      stars.push({
+        style: 'position:absolute;border-radius:9999px;background:#eef4ff;left:' + (seeded(i) * 100).toFixed(2) + '%;top:' + (seeded(i + 40) * 55).toFixed(2) + '%;width:' + size.toFixed(1) + 'px;height:' + size.toFixed(1) + 'px;opacity:' + (bright ? 1 : 0.75) + ';animation-delay:' + (seeded(i + 11) * 3.2).toFixed(2) + 's;animation-duration:' + (2.2 + seeded(i + 7) * 2.8).toFixed(2) + 's;box-shadow:' + (bright ? '0 0 7px 1px rgba(238,244,255,0.85)' : '0 0 3px rgba(238,244,255,0.55)') + ';'
+      });
+    }
+
+    const cellBase = 'min-width:0;padding:16px 16px;';
+    const bigNum = 'font-size:28px;line-height:1;font-variant-numeric:tabular-nums;';
+    const cells = [
+      { label: 'Banca', value: '$318', valueStyle: bigNum, cellStyle: cellBase + 'border-right:1px solid ' + hair + ';border-bottom:1px solid ' + hair + ';' },
+      { label: 'En juego', value: '$64.64', valueStyle: bigNum, cellStyle: cellBase + 'border-bottom:1px solid ' + hair + ';' },
+      { label: 'Ganado / perdido', value: '+$17.68', valueStyle: bigNum + 'color:' + edge + ';', cellStyle: cellBase + 'border-right:1px solid ' + hair + ';' },
+      { label: 'Cierres', value: '22 / 0', valueStyle: bigNum + 'color:' + edge + ';', cellStyle: cellBase }
+    ];
+
+    const chipBase = 'text-align:center;padding:6px 9px;font-family:"Press Start 2P","VT323",monospace;font-size:7px;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;';
+    const tempBase = 'font-size:25px;font-variant-numeric:tabular-nums;text-align:right;';
+    const raw = [
+      { city: 'Beijing', question: 'Máx 29 °C · ZBAA', temp: '31°', verdict: 'Irrev.', tone: edge },
+      { city: 'Shanghái', question: 'Mín 26 °C · ZSPD', temp: '27°', verdict: 'Irrev.', tone: edge },
+      { city: 'Tel Aviv', question: 'Máx 32 °C · LLBG', temp: '24°', verdict: 'Obs.', tone: cold },
+      { city: 'Taipei', question: 'Máx 33 °C · RCSS', temp: '30°', verdict: 'Sin marg.', tone: muted }
+    ];
+    const markets = raw.map((m) => ({
+      city: m.city, question: m.question, temp: m.temp, verdict: m.verdict,
+      tempStyle: tempBase + 'color:' + m.tone + ';',
+      verdictStyle: chipBase + 'color:' + m.tone + ';border:2px solid ' + m.tone + ';'
+    }));
+
+    const posRaw = [
+      { city: 'Beijing', detail: 'No · 29 °C · 96.5¢ · 2 h 14 m', pnl: '+$0.42', good: true },
+      { city: 'Shanghái', detail: 'No · 26 °C · 97.5¢ · 41 m', pnl: '+$0.18', good: true },
+      { city: 'Taipei', detail: 'No · 35 °C · 98.0¢ · 6 h 03 m', pnl: '−$1.36', good: false }
+    ];
+    const positions = posRaw.map((p) => ({
+      city: p.city, detail: p.detail, pnl: p.pnl,
+      pnlStyle: 'font-size:20px;font-variant-numeric:tabular-nums;color:' + (p.good ? edge : warm) + ';'
+    }));
+
+    return {
+      themeClass: isNight ? '' : 'is-day',
+      isNight, isDay: !isNight,
+      stars,
+      clock: this.state.clock,
+      skyLabel: isNight ? 'Noche' : 'Día',
+      skyIcon: isNight
+        ? 'M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z'
+        : 'M12 4.5V6M12 18v1.5M4.5 12H6M18 12h1.5M6.7 6.7l1.1 1.1M16.2 16.2l1.1 1.1M17.3 6.7l-1.1 1.1M7.8 16.2l-1.1 1.1M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z',
+      toggleTheme: () => this.setState({ night: !isNight }),
+      cells, markets, positions
+    };
+  }
+}
+</script>
+</body>
+</html>

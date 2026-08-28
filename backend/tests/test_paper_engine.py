@@ -349,7 +349,9 @@ def test_websocket_market_update_enters_and_exits_without_rest_cycle() -> None:
     assert len(engine.closed_trades) == 1
     assert engine.closed_trades[0].entry_average < Decimal("0.85")
     assert engine.closed_trades[0].exit_price == Decimal("0.99")
-    assert engine.closed_trades[0].pnl > Decimal("2.90")
+    # A low quote is sized by the common order/exposure gates rather than an
+    # artificial price-band cap.
+    assert engine.closed_trades[0].pnl > Decimal("3.00")
 
 
 def test_entry_immediately_arms_full_gtc_exit_and_real_buy_fills_it() -> None:
@@ -706,11 +708,11 @@ def test_observation_strategy_rejects_a_different_station_than_market_rules() ->
     assert "market_station_mismatch" in engine.signals[-1].reasons
 
 
-def test_rapid_exit_book_rejects_large_queue_and_accepts_thin_low_price_book() -> None:
+def test_rapid_exit_book_rejects_thin_queue_without_real_buy_flow() -> None:
     now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
     slow = _candidate(now, ".95", ".96", bid_size="100", ask_size="1200")
     slow.book.asks[Decimal("0.99")] = Decimal(1200)
-    fast = _candidate(now, ".69", ".70", bid_size="100", ask_size="50")
+    fast = _candidate(now, ".39", ".40", bid_size="100", ask_size="50")
     fast.book.asks[Decimal("0.99")] = Decimal(50)
     settings = Settings(
         execution_mode="paper",
@@ -718,9 +720,8 @@ def test_rapid_exit_book_rejects_large_queue_and_accepts_thin_low_price_book() -
         paper_monotonic_correction_buffer=Decimal(0),
         paper_monotonic_flash_entry=True,
         paper_require_rapid_exit_book=True,
-        paper_rapid_exit_min_entry_ask=Decimal("0.70"),
-        paper_rapid_exit_min_best_bid=Decimal("0.50"),
         paper_rapid_exit_max_visible_queue_shares=Decimal(1000),
+        paper_first_mover_enabled=False,
     )
 
     slow_engine = PaperTradingEngine(settings)
@@ -732,7 +733,8 @@ def test_rapid_exit_book_rejects_large_queue_and_accepts_thin_low_price_book() -
     fast_engine = PaperTradingEngine(settings)
     fast_engine.cycle([fast], now)
 
-    assert fast_engine.account(now).open_positions == 1
+    assert fast_engine.account(now).open_positions == 0
+    assert "thin_exit_queue_without_real_buy_flow" in fast_engine.signals[-1].reasons
 
 
 def test_rapid_exit_flow_accepts_queue_only_when_recent_buys_can_clear_it() -> None:
@@ -757,14 +759,174 @@ def test_rapid_exit_flow_accepts_queue_only_when_recent_buys_can_clear_it() -> N
     assert "rapid_exit_flow_too_slow" in idle_engine.signals[-1].reasons
 
     flowing_engine = PaperTradingEngine(settings)
+    earlier = now - timedelta(seconds=6)
+    earlier_candidate = _candidate(
+        earlier, ".95", ".96", bid_size="100", ask_size="100"
+    )
+    earlier_candidate.book.asks[Decimal("0.99")] = Decimal(600)
+    flowing_engine.cycle([earlier_candidate], earlier, evaluate_entries=False)
     flowing_engine.cycle(
+        [candidate],
+        now,
+        [MarketTrade("no", Decimal("0.99"), Decimal(1000), "BUY", now)],
+    )
+    assert flowing_engine.account(now).open_positions == 1
+    assert flowing_engine.signals[-1].recent_buy_flow_shares == Decimal(1000)
+    assert flowing_engine.signals[-1].burst_buy_acceleration == Decimal(1000)
+    assert flowing_engine.signals[-1].burst_exit_queue_reduction == Decimal(100)
+    assert flowing_engine.signals[-1].projected_exit_seconds < Decimal(60)
+
+
+def test_passive_burst_warmup_does_not_open_bootstrap_position() -> None:
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    candidate = _candidate(now, ".95", ".96", bid_size="100", ask_size="100")
+    candidate.book.asks[Decimal("0.99")] = Decimal(500)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_correction_buffer=Decimal(0),
+            paper_monotonic_flash_entry=True,
+            paper_require_rapid_exit_book=True,
+            paper_first_mover_enabled=False,
+            paper_require_passive_burst=True,
+        )
+    )
+
+    _, signals = engine.cycle([candidate], now)
+
+    assert signals[-1].allowed is False
+    assert "passive_burst_samples_insufficient" in signals[-1].reasons
+    assert engine.account(now).deployed == 0
+    # A static book with no ask discount, 0.99 flow, shrinking queue or sibling
+    # move is not an actionable burst sample and must not pollute the model.
+    assert engine.analytics.metrics()["passive_active_trials"] == 0
+
+
+def test_lower_price_buy_flow_does_not_fake_fast_099_exit() -> None:
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    candidate = _candidate(now, ".95", ".96", bid_size="100", ask_size="100")
+    candidate.book.asks[Decimal("0.99")] = Decimal(500)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_correction_buffer=Decimal(0),
+            paper_monotonic_flash_entry=True,
+            paper_require_rapid_exit_book=True,
+            paper_rapid_exit_thin_queue_shares=Decimal(50),
+            paper_rapid_exit_max_visible_queue_shares=Decimal(1000),
+            paper_rapid_exit_max_projected_seconds=60,
+            paper_first_mover_enabled=False,
+        )
+    )
+
+    engine.cycle(
         [candidate],
         now,
         [MarketTrade("no", Decimal("0.96"), Decimal(1000), "BUY", now)],
     )
-    assert flowing_engine.account(now).open_positions == 1
-    assert flowing_engine.signals[-1].recent_buy_flow_shares == Decimal(1000)
-    assert flowing_engine.signals[-1].projected_exit_seconds < Decimal(60)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is False
+    assert signal.recent_buy_flow_shares == 0
+    assert signal.projected_exit_seconds == Decimal(900)
+    assert "rapid_exit_flow_too_slow" in signal.reasons
+
+
+def test_passive_burst_gate_authorizes_learned_multimarket_burst() -> None:
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_passive_burst=True,
+        paper_passive_burst_min_samples=20,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_correction_buffer=Decimal(0),
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_first_mover_enabled=False,
+    )
+    engine = PaperTradingEngine(settings)
+    context = "w1-d1-b1-q1-s1"
+    for index in range(20):
+        token_id = f"passive-training-{index}"
+        engine.analytics.observe_passive_candidate(
+            token_id=token_id,
+            city="Paris",
+            station_id="LFPB",
+            entry_price=Decimal("0.96"),
+            exit_bid_depth=Decimal(0),
+            minimum_exit_shares=Decimal(5),
+            observed_at=now - timedelta(minutes=2),
+            context_key=context,
+        )
+        engine.analytics.observe_passive_candidate(
+            token_id=token_id,
+            city="Paris",
+            station_id="LFPB",
+            entry_price=Decimal("0.99"),
+            exit_bid_depth=Decimal(10),
+            minimum_exit_shares=Decimal(5),
+            observed_at=now - timedelta(minutes=2) + timedelta(seconds=4),
+            context_key=context,
+        )
+
+    initial = _candidate(now, ".97", ".98", bid_size="100", ask_size="100")
+    initial.book.asks[Decimal("0.99")] = Decimal(20)
+    initial_extrema = replace(initial.extrema, latest_observed_at=now)
+    initial = replace(initial, extrema=initial_extrema, primary_extrema=initial_extrema)
+    sibling_book = LocalOrderBook("no-sibling")
+    sibling_book.apply(
+        {
+            "event_type": "book",
+            "asset_id": "no-sibling",
+            "bids": [{"price": ".94", "size": "100"}],
+            "asks": [{"price": ".95", "size": "100"}],
+            "hash": "sibling-initial",
+            "timestamp": int(now.timestamp() * 1000),
+        }
+    )
+    sibling = replace(
+        initial,
+        market=initial.market.model_copy(
+            update={"market_id": "market-sibling", "slug": "paris-sibling"}
+        ),
+        spec=initial.spec.model_copy(update={"market_id": "market-sibling"}),
+        token_id="no-sibling",
+        book=sibling_book,
+    )
+    engine.market_update([sibling, initial], {"no-sibling": sibling_book, "no": initial.book}, now)
+
+    burst_at = now + timedelta(seconds=6)
+    current = _candidate(burst_at, ".95", ".96", bid_size="100", ask_size="100")
+    current.book.asks[Decimal("0.99")] = Decimal(10)
+    current_extrema = replace(current.extrema, latest_observed_at=burst_at)
+    current = replace(current, extrema=current_extrema, primary_extrema=current_extrema)
+    sibling_burst_book = LocalOrderBook("no-sibling")
+    sibling_burst_book.apply(
+        {
+            "event_type": "book",
+            "asset_id": "no-sibling",
+            "bids": [{"price": ".96", "size": "100"}],
+            "asks": [{"price": ".97", "size": "100"}],
+            "hash": "sibling-burst",
+            "timestamp": int(burst_at.timestamp() * 1000),
+        }
+    )
+    sibling_burst = replace(sibling, book=sibling_burst_book)
+
+    _, signals = engine.market_update(
+        [sibling_burst, current],
+        {"no-sibling": sibling_burst_book, "no": current.book},
+        burst_at,
+        [MarketTrade("no", Decimal("0.99"), Decimal(10), "BUY", burst_at)],
+    )
+
+    target_signal = next(item for item in signals if item.token_id == "no")
+    assert target_signal.passive_burst_context == context
+    assert target_signal.passive_burst_samples >= 20
+    assert target_signal.passive_burst_ready is True
+    assert target_signal.allowed is True
 
 
 def test_fresh_irreversible_report_can_be_first_mover_before_buy_flow() -> None:
@@ -798,6 +960,7 @@ def test_fresh_irreversible_report_can_be_first_mover_before_buy_flow() -> None:
         paper_first_mover_enabled=True,
         paper_first_mover_max_arrival_age_seconds=20,
         paper_first_mover_max_observation_lag_seconds=90,
+        paper_require_passive_burst=True,
     )
 
     engine = PaperTradingEngine(settings)
@@ -805,6 +968,7 @@ def test_fresh_irreversible_report_can_be_first_mover_before_buy_flow() -> None:
 
     assert engine.account(now).open_positions == 1
     assert engine.signals[-1].first_mover_observation is True
+    assert engine.signals[-1].passive_burst_ready is True
     assert engine.signals[-1].observation_source == "wunderground_daily_observations"
 
 
@@ -1045,7 +1209,7 @@ def test_monotonic_value_entries_are_not_blocked_by_speculative_value_quota() ->
     assert engine.account(now).open_positions == 2
 
 
-def test_anomaly_lane_rests_small_maker_bid_after_irreversible_breach() -> None:
+def test_anomaly_lane_rests_maker_bid_after_irreversible_breach() -> None:
     now = datetime(2026, 8, 16, 10, 51, 20, tzinfo=UTC)
     candidate = _candidate(now, ".56", ".99", bid_size="40", ask_size="40")
     engine = PaperTradingEngine(
@@ -1055,7 +1219,6 @@ def test_anomaly_lane_rests_small_maker_bid_after_irreversible_breach() -> None:
             paper_monotonic_correction_buffer=Decimal(0),
             paper_anomaly_entry_floor=Decimal("0.50"),
             paper_anomaly_entry_ceiling=Decimal("0.70"),
-            paper_anomaly_max_order_notional=Decimal(10),
         )
     )
 
@@ -1065,7 +1228,7 @@ def test_anomaly_lane_rests_small_maker_bid_after_irreversible_breach() -> None:
     assert len(orders) == 1
     assert orders[0].limit_price == Decimal("0.57")
     assert orders[0].aggressive_after is None
-    assert engine.account(now).reserved_for_orders <= Decimal(10)
+    assert engine.account(now).reserved_for_orders <= Decimal(12)
     assert engine.account(now).open_positions == 0
 
     fill_at = now + timedelta(seconds=1)
@@ -1077,7 +1240,133 @@ def test_anomaly_lane_rests_small_maker_bid_after_irreversible_breach() -> None:
     )
 
     assert engine.account(fill_at).open_positions == 1
-    assert engine.positions["market-1"].cost_basis <= Decimal(10)
+    assert engine.positions["market-1"].cost_basis <= Decimal(12)
+
+
+def test_hourly_primary_feed_stays_confirmed_between_its_reports() -> None:
+    """An hourly source keeps one report for an hour; polling it proves liveness.
+
+    Freshness of the *reading* is still judged on latest_observed_at elsewhere,
+    so this only stops a healthy poll loop from reading as a dead one.
+    """
+
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    candidate = _candidate(now, ".89", ".90", ask_size="100")
+    base = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(29), upper=Decimal(29), unit="C", kind="maximum"
+        ),
+        extrema=replace(candidate.extrema, maximum_celsius=Decimal(30)),
+    )
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_correction_buffer=Decimal(0),
+        paper_monotonic_flash_entry=True,
+        paper_require_fast_exit_liquidity=False,
+    )
+
+    # Report first arrived 40 minutes ago and no newer one exists yet, but the
+    # feed answered 5 seconds ago and still reports it.
+    confirmed = replace(
+        base,
+        primary_extrema=replace(
+            base.extrema,
+            maximum_celsius=Decimal(30),
+            latest_received_at=now - timedelta(minutes=40),
+            latest_confirmed_at=now - timedelta(seconds=5),
+        ),
+    )
+    engine = PaperTradingEngine(settings)
+    engine.cycle([confirmed], now)
+    assert "primary_source_confirmation_stale" not in engine.signals[-1].reasons
+
+    # Same ageing report, but nothing has confirmed the feed since: still stale.
+    unconfirmed = replace(
+        base,
+        primary_extrema=replace(
+            base.extrema,
+            maximum_celsius=Decimal(30),
+            latest_received_at=now - timedelta(minutes=40),
+            latest_confirmed_at=None,
+        ),
+    )
+    engine = PaperTradingEngine(settings)
+    engine.cycle([unconfirmed], now)
+    assert "primary_source_confirmation_stale" in engine.signals[-1].reasons
+
+
+def test_anomaly_lane_order_is_capped_by_its_own_notional_limit() -> None:
+    now = datetime(2026, 8, 16, 10, 51, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".56", ".99", bid_size="40", ask_size="40")
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_correction_buffer=Decimal(0),
+            paper_anomaly_entry_floor=Decimal("0.50"),
+            paper_anomaly_entry_ceiling=Decimal("0.70"),
+            # Generous general cap: only the anomaly-specific cap may bind here.
+            paper_max_order_notional=Decimal(100),
+            paper_anomaly_max_order_notional=Decimal(10),
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    orders = [order for order in engine.orders.values() if order.status == "OPEN"]
+    assert len(orders) == 1
+    # Without the anomaly-specific cap this would size against the $100 general
+    # cap, which grows further with realized profit.
+    assert engine.account(now).reserved_for_orders <= Decimal(10)
+
+
+def test_entry_above_98c_requires_a_probability_floor_above_the_price() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".985", ".99", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 119,
+            member_minima_celsius=(Decimal(15),) * 119,
+            model_count=3,
+            bias_celsius=Decimal("0.4"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=False,
+            paper_require_fast_exit_liquidity=False,
+            paper_forecast_flash_entry=True,
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.model_probability < Decimal("0.999")
+    assert "strict_price_requires_probability_0.999" in signal.reasons
+    assert engine.account(now).open_positions == 0
+    assert engine.account(now).open_orders == 0
 
 
 def test_monotonic_only_mode_rejects_ensemble_confirmation() -> None:
@@ -1427,6 +1716,34 @@ def test_daily_entry_limit_counts_active_entry_orders() -> None:
         if order.purpose == "ENTRY" and order.status == "OPEN"
     ]
     assert len(active_entries) == 1
+
+
+def test_zero_daily_entry_limit_allows_multiple_active_entry_orders() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    first = _candidate(now, ".94", ".95")
+    second = replace(
+        first,
+        market=first.market.model_copy(
+            update={"market_id": "market-unlimited-2", "slug": "paris-unlimited-2"}
+        ),
+        spec=first.spec.model_copy(update={"market_id": "market-unlimited-2"}),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_max_open_markets=10,
+            paper_daily_entry_limit=0,
+        )
+    )
+
+    engine.cycle([first, second], now)
+
+    active_entries = [
+        order
+        for order in engine.orders.values()
+        if order.purpose == "ENTRY" and order.status == "OPEN"
+    ]
+    assert len(active_entries) == 2
 
 
 def test_paper_engine_crosses_ask_after_short_maker_window() -> None:

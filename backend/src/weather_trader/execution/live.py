@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+
+import httpx
 
 from .dry_run import DryRunOrderIntent, OrderSide, TimeInForce
 
@@ -27,6 +29,14 @@ class LiveExecutionConfig:
     max_order_notional: Decimal = Decimal("1")
     final_exit_price: Decimal = Decimal("0.99")
     max_book_age_seconds: float = 4.0
+    # Polymarket rejects orders placed from restricted regions, and its API
+    # documentation instructs builders to verify the location before
+    # submitting. Which tier a country sits in is policy rather than
+    # infrastructure - Ireland and the Netherlands moved between tiers during
+    # 2026 - so the answer is re-checked on a timer instead of assumed once at
+    # startup, and an unanswered check blocks rather than passes.
+    geoblock_url: str = "https://polymarket.com/api/geoblock"
+    geoblock_max_age_seconds: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -48,9 +58,19 @@ class LiveExecutionRouter:
     synchronous. No secret is included in results or logs.
     """
 
-    def __init__(self, config: LiveExecutionConfig, *, client: Any | None = None):
+    def __init__(
+        self,
+        config: LiveExecutionConfig,
+        *,
+        client: Any | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ):
         self.config = config
         self._client = client
+        self._http_client = http_client
+        self._geoblock_checked_at: datetime | None = None
+        self._geoblock_blocked: bool | None = None
+        self._geoblock_country: str | None = None
         self._seen: dict[str, tuple[tuple[object, ...], LiveOrderResult]] = {}
         self._open_notional = Decimal(0)
         self._submission_count = 0
@@ -62,7 +82,21 @@ class LiveExecutionRouter:
     def network_submission_enabled(self) -> bool:
         return bool(self.config.enabled and self.config.manual_approval)
 
-    def blockers(self) -> list[str]:
+    def blockers(self, now: datetime | None = None) -> list[str]:
+        """Everything that must be clear before an order may be submitted."""
+
+        # Freshness is judged against the caller's clock so a submission and
+        # its validation cannot disagree about whether the check had expired.
+        return sorted(
+            set(
+                self._configuration_blockers()
+                + self._geoblock_blockers(now or datetime.now(UTC))
+            )
+        )
+
+    def _configuration_blockers(self) -> list[str]:
+        """Gates that depend only on how this adapter was configured."""
+
         blockers: list[str] = []
         if not self.config.enabled:
             blockers.append("live_execution_disabled")
@@ -81,7 +115,52 @@ class LiveExecutionRouter:
                 __import__("py_clob_client_v2")
             except ImportError:
                 blockers.append("clob_sdk_unavailable")
-        return sorted(set(blockers))
+        return blockers
+
+    def _geoblock_blockers(self, now: datetime) -> list[str]:
+        """Fail closed on anything short of a fresh, negative geoblock answer."""
+
+        if self._geoblock_blocked is None or self._geoblock_checked_at is None:
+            return ["geoblock_unverified"]
+        if self._geoblock_blocked:
+            return ["geoblock_region_restricted"]
+        if now - self._geoblock_checked_at > timedelta(
+            seconds=self.config.geoblock_max_age_seconds
+        ):
+            return ["geoblock_check_stale"]
+        return []
+
+    async def refresh_geoblock(self, now: datetime | None = None) -> None:
+        """Re-read Polymarket's own geoblock verdict for this host's address.
+
+        A failed or unparseable check deliberately leaves the previous answer
+        in place to age out into ``geoblock_check_stale`` rather than being
+        recorded as permission to trade.
+        """
+
+        checked_at = now or datetime.now(UTC)
+        client = self._http_client
+        owns_client = client is None
+        if client is None:
+            client = httpx.AsyncClient(timeout=5)
+        try:
+            response = await client.get(self.config.geoblock_url)
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as error:
+            self._last_error = type(error).__name__
+            return
+        finally:
+            if owns_client:
+                await client.aclose()
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("blocked"), bool
+        ):
+            self._last_error = "geoblock_response_malformed"
+            return
+        self._geoblock_blocked = payload["blocked"]
+        self._geoblock_country = str(payload.get("country") or "") or None
+        self._geoblock_checked_at = checked_at
 
     def snapshot(self) -> dict[str, object]:
         return {
@@ -91,6 +170,13 @@ class LiveExecutionRouter:
             "submission_count": self._submission_count,
             "reconciliation_count": self._reconciliation_count,
             "open_notional": str(self._open_notional),
+            "geoblock_blocked": self._geoblock_blocked,
+            "geoblock_country": self._geoblock_country,
+            "geoblock_checked_at": (
+                self._geoblock_checked_at.isoformat()
+                if self._geoblock_checked_at
+                else None
+            ),
             "last_reconciled_at": (
                 self._last_reconciled_at.isoformat()
                 if self._last_reconciled_at
@@ -118,6 +204,8 @@ class LiveExecutionRouter:
                 ("client_order_id_conflict",),
                 submitted_at,
             )
+        if self._geoblock_blockers(submitted_at):
+            await self.refresh_geoblock(submitted_at)
         reasons = self._validate(intent, submitted_at, market_stream_connected)
         if reasons:
             result = LiveOrderResult(intent.client_order_id, False, reasons, submitted_at)
@@ -126,7 +214,7 @@ class LiveExecutionRouter:
         try:
             response = await asyncio.to_thread(self._submit_sync, intent)
         except Exception as error:  # SDK exceptions must never crash the trader.
-            self._last_error = type(error).__name__
+            self._last_error = self._describe_error(error)
             result = LiveOrderResult(
                 intent.client_order_id,
                 False,
@@ -152,12 +240,17 @@ class LiveExecutionRouter:
     async def reconcile(self) -> dict[str, object]:
         """Fetch authenticated open orders and trades for restart-safe audit."""
 
-        if self.blockers():
-            return {"ok": False, "blockers": self.blockers()}
+        # Reconciliation only reads this account's own orders and trades.
+        # Region restrictions govern placing orders, not auditing what already
+        # exists - and a close-only region still needs this to exit - so
+        # geoblock state deliberately does not gate it.
+        configuration_blockers = self._configuration_blockers()
+        if configuration_blockers:
+            return {"ok": False, "blockers": sorted(set(configuration_blockers))}
         try:
             orders, trades = await asyncio.to_thread(self._reconcile_sync)
         except Exception as error:
-            self._last_error = type(error).__name__
+            self._last_error = self._describe_error(error)
             return {"ok": False, "error": "clob_reconciliation_failed"}
         self._reconciliation_count += 1
         self._last_reconciled_at = datetime.now(UTC)
@@ -174,7 +267,7 @@ class LiveExecutionRouter:
         now: datetime,
         market_stream_connected: bool,
     ) -> tuple[str, ...]:
-        reasons: list[str] = self.blockers()
+        reasons: list[str] = self.blockers(now)
         if not market_stream_connected:
             reasons.append("market_stream_disconnected")
         if intent.side is OrderSide.BUY and intent.notional > self.config.max_order_notional:
@@ -212,6 +305,8 @@ class LiveExecutionRouter:
             ),
             signature_type=self.config.signature_type,
             funder=self.config.funder,
+            use_server_time=True,
+            retry_on_error=True,
         )
         return self._client
 
@@ -242,6 +337,26 @@ class LiveExecutionRouter:
         return client.get_open_orders(only_first_page=False), client.get_trades(
             only_first_page=False
         )
+
+    @staticmethod
+    def _describe_error(error: Exception) -> str:
+        """Class name, plus the SDK's own message for its ``PolyException`` family.
+
+        ``PolyApiException`` (the one the SDK actually raises for rejected
+        orders and auth failures) never calls ``PolyException.__init__``, so it
+        carries ``status_code``/``error_msg`` instead of ``msg`` - both must be
+        read explicitly or the real rejection reason is lost.
+        """
+
+        try:
+            from py_clob_client_v2.exceptions import PolyApiException, PolyException
+        except ImportError:
+            return type(error).__name__
+        if isinstance(error, PolyApiException):
+            return f"{type(error).__name__}[{error.status_code}]: {error.error_msg}"
+        if isinstance(error, PolyException) and getattr(error, "msg", None):
+            return f"{type(error).__name__}: {error.msg}"
+        return type(error).__name__
 
     @staticmethod
     def _response_value(response: Any, *names: str) -> str | None:

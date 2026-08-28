@@ -40,6 +40,8 @@
   --animate-scan: crt-scan 7s linear infinite;
   --animate-flicker: crt-flicker 5s steps(1, end) infinite;
   --animate-goal-burst: goal-burst 1.15s steps(8, end) forwards;
+  --animate-draw: spark-draw 1.9s steps(30, end) 0.4s both;
+  --animate-barup: bar-up 0.6s steps(5, end) both;
 
   @keyframes twinkle {
     0%,
@@ -125,6 +127,25 @@
     }
     97% {
       opacity: 1;
+    }
+  }
+
+  /* The bank curve draws itself once on load instead of just appearing. */
+  @keyframes spark-draw {
+    from {
+      stroke-dashoffset: var(--spark-len, 1400);
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes bar-up {
+    from {
+      transform: scaleX(0);
+    }
+    to {
+      transform: scaleX(1);
     }
   }
 
@@ -216,6 +237,41 @@
   }
   .station-panel {
     @apply min-w-0 max-w-full overflow-hidden rounded-none border-2 border-ink/20 bg-frost/90 shadow-[3px_3px_0_rgba(20,50,74,0.18)] dark:border-white/12 dark:bg-frost-dark/92 dark:shadow-[3px_3px_0_rgba(0,0,0,0.65)];
+    transition:
+      transform 140ms steps(3, end),
+      box-shadow 140ms steps(3, end);
+  }
+  /* Panels lift on hover in the same hard-shadow language as the borders. */
+  @media (hover: hover) {
+    .station-panel:hover {
+      transform: translate(-2px, -2px);
+      box-shadow: 6px 6px 0 rgba(20, 50, 74, 0.22);
+    }
+    html.dark .station-panel:hover {
+      box-shadow: 6px 6px 0 rgba(0, 0, 0, 0.55);
+    }
+  }
+  /* Rows highlight in the cold accent rather than a flat grey. */
+  .station-row {
+    transition: background-color 120ms steps(2, end);
+  }
+  @media (hover: hover) {
+    .station-row:hover {
+      @apply bg-cold/10 dark:bg-cold-dark/10;
+    }
+  }
+  /* CRT glass over the whole desk: fixed scanlines plus one slow sweep. */
+  .crt-glass {
+    @apply pointer-events-none fixed inset-0 z-30;
+    /* Kept light: this sits over live numbers the desk is read for. */
+    opacity: 0.35;
+    background-image: repeating-linear-gradient(
+      180deg,
+      rgba(0, 0, 0, 0.14) 0px,
+      rgba(0, 0, 0, 0.14) 1px,
+      transparent 1px,
+      transparent 4px
+    );
   }
   /* Icons: accent on sky / panels; muted for chrome; always flips with theme */
   .icon-accent {
@@ -297,10 +353,15 @@
   .motion-safe\:animate-flicker,
   .motion-safe\:animate-live,
   .motion-safe\:animate-float,
-  .motion-safe\:animate-rise {
+  .motion-safe\:animate-rise,
+  .motion-safe\:animate-draw,
+  .motion-safe\:animate-barup {
     animation: none !important;
   }
   .goal-confetti {
     display: none !important;
+  }
+  .station-panel:hover {
+    transform: none !important;
   }
 }

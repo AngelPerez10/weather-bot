@@ -7,10 +7,12 @@ from .ensemble import (
     EnsembleForecastRequest,
     OpenMeteoEnsembleProvider,
 )
+from .metar_text import decode_temperature_celsius
 from .nws import NationalWeatherServiceProvider
 from .reconciliation import ObservationReconciler, ReconciliationResult
 from .registry import ProviderBinding, WeatherProviderRegistry
 from .station_state import DailyMaximumTracker, DailyStationState
+from .tgftp import TgftpObservationProvider
 from .validation import (
     ResolutionSourceVerifier,
     SourceHealth,
@@ -38,9 +40,11 @@ __all__ = [
     "SourceHealth",
     "StationValidation",
     "StationValidator",
+    "TgftpObservationProvider",
     "WeatherCompanyObservationProvider",
     "WeatherProvider",
     "WeatherProviderError",
     "WeatherProviderRegistry",
     "WeatherUndergroundDailyProvider",
+    "decode_temperature_celsius",
 ]

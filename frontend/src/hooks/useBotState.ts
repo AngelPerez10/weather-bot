@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getHealth, getMarkets, getPaperAccount, getPaperPositions, getPaperTrades } from "@/lib/api";
-import type { DiscoveredMarket, HealthResponse, PaperAccount, PaperClosedTrade, PaperPosition } from "@/lib/types";
+import { getHealth, getMarkets, getPaperAccount, getPaperPositions, getPaperSignals, getPaperTrades } from "@/lib/api";
+import type { DiscoveredMarket, HealthResponse, PaperAccount, PaperClosedTrade, PaperPosition, PaperSignal } from "@/lib/types";
 
 function localDateKey(date = new Date()) {
   const year = date.getFullYear();
@@ -15,6 +15,7 @@ export function useBotState() {
   const [account, setAccount] = useState<PaperAccount | null>(null);
   const [positions, setPositions] = useState<PaperPosition[]>([]);
   const [trades, setTrades] = useState<PaperClosedTrade[]>([]);
+  const [signals, setSignals] = useState<PaperSignal[]>([]);
   const [targetDate, setTargetDate] = useState(() => localDateKey());
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -42,13 +43,15 @@ export function useBotState() {
     setRefreshing(true);
     try {
       const nextTargetDate = localDateKey();
-      const [nextHealth, nextMarkets, nextAccount, nextPositions, nextTrades] = await Promise.all([
-        getHealth(),
-        getMarkets(nextTargetDate),
-        getPaperAccount(),
-        getPaperPositions(),
-        getPaperTrades(),
-      ]);
+      const [nextHealth, nextMarkets, nextAccount, nextPositions, nextTrades, nextSignals] =
+        await Promise.all([
+          getHealth(),
+          getMarkets(nextTargetDate),
+          getPaperAccount(),
+          getPaperPositions(),
+          getPaperTrades(),
+          getPaperSignals(),
+        ]);
       const todayMarkets = nextMarkets.filter(
         (market) => market.resolution_spec?.local_date === nextTargetDate,
       );
@@ -61,6 +64,7 @@ export function useBotState() {
       // open exposure while the account correctly continues to count it.
       setPositions(nextPositions);
       setTrades(nextTrades);
+      setSignals(nextSignals);
       setTargetDate(nextTargetDate);
       setUpdatedAt(new Date());
       setError(null);
@@ -116,6 +120,7 @@ export function useBotState() {
     account,
     positions,
     trades,
+    signals,
     targetDate,
     error,
     loading,

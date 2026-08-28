@@ -26,6 +26,7 @@ const CLOUDS = [
  */
 export function SkyBackdrop({ theme }: { theme: "light" | "dark" }) {
   return (
+    <>
     <div
       className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
       aria-hidden
@@ -109,5 +110,8 @@ export function SkyBackdrop({ theme }: { theme: "light" | "dark" }) {
         </>
       )}
     </div>
+      {/* CRT glass sits above the sky but below the desk content (z-10). */}
+      <div className="crt-glass" aria-hidden />
+    </>
   );
 }
