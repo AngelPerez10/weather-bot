@@ -34,7 +34,16 @@ def test_paper_cycle_and_weather_tolerance_match_operational_feeds() -> None:
     assert settings.paper_reserve == 0
     assert settings.paper_shadow_live_enabled is True
     assert settings.paper_market_stream_max_tokens == 400
-    assert settings.paper_market_stream_max_connections == 4
+    # 400 x 8 = 3,200 tokens, comfortably above the ~2,112 candidate universe
+    # measured live. A market with no book reads as ask=1.00 and rejects as a
+    # wide spread rather than as missing data, so an undersized budget is not
+    # visible in the rejection counters.
+    assert settings.paper_market_stream_max_connections == 8
+    assert (
+        settings.paper_market_stream_max_tokens
+        * settings.paper_market_stream_max_connections
+        >= 2_800
+    )
     assert settings.paper_market_reactor_coalesce_ms == 50
     assert settings.paper_persistence_coalesce_ms == 500
     assert settings.paper_anomaly_entry_floor == Decimal("0.001")

@@ -91,8 +91,14 @@ class Settings(BaseSettings):
     paper_book_reconcile_seconds: int = Field(default=30, ge=3, le=300)
     # Keep each public stream small enough to synchronize reliably, while
     # sharding the complete actionable universe across several connections.
+    # 400 per connection is what synchronizes reliably; the connection count is
+    # what must cover the universe. The measured candidate universe is ~2,112
+    # tokens, so a 5-connection budget of 2,000 left the ranking path silently
+    # dropping the remainder. A market with no book reads as ask=1.00, which
+    # then rejects as a wide spread rather than as missing data, so the loss
+    # was invisible in the rejection counters.
     paper_market_stream_max_tokens: int = Field(default=400, ge=50, le=2000)
-    paper_market_stream_max_connections: int = Field(default=4, ge=1, le=8)
+    paper_market_stream_max_connections: int = Field(default=8, ge=1, le=8)
     # Coalesce very small bursts from the public CLOB stream. This removes the
     # task-creation hot loop while preserving sub-second entry/exit reactions.
     paper_market_reactor_coalesce_ms: int = Field(default=50, ge=0, le=250)
