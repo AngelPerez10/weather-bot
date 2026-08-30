@@ -199,28 +199,27 @@ class LocalOrderBook:
             return None
 
 
+# Built once. These are compared against every price level of every book on
+# every market update, and rebuilding them per iteration showed up as a
+# measurable share of the reactor's CPU.
+_ZERO = Decimal(0)
+_ONE = Decimal(1)
+
+
 def merge_complementary_liquidity(
     no_book: LocalOrderBook, yes_book: LocalOrderBook
 ) -> None:
     """Project executable complete-set liquidity onto both outcome books."""
 
-    for yes_price, size in yes_book.bids.items():
-        no_price = Decimal(1) - yes_price
-        if Decimal(0) < no_price < Decimal(1) and size > 0:
-            no_book.asks[no_price] = max(no_book.asks.get(no_price, Decimal(0)), size)
-    for no_price, size in no_book.bids.items():
-        yes_price = Decimal(1) - no_price
-        if Decimal(0) < yes_price < Decimal(1) and size > 0:
-            yes_book.asks[yes_price] = max(
-                yes_book.asks.get(yes_price, Decimal(0)), size
-            )
-    for yes_price, size in yes_book.asks.items():
-        no_price = Decimal(1) - yes_price
-        if Decimal(0) < no_price < Decimal(1) and size > 0:
-            no_book.bids[no_price] = max(no_book.bids.get(no_price, Decimal(0)), size)
-    for no_price, size in no_book.asks.items():
-        yes_price = Decimal(1) - no_price
-        if Decimal(0) < yes_price < Decimal(1) and size > 0:
-            yes_book.bids[yes_price] = max(
-                yes_book.bids.get(yes_price, Decimal(0)), size
-            )
+    for source, target in (
+        (yes_book.bids, no_book.asks),
+        (no_book.bids, yes_book.asks),
+        (yes_book.asks, no_book.bids),
+        (no_book.asks, yes_book.bids),
+    ):
+        for price, size in source.items():
+            mirrored = _ONE - price
+            if _ZERO < mirrored < _ONE and size > 0:
+                existing = target.get(mirrored)
+                if existing is None or size > existing:
+                    target[mirrored] = size

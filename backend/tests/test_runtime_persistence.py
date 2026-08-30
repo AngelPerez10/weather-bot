@@ -1,12 +1,15 @@
 import asyncio
+import contextlib
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import pytest
+
 from weather_trader.config import Settings
 from weather_trader.domain.models import Observation, ResolutionSpec
 from weather_trader.market_data import LocalOrderBook
-from weather_trader.paper import PaperSignal
+from weather_trader.paper import PaperSignal, StationExtrema
 from weather_trader.runtime import (
     DiscoveryRuntime,
     _average,
@@ -274,6 +277,7 @@ def _contractual_runtime(now: datetime) -> DiscoveryRuntime:
     runtime = object.__new__(DiscoveryRuntime)
     runtime._settings = Settings(execution_mode="paper")
     runtime._primary_extrema_cache = {}
+    runtime._nws_extrema_cache = {}
     runtime._twc_weather_cache = {}
     runtime._weather_confirmed_at = {}
     runtime._weather = type("WeatherStub", (), {"name": "noaa_aviation_weather"})()
@@ -312,6 +316,80 @@ def test_noaa_timeseries_market_uses_noaa_as_its_contractual_source() -> None:
     assert extrema is not None
     assert extrema.latest_source == "noaa_aviation_weather"
     assert extrema.maximum_celsius == Decimal(30)
+
+
+def test_timeseries_market_prefers_nws_over_metar_when_available() -> None:
+    """weather.gov markets should read the feed behind their own resolution page.
+
+    api.weather.gov publishes about every five minutes against the METAR half
+    hour, so where it covers the station it must win over the METAR fallback.
+    """
+
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+    spec = ResolutionSpec(
+        market_id="ord-noaa",
+        station_id="KORD",
+        timezone="UTC",
+        local_date=now.date(),
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=kord",
+        original_rules="rules",
+        rules_hash="hash",
+    )
+
+    runtime = _contractual_runtime(now)
+    runtime._weather_cache = {
+        ("KORD", "obs-1"): Observation(
+            station_id="KORD",
+            observed_at=now,
+            received_at=now,
+            provider_received_at=now,
+            temperature_celsius=Decimal(30),
+            temperature_original=Decimal(30),
+            original_unit="C",
+            source="noaa_aviation_weather",
+            raw_report="METAR KORD",
+        )
+    }
+    runtime._nws_extrema_cache = {
+        ("KORD", now.date()): StationExtrema(
+            station_id="KORD",
+            local_date=now.date(),
+            maximum_celsius=Decimal(33),
+            minimum_celsius=Decimal(21),
+            latest_received_at=now,
+            latest_observed_at=now,
+            latest_source="noaa_nws",
+        )
+    }
+
+    secondary = runtime._secondary_extrema_by_source("KORD", "UTC", now.date())
+    extrema = runtime._contractual_extrema(spec, secondary)
+
+    assert extrema is not None
+    assert extrema.latest_source == "noaa_nws"
+    assert extrema.maximum_celsius == Decimal(33)
+
+
+def test_timeseries_market_falls_back_to_metar_outside_nws_coverage() -> None:
+    """Non-US stations have no api.weather.gov rows, so METAR must still serve."""
+
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+    spec = ResolutionSpec(
+        market_id="taipei-noaa",
+        station_id="RCSS",
+        timezone="UTC",
+        local_date=now.date(),
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=rcss",
+        original_rules="rules",
+        rules_hash="hash",
+    )
+
+    runtime = _contractual_runtime(now)
+    secondary = runtime._secondary_extrema_by_source("RCSS", "UTC", now.date())
+    extrema = runtime._contractual_extrema(spec, secondary)
+
+    assert extrema is not None
+    assert extrema.latest_source == "noaa_aviation_weather"
 
 
 def test_wunderground_market_still_requires_the_wunderground_table() -> None:
@@ -464,3 +542,40 @@ def test_confirmation_marks_only_wunderground_contracted_stations() -> None:
     assert "RCSS" in runtime._primary_source_retry_until
     assert "KMIA" not in runtime._primary_source_marked_at
     assert "KMIA" not in runtime._primary_source_retry_until
+
+
+@pytest.mark.asyncio
+async def test_discovery_loop_abandons_a_refresh_that_never_returns() -> None:
+    """A parked refresh must not freeze the market universe forever.
+
+    The per-request HTTP timeout does not bound the cycle as a whole, so a
+    single await that never completes leaves ``last_success_at`` frozen with no
+    error raised. The loop has to reclaim the cycle on its own.
+    """
+
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(
+        execution_mode="paper",
+        discovery_refresh_timeout_seconds=0.05,
+        discovery_interval_seconds=60,
+    )
+    runtime.last_error = None
+    started = asyncio.Event()
+
+    async def never_returns() -> int:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    runtime.refresh = never_returns
+    task = asyncio.create_task(runtime._run())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    # The loop reaches its inter-cycle sleep only by abandoning the refresh.
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        if runtime.last_error is not None:
+            break
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    assert runtime.last_error == "discovery_refresh_timeout"

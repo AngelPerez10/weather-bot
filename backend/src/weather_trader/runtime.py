@@ -11,6 +11,7 @@ from html import escape
 from time import perf_counter
 from zoneinfo import ZoneInfo
 
+import httpx
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from weather_trader.api.store import ReadModel
@@ -63,8 +64,10 @@ from weather_trader.weather import (
     CheckWxObservationProvider,
     EnsembleExtremeForecast,
     EnsembleForecastRequest,
+    NationalWeatherServiceProvider,
     OpenMeteoEnsembleProvider,
     PrimaryDailyExtrema,
+    ResolutionSourceVerifier,
     TgftpObservationProvider,
     WeatherCompanyObservationProvider,
     WeatherProviderError,
@@ -246,6 +249,30 @@ class DiscoveryRuntime:
             if settings.twc_enabled and twc_api_key
             else None
         )
+        self._nws_weather = (
+            NationalWeatherServiceProvider(
+                httpx.AsyncClient(
+                    base_url=settings.nws_base_url,
+                    headers={"User-Agent": "weather-trader/0.1 (+operations)"},
+                    timeout=settings.http_timeout_seconds,
+                )
+            )
+            if settings.nws_enabled
+            else None
+        )
+        self._source_verifier = ResolutionSourceVerifier(
+            settings.allowed_resolution_hosts,
+            httpx.AsyncClient(
+                timeout=settings.http_timeout_seconds, follow_redirects=False
+            ),
+        )
+        self._verified_sources: dict[str, tuple[bool, datetime]] = {}
+        self._paper_verified_source_count = 0
+        self._paper_unverified_source_count = 0
+        self._nws_extrema_cache: dict[tuple[str, date], StationExtrema] = {}
+        self._paper_nws_refresh_error: str | None = None
+        self._paper_nws_station_count = 0
+        self._paper_nws_last_refresh_at: datetime | None = None
         open_meteo_api_key = (
             settings.open_meteo_api_key.get_secret_value()
             if settings.open_meteo_api_key is not None
@@ -464,6 +491,13 @@ class DiscoveryRuntime:
                         name="weather-twc-comparison",
                     )
                 )
+            if self._nws_weather is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_nws_weather(),
+                        name="weather-nws-contractual",
+                    )
+                )
             self._tasks.append(asyncio.create_task(self._run_paper(), name="weather-paper-shadow"))
             self._tasks.append(
                 asyncio.create_task(
@@ -524,13 +558,90 @@ class DiscoveryRuntime:
             await self._fast_weather.aclose()
         if self._twc_weather is not None:
             await self._twc_weather.aclose()
+        if self._nws_weather is not None:
+            await self._nws_weather.aclose()
+        await self._source_verifier.aclose()
         await self._forecast.aclose()
         await self._database.close()
+
+    def _verified_source_set(self, now: datetime) -> frozenset[str]:
+        ttl = timedelta(seconds=self._settings.resolution_source_verify_ttl_seconds)
+        return frozenset(
+            url
+            for url, (accessible, checked_at) in self._verified_sources.items()
+            if accessible and now - checked_at <= ttl
+        )
+
+    async def _verify_resolution_sources(
+        self, sources: set[str], now: datetime
+    ) -> None:
+        """Health-check the resolution URLs whose verdict is missing or stale.
+
+        Distinct URLs are far fewer than markets -- one per station -- so this
+        stays cheap even though every market carries one.
+        """
+
+        ttl = timedelta(seconds=self._settings.resolution_source_verify_ttl_seconds)
+        pending = [
+            url
+            for url in sources
+            if url
+            and (
+                url not in self._verified_sources
+                or now - self._verified_sources[url][1] > ttl
+            )
+        ]
+        if not pending:
+            return
+        semaphore = asyncio.Semaphore(
+            self._settings.resolution_source_verify_concurrency
+        )
+
+        async def check(url: str) -> tuple[str, bool]:
+            async with semaphore:
+                try:
+                    health = await self._source_verifier.verify(url)
+                except Exception:  # noqa: BLE001 - an error is simply "unproven"
+                    return url, False
+                return url, health.accessible
+
+        for url, accessible in await asyncio.gather(
+            *(check(url) for url in pending)
+        ):
+            self._verified_sources[url] = (accessible, now)
+        # Only keep verdicts for URLs still present in the live universe.
+        self._verified_sources = {
+            url: value
+            for url, value in self._verified_sources.items()
+            if url in sources
+        }
+        self._paper_verified_source_count = sum(
+            1 for accessible, _ in self._verified_sources.values() if accessible
+        )
+        self._paper_unverified_source_count = (
+            len(self._verified_sources) - self._paper_verified_source_count
+        )
 
     async def refresh(self) -> int:
         async with self._refresh_lock:
             events = [event async for event in self._client.iter_active_events()]
-            rows = self._service.parse_events(events)
+            now = datetime.now(UTC)
+            rows = self._service.parse_events(events, self._verified_source_set(now))
+            # Parsing is offline, so the first pass reveals which URLs exist.
+            # Health-check them, and reparse when that changes any verdict so a
+            # newly proven source takes effect in this cycle rather than the next.
+            before = self._verified_source_set(now)
+            await self._verify_resolution_sources(
+                {
+                    spec.resolution_source
+                    for _, spec in rows
+                    if spec.resolution_source
+                },
+                now,
+            )
+            after = self._verified_source_set(now)
+            if after != before:
+                rows = self._service.parse_events(events, after)
             # Discovery must keep trading from the fresh Gamma snapshot even
             # when the audit database is unavailable.
             self._read_model.replace(rows)
@@ -554,7 +665,20 @@ class DiscoveryRuntime:
     async def _run(self) -> None:
         while True:
             try:
-                await self.refresh()
+                # Bound the cycle. A refresh parked on an await that never
+                # completes raises nothing, so without this the universe
+                # silently freezes at whatever it last held and the loop never
+                # reaches the next iteration.
+                await asyncio.wait_for(
+                    self.refresh(),
+                    timeout=self._settings.discovery_refresh_timeout_seconds,
+                )
+            except TimeoutError:
+                self.last_error = "discovery_refresh_timeout"
+                logger.warning(
+                    "Discovery refresh exceeded %.0fs and was abandoned; retrying",
+                    self._settings.discovery_refresh_timeout_seconds,
+                )
             # The daemon must retain the last valid snapshot across transient provider/DB errors.
             except Exception as exc:
                 self.last_error = type(exc).__name__
@@ -1472,6 +1596,88 @@ class DiscoveryRuntime:
         finally:
             self._hot_weather_refreshed_at = now
 
+    def _nws_contractual_specs(self, now: datetime) -> list[tuple[str, date]]:
+        """Stations whose own market rules name the weather.gov timeseries page.
+
+        api.weather.gov only serves US stations, so international timeseries
+        markets keep falling back to the METAR feed.
+        """
+
+        keys: list[tuple[str, date]] = []
+        seen: set[tuple[str, date]] = set()
+        for spec in self._read_model.specs.values():
+            source = (spec.resolution_source or "").casefold()
+            if "weather.gov/wrh/timeseries" not in source:
+                continue
+            station_id = (spec.station_id or "").upper()
+            if not station_id.startswith("K") or spec.local_date is None:
+                continue
+            if not self._is_market_local_today(spec, now):
+                continue
+            key = (station_id, spec.local_date)
+            if key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+        return keys[: self._settings.nws_max_stations]
+
+    async def _refresh_nws_weather(self, now: datetime) -> None:
+        """Refresh the contractual NWS extrema for weather.gov markets."""
+
+        if self._nws_weather is None:
+            return
+        keys = self._nws_contractual_specs(now)
+        self._paper_nws_station_count = len({station for station, _ in keys})
+        if not keys:
+            return
+        results = await asyncio.gather(
+            *(
+                self._nws_weather.observations_for_day(station_id, local_date)
+                for station_id, local_date in keys
+            ),
+            return_exceptions=True,
+        )
+        failures: list[str] = []
+        for (station_id, local_date), result in zip(keys, results, strict=True):
+            if isinstance(result, BaseException):
+                failures.append(f"{station_id}:{type(result).__name__}")
+                continue
+            spec_timezone = next(
+                (
+                    spec.timezone
+                    for spec in self._read_model.specs.values()
+                    if (spec.station_id or "").upper() == station_id
+                    and spec.local_date == local_date
+                    and spec.timezone
+                ),
+                None,
+            )
+            extrema = self._extrema_from_observations(
+                result, station_id, spec_timezone or "UTC", local_date
+            )
+            if extrema is not None:
+                self._nws_extrema_cache[(station_id, local_date)] = extrema
+        active = set(keys)
+        self._nws_extrema_cache = {
+            key: value for key, value in self._nws_extrema_cache.items() if key in active
+        }
+        self._paper_nws_refresh_error = ",".join(sorted(failures)[:10]) or None
+        self._paper_nws_last_refresh_at = now
+
+    async def _run_nws_weather(self) -> None:
+        """Poll the contractual NWS feed apart from the trading cycle."""
+
+        while True:
+            try:
+                await self._refresh_nws_weather(datetime.now(UTC))
+            except Exception as exc:  # noqa: BLE001 - keep the feed task alive
+                self._paper_nws_refresh_error = type(exc).__name__
+                logger.warning(
+                    "NWS contractual refresh unavailable; METAR remains active: %s",
+                    exc,
+                )
+            await asyncio.sleep(float(self._settings.nws_refresh_seconds))
+
     async def _refresh_twc_weather(
         self, now: datetime, station_ids: list[str]
     ) -> None:
@@ -1985,6 +2191,13 @@ class DiscoveryRuntime:
             return self._primary_extrema_cache.get((station_id, spec.local_date))
         if "weather.gov/wrh/timeseries" not in source:
             return None
+        # api.weather.gov is the feed behind the very page these rules name, and
+        # it publishes about every five minutes rather than every half hour, so
+        # prefer it whenever it covers this station. Only US stations are
+        # served, so everything else still falls back to the METAR feed.
+        nws = self._nws_extrema_cache.get((station_id, spec.local_date))
+        if nws is not None:
+            return nws
         return next(
             (
                 extrema
@@ -1992,6 +2205,38 @@ class DiscoveryRuntime:
                 if extrema.latest_source == self._weather.name
             ),
             None,
+        )
+
+    def _extrema_from_observations(
+        self,
+        observations: Sequence[Observation],
+        station_id: str,
+        timezone: str,
+        target_date: date,
+    ) -> StationExtrema | None:
+        """Collapse one provider's rows for a local day into a single extrema."""
+
+        timezone_info = ZoneInfo(timezone)
+        normalized_station = station_id.upper()
+        rows = [
+            observation
+            for observation in observations
+            if observation.station_id.upper() == normalized_station
+            and observation.observed_at.astimezone(timezone_info).date() == target_date
+        ]
+        if not rows:
+            return None
+        latest = max(rows, key=lambda item: item.observed_at)
+        return StationExtrema(
+            station_id=normalized_station,
+            local_date=target_date,
+            maximum_celsius=max(item.temperature_celsius for item in rows),
+            minimum_celsius=min(item.temperature_celsius for item in rows),
+            latest_temperature_celsius=latest.temperature_celsius,
+            latest_received_at=latest.received_at,
+            latest_observed_at=latest.observed_at,
+            latest_provider_received_at=latest.provider_received_at,
+            latest_source=latest.source,
         )
 
     def _secondary_extrema_by_source(
@@ -3364,6 +3609,17 @@ class DiscoveryRuntime:
             "paper_fast_weather_daily_request_budget": (
                 self._fast_weather.daily_request_budget
                 if self._fast_weather is not None
+                else None
+            ),
+            "paper_verified_source_count": self._paper_verified_source_count,
+            "paper_unverified_source_count": self._paper_unverified_source_count,
+            "paper_nws_enabled": int(self._nws_weather is not None),
+            "paper_nws_station_count": self._paper_nws_station_count,
+            "paper_nws_extrema_cache_count": len(self._nws_extrema_cache),
+            "paper_nws_refresh_error": self._paper_nws_refresh_error,
+            "paper_nws_last_refresh_at": (
+                self._paper_nws_last_refresh_at.isoformat()
+                if self._paper_nws_last_refresh_at is not None
                 else None
             ),
             "paper_twc_weather_enabled": int(self._twc_weather is not None),

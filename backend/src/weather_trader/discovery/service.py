@@ -27,8 +27,17 @@ class MarketDiscoveryService:
         self._parser = parser
 
     def parse_events(
-        self, events: Iterable[dict[str, Any]]
+        self,
+        events: Iterable[dict[str, Any]],
+        verified_sources: frozenset[str] = frozenset(),
     ) -> list[tuple[DiscoveredMarket, ResolutionSpec]]:
+        """Parse Gamma events into markets and their resolution specs.
+
+        Parsing stays offline. ``verified_sources`` carries the URLs a separate
+        health check already proved reachable, which is the only evidence that
+        lets a spec drop ``primary_source_unverified``.
+        """
+
         results: list[tuple[DiscoveredMarket, ResolutionSpec]] = []
         seen: set[str] = set()
         for event in events:
@@ -42,17 +51,35 @@ class MarketDiscoveryService:
                     continue
                 seen.add(market_id)
                 rules = str(raw_market.get("description") or description)
+                source = self._optional_str(
+                    raw_market.get("resolutionSource")
+                    or event.get("resolutionSource")
+                )
                 spec = self._parser.parse(
                     market_id=market_id,
                     question=str(raw_market.get("question", "")),
                     rules=rules,
-                    resolution_source=self._optional_str(
-                        raw_market.get("resolutionSource")
-                        or event.get("resolutionSource")
+                    resolution_source=source,
+                    primary_source_accessible=self._source_verified(
+                        source, rules, verified_sources
                     ),
                 )
                 results.append((self._market(event, raw_market, spec), spec))
         return results
+
+    def _source_verified(
+        self, source: str | None, rules: str, verified_sources: frozenset[str]
+    ) -> bool:
+        """Whether the URL this market resolves against was proven reachable.
+
+        The parser falls back to the URL embedded in the rules when the event
+        carries none, so mirror that here rather than only checking the field.
+        """
+
+        if not verified_sources:
+            return False
+        candidate = source or self._parser.source_from_rules(rules)
+        return bool(candidate) and candidate in verified_sources
 
     def _market(
         self, event: dict[str, Any], raw: dict[str, Any], spec: ResolutionSpec

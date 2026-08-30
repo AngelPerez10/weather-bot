@@ -63,6 +63,11 @@ class PaperSignal(BaseModel):
     )
     confirming_sources: tuple[str, ...] = ()
     primary_source_disagreement: bool = False
+    # True only for an entry admitted on forecast confidence rather than a
+    # sealed, irreversible outcome. Unlike a monotonic entry, the position
+    # can still lose if the forecast is the rare miss, so sizing must cap it
+    # separately rather than let it use the full per-order budget.
+    probabilistic_entry: bool = False
 
 
 class PaperOrder(BaseModel):

@@ -39,6 +39,22 @@ class Settings(BaseSettings):
     twc_daily_request_budget: int = Field(default=50_000, ge=1_000, le=5_000_000)
     twc_refresh_seconds: int = Field(default=5, ge=5, le=300)
     twc_priority_station_count: int = Field(default=5, ge=1, le=25)
+    # api.weather.gov is the data behind the weather.gov timeseries page that
+    # those markets name as their resolution source, and it publishes roughly
+    # every five minutes instead of the METAR half-hour. It is contractual for
+    # them, not a comparison feed, so it gets its own cache rather than the
+    # shared observation cache, whose key is (station, observed_at) and would
+    # otherwise let an NWS row and a METAR row for the same minute overwrite
+    # each other and fabricate first-mover events.
+    nws_enabled: bool = True
+    nws_base_url: str = "https://api.weather.gov"
+    nws_refresh_seconds: int = Field(default=60, ge=15, le=900)
+    nws_max_stations: int = Field(default=24, ge=1, le=200)
+    # A spec cannot drop primary_source_unverified until the exact resolution
+    # URL has been proven reachable. Discovery stays offline, so this health
+    # check runs beside it and its verdict is cached for this long.
+    resolution_source_verify_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
+    resolution_source_verify_concurrency: int = Field(default=8, ge=1, le=32)
     open_meteo_ensemble_base_url: str = "https://ensemble-api.open-meteo.com"
     open_meteo_api_key: SecretStr | None = None
     # Three numerical ensembles plus an independent AI ensemble. Keeping the
@@ -57,6 +73,11 @@ class Settings(BaseSettings):
     )
     redis_url: str = "redis://localhost:6379/0"
     discovery_interval_seconds: int = Field(default=300, ge=60)
+    # A refresh that never returns freezes the whole market universe without
+    # raising, so the loop cannot rely on the per-request HTTP timeout alone:
+    # one stuck await inside the cycle stalls discovery indefinitely and the
+    # only visible symptom is a ``last_success_at`` that stops advancing.
+    discovery_refresh_timeout_seconds: float = Field(default=180, gt=0, le=3600)
     http_timeout_seconds: float = Field(default=10, gt=0, le=60)
     # NoDecode: a comma-separated env/.env string is not valid JSON, which is
     # what pydantic-settings would otherwise require for a complex-typed field.
@@ -285,6 +306,15 @@ class Settings(BaseSettings):
     paper_first_mover_enabled: bool = True
     paper_first_mover_max_arrival_age_seconds: int = Field(default=20, ge=1, le=120)
     paper_first_mover_max_observation_lag_seconds: int = Field(default=90, ge=10, le=1800)
+    # "Am I first?" and "is the outcome already sealed?" are different questions.
+    # Arrival age answers the first: it decides the first-mover tier and its
+    # sizing. Monotonic confirmation answers the second, and a report proving
+    # the day's extreme already passed the strike stays true no matter how long
+    # ago it arrived, so it gets its own, far wider budget. The observation-lag
+    # ceiling below still rejects reports too stale to be the current extreme.
+    paper_monotonic_confirmation_max_arrival_age_seconds: int = Field(
+        default=1800, ge=1, le=21600
+    )
     # Experimental paper-only lane for a newly arrived secondary observation
     # that has crossed a strike while the contractual Daily Observations table
     # is still lagging. Two independent feeds may use normal paper sizing; a
@@ -308,6 +338,16 @@ class Settings(BaseSettings):
         default=Decimal("0.999"), ge=0, le=1
     )
     paper_first_mover_single_sources: str = "noaa_aviation_weather,checkwx_metar"
+    # A monotonic (sealed) entry needs no proof of exit demand: the outcome
+    # cannot reverse, so a slow flip only locks capital rather than risking
+    # it. A forecast-confirmed entry has no such guarantee -- the reference
+    # trader's own ~99.5-99.9% band is still a probability, not a certainty --
+    # so this lane is opt-in and capped separately from the general per-order
+    # budget until it has its own settlement record.
+    paper_probabilistic_entry_enabled: bool = False
+    paper_probabilistic_entry_max_order_notional: Decimal = Field(
+        default=Decimal(10), gt=0
+    )
     paper_first_mover_confirmation_sources: str = (
         "noaa_aviation_weather,checkwx_metar,twc_currents_on_demand"
     )

@@ -203,9 +203,18 @@ class ResolutionRulesParser:
             else (None, None, StationType.UNKNOWN)
         )
 
-    def _source_from_rules(self, rules: str) -> str | None:
+    def source_from_rules(self, rules: str) -> str | None:
+        """The resolution URL embedded in the rules text, if the field is absent.
+
+        Public because callers deciding whether a source was health-checked must
+        resolve the same URL this parser would use.
+        """
+
         url = re.search(r"https?://[^\s)]+", rules)
         return url.group(0).rstrip(".,") if url else None
+
+    def _source_from_rules(self, rules: str) -> str | None:
+        return self.source_from_rules(rules)
 
     def _unit(self, rules: str) -> str | None:
         lower = rules.lower()

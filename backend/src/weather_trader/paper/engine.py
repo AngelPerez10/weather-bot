@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
@@ -370,12 +371,19 @@ class PaperTradingEngine:
         flow_seconds = self._settings.paper_passive_burst_flow_seconds
         cutoff = now - timedelta(seconds=history_seconds)
         recent_start = now - timedelta(seconds=flow_seconds)
+        # This runs on every book update and walks every tracked token, so a
+        # linear rescan here cost more than the rest of the reactor combined.
+        # The history is appended in time order, which makes expiry a prefix
+        # drop: locate the boundary and reslice only when something actually
+        # falls out. The retained items are identical either way.
         for token_id, history in list(self._burst_book_history.items()):
-            retained = [item for item in history if item.observed_at >= cutoff]
-            if retained:
-                self._burst_book_history[token_id] = retained[-200:]
-            else:
+            expired = bisect_left(history, cutoff, key=lambda item: item.observed_at)
+            if expired >= len(history):
                 self._burst_book_history.pop(token_id, None)
+                continue
+            start = max(expired, len(history) - 200)
+            if start:
+                self._burst_book_history[token_id] = history[start:]
 
         moving_tokens_by_event: dict[str, set[str]] = {}
         for token_id, history in self._burst_book_history.items():
@@ -849,6 +857,28 @@ class PaperTradingEngine:
         )
 
     def _fresh_first_mover_extrema(self, extrema: StationExtrema, now: datetime) -> bool:
+        return self._supporting_extrema_within(
+            extrema, now, self._settings.paper_first_mover_max_arrival_age_seconds
+        )
+
+    def _sealed_supporting_extrema(self, extrema: StationExtrema, now: datetime) -> bool:
+        """Whether the report still proves irreversibility, ignoring the race.
+
+        Monotonic impossibility is a claim about physics, not about latency: a
+        report showing the day's extreme already passed the strike stays true
+        while the observation itself remains the current extreme. Only the
+        first-mover tier needs the report to be seconds old.
+        """
+
+        return self._supporting_extrema_within(
+            extrema,
+            now,
+            self._settings.paper_monotonic_confirmation_max_arrival_age_seconds,
+        )
+
+    def _supporting_extrema_within(
+        self, extrema: StationExtrema, now: datetime, max_arrival_age_seconds: int
+    ) -> bool:
         observed_at = extrema.latest_observed_at or extrema.latest_received_at
         arrival_age = max(0, int((now - extrema.latest_received_at).total_seconds()))
         observation_lag = max(
@@ -856,7 +886,7 @@ class PaperTradingEngine:
             int((extrema.latest_received_at - observed_at).total_seconds()),
         )
         return bool(
-            arrival_age <= self._settings.paper_first_mover_max_arrival_age_seconds
+            arrival_age <= max_arrival_age_seconds
             and observation_lag
             <= self._settings.paper_first_mover_max_observation_lag_seconds
         )
@@ -949,12 +979,32 @@ class PaperTradingEngine:
             if item.strip()
         }
         source_extrema = candidate.secondary_extrema or (candidate.extrema,)
-        fresh_supporting_extrema = tuple(
+        supporting_extrema = tuple(
             extrema
             for extrema in source_extrema
             if (extrema.latest_source or "") in confirmation_sources
-            and self._fresh_first_mover_extrema(extrema, now)
             and self._outcome_is_monotonic_for_extrema(candidate, extrema)
+        )
+        fresh_supporting_extrema = tuple(
+            extrema
+            for extrema in supporting_extrema
+            if self._fresh_first_mover_extrema(extrema, now)
+        )
+        # The same reports, held only to the irreversibility budget. These never
+        # promote the first-mover tier; they only attest that the outcome is
+        # already sealed so the monotonic entry style stays available after the
+        # 20-second race window has closed.
+        sealed_supporting_extrema = tuple(
+            extrema
+            for extrema in supporting_extrema
+            if self._sealed_supporting_extrema(extrema, now)
+        )
+        secondary_monotonic_confirmation = bool(
+            self._settings.paper_first_mover_secondary_enabled
+            and any(
+                (extrema.latest_source or "") in single_sources
+                for extrema in sealed_supporting_extrema
+            )
         )
         supporting_sources = tuple(
             sorted({extrema.latest_source or "" for extrema in fresh_supporting_extrema})
@@ -1129,7 +1179,7 @@ class PaperTradingEngine:
             historical_exit_seconds,
             projected_exit_seconds,
         )
-        monotonic_confirmation = primary_monotonic_confirmation or secondary_first_mover or (
+        monotonic_confirmation = primary_monotonic_confirmation or secondary_first_mover or secondary_monotonic_confirmation or (
             not self._settings.paper_require_primary_source_confirmation
             and ((candidate.outcome == "No" and impossible) or (candidate.outcome == "Yes" and certain))
         )
@@ -1473,12 +1523,31 @@ class PaperTradingEngine:
         )
         # A thin 0.99 ask queue is useful ranking information, but it does not
         # predict that a buyer will arrive. Forecast-only candidates need an
-        # observed 0.99 demand burst or a calibrated passive model; only a
-        # newly received irreversible weather report may anticipate that flow.
+        # observed 0.99 demand burst or a calibrated passive model; only an
+        # irreversible weather report may anticipate that flow.
+        #
+        # Requiring flow that is already visible cannot be met at the only
+        # moment worth entering: the 0.99 bid wall forms *after* the report is
+        # priced in, so a gate waiting for it rejects every correct entry and
+        # then never learns otherwise. A sealed outcome is the evidence that the
+        # wall is coming; if it is slow, the position still resolves in our
+        # favour, so the cost is locked capital rather than a loss.
+        # Opt-in, and only for a candidate the forecast gate has already
+        # confirmed at its own probability floor (paper_forecast_min_probability).
+        # This is not the sealed case above: the forecast can still be the rare
+        # miss, so sizing carries a separate cap (see _entry_order) rather than
+        # the full per-order budget.
+        probabilistic_flow_bypass = bool(
+            self._settings.paper_probabilistic_entry_enabled
+            and fast_forecast_confirmation
+            and not monotonic_confirmation
+        )
         projected_flow_ready = bool(
             first_mover_observation
+            or monotonic_confirmation
             or confirmed_exit_flow_ready
             or learned_passive_burst_ready
+            or probabilistic_flow_bypass
         )
         rapid_exit_book_ready = rapid_exit_structural_ready and projected_flow_ready
         if self._settings.paper_require_passive_burst and not passive_burst_ready:
@@ -1666,6 +1735,7 @@ class PaperTradingEngine:
             first_mover_tier=first_mover_tier,
             confirming_sources=confirming_sources,
             primary_source_disagreement=source_disagreement,
+            probabilistic_entry=probabilistic_flow_bypass,
         )
 
     @staticmethod
@@ -1793,6 +1863,11 @@ class PaperTradingEngine:
             (
                 self._settings.paper_anomaly_max_order_notional
                 if anomaly_entry
+                else self._max_order_notional()
+            ),
+            (
+                self._settings.paper_probabilistic_entry_max_order_notional
+                if signal.probabilistic_entry
                 else self._max_order_notional()
             ),
             self._available_to_deploy(),

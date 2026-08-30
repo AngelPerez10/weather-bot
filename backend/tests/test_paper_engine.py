@@ -708,7 +708,7 @@ def test_observation_strategy_rejects_a_different_station_than_market_rules() ->
     assert "market_station_mismatch" in engine.signals[-1].reasons
 
 
-def test_rapid_exit_book_rejects_thin_queue_without_real_buy_flow() -> None:
+def test_rapid_exit_book_rejects_oversized_queue_but_enters_sealed_thin_queue() -> None:
     now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
     slow = _candidate(now, ".95", ".96", bid_size="100", ask_size="1200")
     slow.book.asks[Decimal("0.99")] = Decimal(1200)
@@ -724,17 +724,24 @@ def test_rapid_exit_book_rejects_thin_queue_without_real_buy_flow() -> None:
         paper_first_mover_enabled=False,
     )
 
+    # A queue above the structural cap is still refused outright: too many
+    # shares sit ahead of us at 0.99 for the exit to be quick.
     slow_engine = PaperTradingEngine(settings)
     slow_engine.cycle([slow], now)
 
     assert slow_engine.account(now).open_positions == 0
     assert "rapid_exit_book_not_ready" in slow_engine.signals[-1].reasons
 
+    # A thin queue with no observed buy flow is no longer a veto once the
+    # outcome is monotonically sealed. Demand at 0.99 forms *after* the report
+    # is priced in, so requiring it beforehand rejects every correct entry.
     fast_engine = PaperTradingEngine(settings)
     fast_engine.cycle([fast], now)
 
-    assert fast_engine.account(now).open_positions == 0
-    assert "thin_exit_queue_without_real_buy_flow" in fast_engine.signals[-1].reasons
+    signal = fast_engine.signals[-1]
+    assert signal.recent_buy_flow_shares == 0
+    assert "thin_exit_queue_without_real_buy_flow" not in signal.reasons
+    assert fast_engine.account(now).open_positions == 1
 
 
 def test_rapid_exit_flow_accepts_queue_only_when_recent_buys_can_clear_it() -> None:
@@ -753,10 +760,16 @@ def test_rapid_exit_flow_accepts_queue_only_when_recent_buys_can_clear_it() -> N
         paper_first_mover_enabled=False,
     )
 
+    # No observed flow, but the outcome is sealed: the projection still reports
+    # the pessimistic 900s because nothing has traded, yet that alone no longer
+    # blocks the entry.
     idle_engine = PaperTradingEngine(settings)
     idle_engine.cycle([candidate], now)
-    assert idle_engine.account(now).open_positions == 0
-    assert "rapid_exit_flow_too_slow" in idle_engine.signals[-1].reasons
+    idle_signal = idle_engine.signals[-1]
+    assert idle_signal.recent_buy_flow_shares == 0
+    assert idle_signal.projected_exit_seconds == Decimal(900)
+    assert "rapid_exit_flow_too_slow" not in idle_signal.reasons
+    assert idle_engine.account(now).open_positions == 1
 
     flowing_engine = PaperTradingEngine(settings)
     earlier = now - timedelta(seconds=6)
@@ -775,6 +788,46 @@ def test_rapid_exit_flow_accepts_queue_only_when_recent_buys_can_clear_it() -> N
     assert flowing_engine.signals[-1].burst_buy_acceleration == Decimal(1000)
     assert flowing_engine.signals[-1].burst_exit_queue_reduction == Decimal(100)
     assert flowing_engine.signals[-1].projected_exit_seconds < Decimal(60)
+
+
+def test_rapid_exit_flow_still_required_without_monotonic_confirmation() -> None:
+    """Sealing the outcome is what lifts the flow gate -- nothing else does.
+
+    Without a confirmation that the outcome is already irreversible, an entry
+    still has to show it can actually get out, so the flow requirement must
+    keep rejecting a silent book.
+    """
+
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    candidate = _candidate(now, ".95", ".96", bid_size="100", ask_size="100")
+    candidate.book.asks[Decimal("0.99")] = Decimal(500)
+    # Age the supporting report past the irreversibility budget so neither the
+    # first-mover tier nor the sealed route can vouch for it.
+    stale = replace(
+        candidate.extrema, latest_received_at=now - timedelta(seconds=600)
+    )
+    candidate = replace(candidate, extrema=stale, primary_extrema=stale)
+
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_correction_buffer=Decimal(0),
+            paper_monotonic_flash_entry=True,
+            paper_require_rapid_exit_book=True,
+            paper_rapid_exit_thin_queue_shares=Decimal(50),
+            paper_rapid_exit_max_visible_queue_shares=Decimal(1000),
+            paper_rapid_exit_max_projected_seconds=60,
+            paper_first_mover_enabled=False,
+            paper_monotonic_confirmation_max_arrival_age_seconds=30,
+        )
+    )
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is False
+    assert "rapid_exit_flow_too_slow" in signal.reasons
+    assert engine.account(now).open_positions == 0
 
 
 def test_passive_burst_warmup_does_not_open_bootstrap_position() -> None:
@@ -827,11 +880,14 @@ def test_lower_price_buy_flow_does_not_fake_fast_099_exit() -> None:
         [MarketTrade("no", Decimal("0.96"), Decimal(1000), "BUY", now)],
     )
 
+    # The protection under test is the flow accounting itself: a 1000-share BUY
+    # at 0.96 must never be counted as demand able to clear the 0.99 queue.
+    # That still holds -- the flow reads zero and the projection stays at the
+    # pessimistic 900s -- even though a sealed outcome now authorizes entry by
+    # a different route.
     signal = engine.signals[-1]
-    assert signal.allowed is False
     assert signal.recent_buy_flow_shares == 0
     assert signal.projected_exit_seconds == Decimal(900)
-    assert "rapid_exit_flow_too_slow" in signal.reasons
 
 
 def test_passive_burst_gate_authorizes_learned_multimarket_burst() -> None:
@@ -1882,3 +1938,155 @@ def test_structural_rejection_names_the_condition_that_failed() -> None:
     assert "rapid_exit_structural_spread_too_wide" in reasons
     assert "rapid_exit_structural_book_stale" not in reasons
     assert "rapid_exit_structural_no_ask" not in reasons
+
+
+def test_passive_history_expiry_matches_a_full_rescan() -> None:
+    """The prefix drop must retain exactly what a linear filter would.
+
+    Expiry runs on every book update across every tracked token, so it uses a
+    boundary search rather than rebuilding each list. That is only safe while
+    it keeps the identical items, including the 200-entry cap.
+    """
+
+    from weather_trader.paper.engine import _BurstBookObservation
+
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    now = datetime(2026, 8, 29, 12, 0, tzinfo=UTC)
+    window = engine._settings.paper_passive_burst_history_seconds
+    cutoff = now - timedelta(seconds=window)
+
+    def observation(seconds_ago: float) -> _BurstBookObservation:
+        return _BurstBookObservation(
+            observed_at=now - timedelta(seconds=seconds_ago),
+            event_id="e1",
+            best_bid=Decimal("0.5"),
+            best_ask=Decimal("0.6"),
+            exit_queue=Decimal(0),
+        )
+
+    histories = {
+        # Straddles the boundary, entirely fresh, entirely stale, and long
+        # enough that the cap bites before the window does.
+        "mixed": [observation(age) for age in (window + 30, window + 1, 5, 1)],
+        "fresh": [observation(age) for age in (9, 6, 3)],
+        "stale": [observation(age) for age in (window + 5, window + 2)],
+        "capped": [observation(window - i * 0.1) for i in range(260)],
+    }
+    engine._burst_book_history = {k: list(v) for k, v in histories.items()}
+    expected = {}
+    for token_id, history in histories.items():
+        retained = [item for item in history if item.observed_at >= cutoff]
+        if retained:
+            expected[token_id] = retained[-200:]
+
+    engine._observe_passive_candidates([], now)
+
+    assert engine._burst_book_history == expected
+    assert "stale" not in engine._burst_book_history
+    assert len(engine._burst_book_history["capped"]) == 200
+
+
+def test_probabilistic_entry_stays_blocked_without_flow_evidence_by_default() -> None:
+    """A forecast-confirmed, non-sealed candidate needs the opt-in lane.
+
+    Requiring rapid-exit book readiness (the production setting) without any
+    observed buy flow, first-mover report or passive-burst confirmation must
+    still reject this candidate when the probabilistic lane is off -- the
+    default -- exactly as it did before that lane existed.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".95", ".97", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 182,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=False,
+            paper_require_rapid_exit_book=True,
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 0
+    assert engine.account(now).open_orders == 0
+
+
+def test_probabilistic_entry_lane_enters_capped_when_enabled() -> None:
+    """Enabling the lane admits the same candidate, sized to its own cap.
+
+    The forecast confidence is real evidence, but not the sealed guarantee a
+    monotonic entry has, so this must land at the dedicated probabilistic cap
+    rather than the general per-order budget.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".95", ".97", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 182,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=False,
+            paper_require_rapid_exit_book=True,
+            paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_entry_max_order_notional=Decimal(10),
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 1
+    position = engine.positions["market-1"]
+    notional = position.shares * position.average_entry
+    assert notional <= Decimal(10) + Decimal("0.01")
+    assert engine.signals[-1].probabilistic_entry is True
