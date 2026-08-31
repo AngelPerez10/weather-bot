@@ -32,7 +32,16 @@ class Database:
 
     def __init__(self, url: str) -> None:
         self.engine: AsyncEngine = create_async_engine(
-            normalize_async_database_url(url), pool_pre_ping=True
+            normalize_async_database_url(url),
+            pool_pre_ping=True,
+            # The managed Postgres side (Render) silently drops idle
+            # connections; pool_pre_ping catches a dead one but the replaced
+            # connection can still land mid-handshake in a state Postgres
+            # reports as InvalidAuthorizationSpecificationError rather than a
+            # clean "connection closed". Recycling proactively, well inside
+            # that idle window, keeps the pool from ever offering a
+            # connection old enough to hit it.
+            pool_recycle=180,
         )
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
