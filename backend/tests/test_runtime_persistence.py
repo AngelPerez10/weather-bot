@@ -278,6 +278,7 @@ def _contractual_runtime(now: datetime) -> DiscoveryRuntime:
     runtime._settings = Settings(execution_mode="paper")
     runtime._primary_extrema_cache = {}
     runtime._nws_extrema_cache = {}
+    runtime._intl_timeseries_extrema_cache = {}
     runtime._twc_weather_cache = {}
     runtime._weather_confirmed_at = {}
     runtime._weather = type("WeatherStub", (), {"name": "noaa_aviation_weather"})()
@@ -390,6 +391,89 @@ def test_timeseries_market_falls_back_to_metar_outside_nws_coverage() -> None:
 
     assert extrema is not None
     assert extrema.latest_source == "noaa_aviation_weather"
+
+
+def test_intl_timeseries_market_prefers_the_weather_gov_synoptic_feed() -> None:
+    """A non-US weather.gov market must read the Synoptic feed behind that page,
+    not silently drop to METAR-only with no contractual confirmation."""
+
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+    spec = ResolutionSpec(
+        market_id="madrid-timeseries",
+        station_id="LEMD",
+        timezone="UTC",
+        local_date=now.date(),
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=lemd",
+        original_rules="rules",
+        rules_hash="hash",
+    )
+
+    runtime = _contractual_runtime(now)
+    runtime._weather_cache = {
+        ("LEMD", "obs-1"): Observation(
+            station_id="LEMD",
+            observed_at=now,
+            received_at=now,
+            provider_received_at=now,
+            temperature_celsius=Decimal(28),
+            temperature_original=Decimal(28),
+            original_unit="C",
+            source="noaa_aviation_weather",
+            raw_report="METAR LEMD",
+        )
+    }
+    runtime._intl_timeseries_extrema_cache = {
+        ("LEMD", now.date()): StationExtrema(
+            station_id="LEMD",
+            local_date=now.date(),
+            maximum_celsius=Decimal(35),
+            minimum_celsius=Decimal(19),
+            latest_received_at=now,
+            latest_observed_at=now,
+            latest_source="weather_gov_wrh_timeseries",
+        )
+    }
+
+    secondary = runtime._secondary_extrema_by_source("LEMD", "UTC", now.date())
+    extrema = runtime._contractual_extrema(spec, secondary)
+
+    assert extrema is not None
+    assert extrema.latest_source == "weather_gov_wrh_timeseries"
+    assert extrema.maximum_celsius == Decimal(35)
+
+
+def test_intl_timeseries_specs_selects_non_us_stations_only() -> None:
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+
+    def _spec(market_id: str, station_id: str) -> ResolutionSpec:
+        return ResolutionSpec(
+            market_id=market_id,
+            station_id=station_id,
+            timezone="UTC",
+            local_date=now.date(),
+            resolution_source=(
+                f"https://www.weather.gov/wrh/timeseries?site={station_id.lower()}"
+            ),
+            original_rules="rules",
+            rules_hash="hash",
+        )
+
+    runtime = _contractual_runtime(now)
+    runtime._read_model = type(
+        "ReadModelStub",
+        (),
+        {
+            "specs": {
+                "madrid": _spec("madrid", "LEMD"),
+                "tokyo": _spec("tokyo", "RJTT"),
+                "chicago": _spec("chicago", "KORD"),
+            }
+        },
+    )()
+    runtime._is_market_local_today = lambda spec, now: True
+
+    stations = {station for station, _, _ in runtime._intl_timeseries_specs(now)}
+    assert stations == {"LEMD", "RJTT"}
 
 
 def test_wunderground_market_still_requires_the_wunderground_table() -> None:

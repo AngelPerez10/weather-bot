@@ -71,6 +71,7 @@ from weather_trader.weather import (
     SynopticObservationProvider,
     TgftpObservationProvider,
     WeatherCompanyObservationProvider,
+    WeatherGovTimeseriesProvider,
     WeatherProviderError,
     WeatherUndergroundDailyProvider,
 )
@@ -335,6 +336,23 @@ class DiscoveryRuntime:
         self._paper_nws_refresh_error: str | None = None
         self._paper_nws_station_count = 0
         self._paper_nws_last_refresh_at: datetime | None = None
+        # Same contractual role as _nws_weather, for the non-US ("K") stations
+        # api.weather.gov cannot serve. Kept in its own cache because the NWS
+        # cache is pruned against the K-only key set.
+        self._weather_gov_timeseries = (
+            WeatherGovTimeseriesProvider(
+                token=settings.weather_gov_timeseries_token,
+                base_url=str(settings.weather_gov_timeseries_base_url),
+                timeout_seconds=settings.http_timeout_seconds,
+            )
+            if settings.weather_gov_timeseries_enabled
+            and settings.weather_gov_timeseries_token.strip()
+            else None
+        )
+        self._intl_timeseries_extrema_cache: dict[tuple[str, date], StationExtrema] = {}
+        self._paper_intl_timeseries_refresh_error: str | None = None
+        self._paper_intl_timeseries_station_count = 0
+        self._paper_intl_timeseries_last_refresh_at: datetime | None = None
         open_meteo_api_key = (
             settings.open_meteo_api_key.get_secret_value()
             if settings.open_meteo_api_key is not None
@@ -575,6 +593,13 @@ class DiscoveryRuntime:
                         name="weather-nws-contractual",
                     )
                 )
+            if self._weather_gov_timeseries is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_intl_timeseries(),
+                        name="weather-intl-timeseries-contractual",
+                    )
+                )
             if self._checkwx_corroboration is not None:
                 self._tasks.append(
                     asyncio.create_task(
@@ -648,6 +673,8 @@ class DiscoveryRuntime:
             await self._checkwx_corroboration.aclose()
         if self._nws_weather is not None:
             await self._nws_weather.aclose()
+        if self._weather_gov_timeseries is not None:
+            await self._weather_gov_timeseries.aclose()
         await self._source_verifier.aclose()
         await self._forecast.aclose()
         await self._database.close()
@@ -1858,6 +1885,110 @@ class DiscoveryRuntime:
                 )
             await asyncio.sleep(float(self._settings.nws_refresh_seconds))
 
+    def _intl_timeseries_specs(
+        self, now: datetime
+    ) -> list[tuple[str, date, str]]:
+        """Non-US stations whose rules name the weather.gov timeseries page.
+
+        The US ("K") stations stay on api.weather.gov via _nws_contractual_specs;
+        everything else here goes to the Synoptic-backed feed that the same page
+        actually reads from.
+        """
+
+        keys: list[tuple[str, date, str]] = []
+        seen: set[tuple[str, date]] = set()
+        for spec in self._read_model.specs.values():
+            source = (spec.resolution_source or "").casefold()
+            if "weather.gov/wrh/timeseries" not in source:
+                continue
+            station_id = (spec.station_id or "").upper()
+            if (
+                len(station_id) != 4
+                or not station_id.isalpha()
+                or station_id.startswith("K")
+                or spec.local_date is None
+                or not spec.timezone
+            ):
+                continue
+            if not self._is_market_local_today(spec, now):
+                continue
+            key = (station_id, spec.local_date)
+            if key in seen:
+                continue
+            seen.add(key)
+            keys.append((station_id, spec.local_date, spec.timezone))
+        return keys[: self._settings.weather_gov_timeseries_max_stations]
+
+    async def _refresh_intl_timeseries(self, now: datetime) -> None:
+        """Refresh contractual extrema for international timeseries markets."""
+
+        if self._weather_gov_timeseries is None:
+            return
+        keys = self._intl_timeseries_specs(now)
+        self._paper_intl_timeseries_station_count = len(
+            {station for station, _, _ in keys}
+        )
+        if not keys:
+            self._intl_timeseries_extrema_cache = {}
+            self._paper_intl_timeseries_refresh_error = None
+            self._paper_intl_timeseries_last_refresh_at = now
+            return
+        results = await asyncio.gather(
+            *(
+                self._weather_gov_timeseries.daily_extrema(
+                    station_id=station_id,
+                    timezone=timezone,
+                    local_date=local_date,
+                )
+                for station_id, local_date, timezone in keys
+            ),
+            return_exceptions=True,
+        )
+        failures: list[str] = []
+        for (station_id, local_date, _), result in zip(keys, results, strict=True):
+            if isinstance(result, BaseException):
+                failures.append(f"{station_id}:{type(result).__name__}")
+                continue
+            self._intl_timeseries_extrema_cache[(station_id, local_date)] = (
+                StationExtrema(
+                    station_id=station_id,
+                    local_date=local_date,
+                    maximum_celsius=result.maximum_celsius,
+                    minimum_celsius=result.minimum_celsius,
+                    latest_received_at=result.fetched_at,
+                    latest_observed_at=result.latest_observed_at,
+                    latest_provider_received_at=result.fetched_at,
+                    latest_source=self._weather_gov_timeseries.name,
+                )
+            )
+        active = {(station_id, local_date) for station_id, local_date, _ in keys}
+        self._intl_timeseries_extrema_cache = {
+            key: value
+            for key, value in self._intl_timeseries_extrema_cache.items()
+            if key in active
+        }
+        self._paper_intl_timeseries_refresh_error = (
+            ",".join(sorted(failures)[:10]) or None
+        )
+        self._paper_intl_timeseries_last_refresh_at = now
+
+    async def _run_intl_timeseries(self) -> None:
+        """Poll the international contractual feed apart from the trading cycle."""
+
+        while True:
+            try:
+                await self._refresh_intl_timeseries(datetime.now(UTC))
+            except Exception as exc:  # noqa: BLE001 - keep the feed task alive
+                self._paper_intl_timeseries_refresh_error = type(exc).__name__
+                logger.warning(
+                    "international timeseries refresh unavailable; "
+                    "METAR remains active: %s",
+                    exc,
+                )
+            await asyncio.sleep(
+                float(self._settings.weather_gov_timeseries_refresh_seconds)
+            )
+
     async def _refresh_twc_weather(
         self, now: datetime, station_ids: list[str]
     ) -> None:
@@ -2373,11 +2504,16 @@ class DiscoveryRuntime:
             return None
         # api.weather.gov is the feed behind the very page these rules name, and
         # it publishes about every five minutes rather than every half hour, so
-        # prefer it whenever it covers this station. Only US stations are
-        # served, so everything else still falls back to the METAR feed.
+        # prefer it whenever it covers this station (US "K" stations only).
         nws = self._nws_extrema_cache.get((station_id, spec.local_date))
         if nws is not None:
             return nws
+        # Non-US stations: the same weather.gov timeseries page is served by
+        # Synoptic's stations/timeseries endpoint, which this feed reads with
+        # weather.gov's own public token. Only METAR remains as the last resort.
+        intl = self._intl_timeseries_extrema_cache.get((station_id, spec.local_date))
+        if intl is not None:
+            return intl
         return next(
             (
                 extrema
@@ -3814,6 +3950,23 @@ class DiscoveryRuntime:
             "paper_nws_last_refresh_at": (
                 self._paper_nws_last_refresh_at.isoformat()
                 if self._paper_nws_last_refresh_at is not None
+                else None
+            ),
+            "paper_intl_timeseries_enabled": int(
+                self._weather_gov_timeseries is not None
+            ),
+            "paper_intl_timeseries_station_count": (
+                self._paper_intl_timeseries_station_count
+            ),
+            "paper_intl_timeseries_extrema_cache_count": len(
+                self._intl_timeseries_extrema_cache
+            ),
+            "paper_intl_timeseries_refresh_error": (
+                self._paper_intl_timeseries_refresh_error
+            ),
+            "paper_intl_timeseries_last_refresh_at": (
+                self._paper_intl_timeseries_last_refresh_at.isoformat()
+                if self._paper_intl_timeseries_last_refresh_at is not None
                 else None
             ),
             "paper_twc_weather_enabled": int(self._twc_weather is not None),

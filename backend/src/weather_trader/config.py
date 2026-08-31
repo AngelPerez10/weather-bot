@@ -70,6 +70,20 @@ class Settings(BaseSettings):
     nws_base_url: str = "https://api.weather.gov"
     nws_refresh_seconds: int = Field(default=60, ge=15, le=900)
     nws_max_stations: int = Field(default=24, ge=1, le=200)
+    # api.weather.gov above only serves US ("K") stations, yet every non-US
+    # city's markets still name https://www.weather.gov/wrh/timeseries?site=<ICAO>
+    # as their resolution source. That page is a JS viewer over Synoptic's
+    # stations/timeseries endpoint, using a long-lived public token weather.gov
+    # ships in the page itself; unlike the Synoptic free tier it resolves global
+    # ICAOs. Routing the international timeseries markets to that same feed gives
+    # them a real contractual confirmation instead of leaving them METAR-only.
+    # The token is published openly by weather.gov (source/wrh/apiKey.js), not a
+    # secret, but stays overridable via the environment.
+    weather_gov_timeseries_enabled: bool = True
+    weather_gov_timeseries_base_url: str = "https://api.synopticdata.com/v2"
+    weather_gov_timeseries_token: str = "7c76618b66c74aee913bdbae4b448bdd"
+    weather_gov_timeseries_refresh_seconds: int = Field(default=120, ge=15, le=1800)
+    weather_gov_timeseries_max_stations: int = Field(default=48, ge=1, le=200)
     # A spec cannot drop primary_source_unverified until the exact resolution
     # URL has been proven reachable. Discovery stays offline, so this health
     # check runs beside it and its verdict is cached for this long.

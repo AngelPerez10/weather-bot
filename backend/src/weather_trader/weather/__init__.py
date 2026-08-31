@@ -21,6 +21,7 @@ from .validation import (
     StationValidator,
 )
 from .weather_company import WeatherCompanyObservationProvider
+from .weather_gov_timeseries import WeatherGovTimeseriesProvider
 from .wunderground import PrimaryDailyExtrema, WeatherUndergroundDailyProvider
 
 __all__ = [
@@ -44,6 +45,7 @@ __all__ = [
     "SynopticObservationProvider",
     "TgftpObservationProvider",
     "WeatherCompanyObservationProvider",
+    "WeatherGovTimeseriesProvider",
     "WeatherProvider",
     "WeatherProviderError",
     "WeatherProviderRegistry",
