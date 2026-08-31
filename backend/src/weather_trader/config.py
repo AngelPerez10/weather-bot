@@ -375,6 +375,23 @@ class Settings(BaseSettings):
     paper_first_mover_single_source_probability: Decimal = Field(
         default=Decimal("0.997"), ge=0, le=1
     )
+    # The Austin KAUS loss (2026-08-31, -$8.16) was a single_source tier entry
+    # that fired the instant one fast feed crossed the threshold, at 26c, then
+    # collapsed to 5c within 44 minutes once the market made clear it
+    # disagreed -- the same "trust one unconfirmed reading" shape as the NYC
+    # primary-source loss, just on the secondary side. The fast feeds
+    # (noaa_aviation_weather, checkwx_metar, nws_tgftp_metar, synoptic_data)
+    # all refresh on a ~15s cadence and decode the same real-world METAR
+    # stream independently, so a genuine threshold crossing is normally
+    # picked up by a second one within a cycle or two -- promoting the entry
+    # to the two_source tier's tighter pricing instead. Holding a lone
+    # single-source reading for this long before it is allowed to fire alone
+    # gives that second, independent confirmation a real chance to arrive
+    # first; it does not block the entry past this window, only delays it.
+    # Zero restores the old fire-immediately behavior.
+    paper_first_mover_single_source_confirmation_seconds: float = Field(
+        default=20.0, ge=0, le=120
+    )
     paper_first_mover_two_source_probability: Decimal = Field(
         default=Decimal("0.999"), ge=0, le=1
     )

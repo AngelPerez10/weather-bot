@@ -124,6 +124,14 @@ class PaperTradingEngine:
         # every station it newly qualifies enters in the same instant.
         self._last_probabilistic_entry_at: datetime | None = None
         self._passive_burst_features: dict[str, _PassiveBurstFeatures] = {}
+        # First moment a token's *only* fresh confirming source crossed the
+        # monotonic threshold, cleared the instant that stops being true --
+        # either the reading reverses/goes stale, or a second source shows up
+        # and promotes the token to the two_source tier instead. Lets a lone
+        # single-source signal wait out
+        # paper_first_mover_single_source_confirmation_seconds for
+        # independent corroboration before it is allowed to fire alone.
+        self._single_source_pending_since: dict[str, datetime] = {}
         self._passive_analytics_dirty = False
         self._last_passive_checkpoint_at: datetime | None = None
         self.cash = settings.paper_bankroll
@@ -1045,6 +1053,25 @@ class PaperTradingEngine:
             and any(source in single_sources for source in supporting_sources)
         ):
             secondary_first_mover_tier = "single_source"
+        single_source_awaiting_corroboration = False
+        if secondary_first_mover_tier == "single_source":
+            confirmation_seconds = (
+                self._settings.paper_first_mover_single_source_confirmation_seconds
+            )
+            pending_since = self._single_source_pending_since.get(candidate.token_id)
+            if pending_since is None:
+                self._single_source_pending_since[candidate.token_id] = now
+                pending_since = now
+            elapsed = (now - pending_since).total_seconds()
+            if elapsed < confirmation_seconds:
+                # A second, independent fast source still has this window to
+                # show up and promote the token to two_source. If it doesn't,
+                # the single_source tier still fires once the window elapses
+                # -- this delays a lone reading, it never blocks it outright.
+                single_source_awaiting_corroboration = True
+                secondary_first_mover_tier = "none"
+        else:
+            self._single_source_pending_since.pop(candidate.token_id, None)
         secondary_first_mover = secondary_first_mover_tier != "none"
         selected_secondary = (
             max(fresh_supporting_extrema, key=lambda item: item.latest_received_at)
@@ -1053,6 +1080,8 @@ class PaperTradingEngine:
         )
 
         source_reasons: list[str] = []
+        if single_source_awaiting_corroboration:
+            source_reasons.append("first_mover_single_source_awaiting_corroboration")
         if self._settings.paper_require_primary_source_confirmation:
             if (primary is None or not primary_identity_matches) and not secondary_first_mover:
                 source_reasons.append("primary_source_confirmation_unavailable")

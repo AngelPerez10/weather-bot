@@ -1173,6 +1173,7 @@ def test_fresh_single_secondary_source_uses_bounded_first_mover_lane() -> None:
             paper_first_mover_single_source_enabled=True,
             paper_first_mover_max_observation_lag_seconds=900,
             paper_first_mover_single_source_max_order_notional=Decimal(5),
+            paper_first_mover_single_source_confirmation_seconds=0,
             paper_quarantined_station_ids="",
         )
     )
@@ -1187,6 +1188,123 @@ def test_fresh_single_secondary_source_uses_bounded_first_mover_lane() -> None:
     assert signal.model_probability == Decimal("0.997")
     assert engine.account(now).open_positions == 1
     assert engine.account(now).deployed <= Decimal(5)
+
+
+def test_lone_single_source_reading_waits_for_corroboration_before_firing() -> None:
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
+    secondary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now - timedelta(seconds=600),
+        latest_received_at=now,
+        latest_source="noaa_aviation_weather",
+    )
+    candidate = replace(
+        candidate,
+        extrema=secondary,
+        secondary_extrema=(secondary,),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+    )
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_primary_source_confirmation=True,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_first_mover_secondary_enabled=True,
+        paper_first_mover_single_source_enabled=True,
+        paper_first_mover_max_observation_lag_seconds=900,
+        paper_first_mover_single_source_max_order_notional=Decimal(5),
+        paper_first_mover_single_source_confirmation_seconds=20,
+        paper_quarantined_station_ids="",
+    )
+    engine = PaperTradingEngine(settings)
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is False
+    assert "first_mover_single_source_awaiting_corroboration" in signal.reasons
+    assert engine.account(now).open_positions == 0
+
+    # A second, independent source confirms the same crossing 5s later --
+    # this should now fire immediately as the stronger two_source tier
+    # instead of waiting out the rest of the corroboration window.
+    later = now + timedelta(seconds=5)
+    later_candidate = _candidate(later, ".91", ".92", bid_size="100", ask_size="100")
+    later_secondary = replace(secondary, latest_received_at=later)
+    twc = replace(
+        secondary,
+        latest_observed_at=later - timedelta(seconds=60),
+        latest_received_at=later,
+        latest_source="twc_currents_on_demand",
+    )
+    confirmed_candidate = replace(
+        later_candidate,
+        extrema=later_secondary,
+        secondary_extrema=(later_secondary, twc),
+        primary_extrema=replace(later_candidate.extrema, maximum_celsius=Decimal(23)),
+    )
+    engine.cycle([confirmed_candidate], later)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.first_mover_tier == "two_source"
+    assert engine.account(later).open_positions == 1
+
+
+def test_lone_single_source_reading_fires_once_the_wait_window_elapses() -> None:
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
+    secondary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now - timedelta(seconds=600),
+        latest_received_at=now,
+        latest_source="noaa_aviation_weather",
+    )
+    candidate = replace(
+        candidate,
+        extrema=secondary,
+        secondary_extrema=(secondary,),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+    )
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_primary_source_confirmation=True,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_first_mover_secondary_enabled=True,
+        paper_first_mover_single_source_enabled=True,
+        paper_first_mover_max_observation_lag_seconds=900,
+        paper_first_mover_single_source_max_order_notional=Decimal(5),
+        paper_first_mover_single_source_confirmation_seconds=20,
+        paper_quarantined_station_ids="",
+    )
+    engine = PaperTradingEngine(settings)
+
+    engine.cycle([candidate], now)
+    assert engine.signals[-1].allowed is False
+
+    # Still just the one source, but the wait window has now fully elapsed --
+    # the lone reading is allowed to fire rather than being blocked forever.
+    later = now + timedelta(seconds=21)
+    later_candidate = _candidate(later, ".91", ".92", bid_size="100", ask_size="100")
+    later_secondary = replace(secondary, latest_received_at=later)
+    later_candidate = replace(
+        later_candidate,
+        extrema=later_secondary,
+        secondary_extrema=(later_secondary,),
+        primary_extrema=replace(later_candidate.extrema, maximum_celsius=Decimal(23)),
+    )
+    engine.cycle([later_candidate], later)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.first_mover_tier == "single_source"
+    assert engine.account(later).open_positions == 1
 
 
 def test_two_secondary_sources_restore_normal_first_mover_sizing() -> None:
