@@ -232,7 +232,19 @@ class Settings(BaseSettings):
     # use their synthetic dates. When enabled, "today" is evaluated in each
     # market city's timezone, not in the operator/dashboard timezone.
     paper_current_date_only: bool = False
-    paper_require_monotonic_confirmation: bool = False
+    # Off by default meant the engine could enter purely on a forecast
+    # ensemble's statistical probability -- a genuine prediction about a
+    # temperature that hasn't happened yet -- with the same standing as an
+    # entry backed by an already-recorded, irreversible daily extreme. Those
+    # are fundamentally different bets: the observed-extreme lane is close to
+    # a fact once corroborated (which is what today's two corroboration
+    # gates protect), the ensemble lane is a forecast that can simply be
+    # wrong. Required unconditionally so every entry has to be backed by an
+    # actual observation of the day's extreme, not a prediction of it --
+    # this cuts trade volume (no more entries before the day's extreme has
+    # been recorded) in exchange for every remaining entry being as close to
+    # a settled fact as this market can offer.
+    paper_require_monotonic_confirmation: bool = True
     # A daily maximum/minimum cannot move backwards. Reference-style flash
     # entries may therefore treat a direct threshold breach as final without
     # waiting for an additional whole-degree cushion.

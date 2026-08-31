@@ -1775,7 +1775,13 @@ def test_reference_style_accepts_unanimous_three_model_ensemble() -> None:
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_forecast_flash_entry=False))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_forecast_flash_entry=False,
+        )
+    )
 
     engine.cycle([candidate], now)
 
@@ -1814,7 +1820,13 @@ def test_fresh_ensemble_can_use_last_valid_observation_within_one_hour() -> None
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_forecast_flash_entry=False))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_forecast_flash_entry=False,
+        )
+    )
 
     engine.cycle([candidate], now)
 
@@ -1889,6 +1901,7 @@ def test_fast_exit_path_requires_fresh_high_agreement_and_entry_depth() -> None:
     engine = PaperTradingEngine(
         Settings(
             execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
             paper_require_fast_exit_path=True,
             paper_forecast_flash_entry=True,
         )
@@ -1990,7 +2003,13 @@ def test_maximum_ensemble_entry_opens_at_reference_local_hour() -> None:
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_forecast_flash_entry=False))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_forecast_flash_entry=False,
+        )
+    )
 
     engine.cycle([candidate], now)
 
@@ -2035,7 +2054,13 @@ def test_minimum_ensemble_entry_uses_early_reference_local_hour() -> None:
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_forecast_flash_entry=False))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_forecast_flash_entry=False,
+        )
+    )
 
     engine.cycle([candidate], now)
 
