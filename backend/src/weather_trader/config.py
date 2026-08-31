@@ -31,6 +31,17 @@ class Settings(BaseSettings):
     checkwx_base_url: str = "https://api.checkwx.com"
     checkwx_api_key: SecretStr | None = None
     checkwx_daily_request_budget: int = Field(default=3_000, ge=200, le=500_000)
+    # CheckWX only ever ran as the fast-lane fallback, mutually exclusive with
+    # tgftp -- so with tgftp enabled (the normal case) a configured key sat
+    # completely idle. Unlike Synoptic (US-only on the free tier), CheckWX is
+    # a genuine global METAR aggregator, which is exactly the missing piece
+    # for international two-source corroboration. This runs it in parallel,
+    # purely as a second independent read to confirm/dispute the primary and
+    # fast-lane feeds -- never as anyone's fast lane. Off by default because
+    # it bills per request against the same account/budget above; turning it
+    # on is a deliberate choice, not a side effect of having a key configured.
+    checkwx_corroboration_enabled: bool = False
+    checkwx_corroboration_refresh_seconds: int = Field(default=90, ge=15, le=900)
     # TWC Standard trial: use Currents On Demand as an independent, fast
     # comparison and trigger. It never replaces the contractual WU table.
     twc_enabled: bool = False

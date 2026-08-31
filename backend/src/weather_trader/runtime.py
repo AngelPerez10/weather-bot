@@ -297,6 +297,20 @@ class DiscoveryRuntime:
             if settings.synoptic_enabled and synoptic_token
             else None
         )
+        # A separate instance from self._fast_weather: that one is exclusive
+        # with tgftp and races for speed, this one only ever runs alongside
+        # it as a slower, independent corroboration read -- the two must not
+        # share request-count/budget bookkeeping.
+        self._checkwx_corroboration = (
+            CheckWxObservationProvider(
+                checkwx_api_key,
+                base_url=str(settings.checkwx_base_url),
+                station_limit=settings.paper_fast_weather_station_count,
+                daily_request_budget=settings.checkwx_daily_request_budget,
+            )
+            if settings.checkwx_corroboration_enabled and checkwx_api_key
+            else None
+        )
         self._nws_weather = (
             NationalWeatherServiceProvider(
                 httpx.AsyncClient(
@@ -470,6 +484,11 @@ class DiscoveryRuntime:
         self._paper_synoptic_refresh_error: str | None = None
         self._paper_synoptic_station_count = 0
         self._paper_synoptic_covered_station_count = 0
+        self._paper_checkwx_corroboration_refresh_error: str | None = None
+        self._paper_checkwx_corroboration_station_count = 0
+        self._paper_checkwx_corroboration_covered_station_count = 0
+        self._paper_checkwx_corroboration_effective_interval_seconds: float | None = None
+        self._checkwx_corroboration_refreshed_at: datetime | None = None
         self._paper_forecast_refresh_error: str | None = None
         self._paper_forecast_refresh_ms: float | None = None
         self._paper_resolution_last_checked_at: datetime | None = None
@@ -556,6 +575,13 @@ class DiscoveryRuntime:
                         name="weather-nws-contractual",
                     )
                 )
+            if self._checkwx_corroboration is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_checkwx_corroboration(),
+                        name="weather-checkwx-corroboration",
+                    )
+                )
             self._tasks.append(asyncio.create_task(self._run_paper(), name="weather-paper-shadow"))
             self._tasks.append(
                 asyncio.create_task(
@@ -618,6 +644,8 @@ class DiscoveryRuntime:
             await self._twc_weather.aclose()
         if self._synoptic_weather is not None:
             await self._synoptic_weather.aclose()
+        if self._checkwx_corroboration is not None:
+            await self._checkwx_corroboration.aclose()
         if self._nws_weather is not None:
             await self._nws_weather.aclose()
         await self._source_verifier.aclose()
@@ -944,6 +972,65 @@ class DiscoveryRuntime:
                     type(exc).__name__,
                 )
             await asyncio.sleep(self._settings.synoptic_refresh_seconds)
+
+    async def _run_checkwx_corroboration(self) -> None:
+        """Poll CheckWX as a second, independent *global* station feed.
+
+        Synoptic's free tier only covers US stations, so it gives US markets
+        real two-source corroboration while international ones stay on a
+        single source. CheckWX is a genuine worldwide METAR aggregator, so
+        this closes that gap -- it never competes with tgftp for the fast
+        lane, it only ever confirms or disputes what the fast lane and
+        primary source already said. Billed per request, so calls are spread
+        across the day against the same budget as the fast-lane fallback use.
+        """
+
+        interval = self._settings.checkwx_corroboration_refresh_seconds
+        while True:
+            try:
+                if self._checkwx_corroboration is not None:
+                    now = datetime.now(UTC)
+                    station_ids = self._active_observation_station_ids(now)
+                    station_count = min(
+                        len(station_ids), self._checkwx_corroboration.station_limit
+                    )
+                    budget = self._checkwx_corroboration.daily_request_budget
+                    budget_interval = (
+                        86_400
+                        * self._checkwx_corroboration.requests_per_refresh(station_count)
+                        / budget
+                        if budget
+                        else 0.0
+                    )
+                    interval = max(
+                        self._settings.checkwx_corroboration_refresh_seconds,
+                        budget_interval,
+                    )
+                    self._paper_checkwx_corroboration_effective_interval_seconds = interval
+                    self._paper_checkwx_corroboration_station_count = len(station_ids)
+                    if (
+                        self._checkwx_corroboration_refreshed_at is None
+                        or (now - self._checkwx_corroboration_refreshed_at).total_seconds()
+                        >= interval
+                    ) and station_ids:
+                        observations = (
+                            await self._checkwx_corroboration.latest_observations_for_stations(
+                                station_ids
+                            )
+                        )
+                        self._ingest_weather_observations(observations, now)
+                        self._paper_checkwx_corroboration_covered_station_count = len(
+                            observations
+                        )
+                        self._paper_checkwx_corroboration_refresh_error = None
+                        self._checkwx_corroboration_refreshed_at = now
+            except Exception as exc:  # noqa: BLE001 - keep comparison task alive
+                self._paper_checkwx_corroboration_refresh_error = type(exc).__name__
+                logger.warning(
+                    "CheckWX corroboration refresh unavailable; execution feeds remain active: %s",
+                    type(exc).__name__,
+                )
+            await asyncio.sleep(interval)
 
     async def _run_paper_resolutions(self) -> None:
         """Reconcile inventory that has left active Gamma discovery."""
@@ -3773,6 +3860,26 @@ class DiscoveryRuntime:
             ),
             "paper_synoptic_station_count": self._paper_synoptic_station_count,
             "paper_synoptic_covered_station_count": self._paper_synoptic_covered_station_count,
+            "paper_checkwx_corroboration_enabled": int(
+                self._checkwx_corroboration is not None
+            ),
+            "paper_checkwx_corroboration_refresh_error": (
+                self._paper_checkwx_corroboration_refresh_error
+            ),
+            "paper_checkwx_corroboration_http_requests": (
+                self._checkwx_corroboration.request_count
+                if self._checkwx_corroboration is not None
+                else 0
+            ),
+            "paper_checkwx_corroboration_station_count": (
+                self._paper_checkwx_corroboration_station_count
+            ),
+            "paper_checkwx_corroboration_covered_station_count": (
+                self._paper_checkwx_corroboration_covered_station_count
+            ),
+            "paper_checkwx_corroboration_effective_interval_seconds": (
+                self._paper_checkwx_corroboration_effective_interval_seconds
+            ),
             "paper_twc_fast_compared_station_count": len(twc_fast_pairs),
             "paper_twc_fast_temperature_match_count": sum(
                 int(twc.temperature_celsius == fast.temperature_celsius)
