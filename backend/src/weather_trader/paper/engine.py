@@ -132,6 +132,15 @@ class PaperTradingEngine:
         # paper_first_mover_single_source_confirmation_seconds for
         # independent corroboration before it is allowed to fire alone.
         self._single_source_pending_since: dict[str, datetime] = {}
+        # Same idea, mirrored onto the primary/contractual source (the KNYC
+        # loss's lane): first moment the primary reading alone -- no fast
+        # secondary source in agreement -- crossed the monotonic threshold.
+        # Cleared the instant that stops being true, either because the
+        # reading reverses or a secondary source corroborates it. Lets a lone
+        # primary reading wait out
+        # paper_first_mover_primary_confirmation_seconds for that
+        # corroboration before it is allowed to fire alone.
+        self._primary_pending_since: dict[str, datetime] = {}
         self._passive_analytics_dirty = False
         self._last_passive_checkpoint_at: datetime | None = None
         self.cash = settings.paper_bankroll
@@ -1079,9 +1088,47 @@ class PaperTradingEngine:
             else None
         )
 
+        # Mirror image of the single-source gate above, but for the
+        # primary/contractual source: the KNYC loss came from a lone
+        # Wunderground/NOAA reading firing an entry the instant it crossed
+        # the monotonic threshold, with no independent source in agreement,
+        # and the reading was later corrected. Hold it the same way: if no
+        # fast secondary source is already backing it up, let it wait for one
+        # before it's trusted alone.
+        primary_only_monotonic = bool(
+            primary_monotonic_confirmation
+            and not secondary_first_mover
+            and not secondary_monotonic_confirmation
+        )
+        primary_awaiting_corroboration = False
+        if primary_only_monotonic:
+            confirmation_seconds = (
+                self._settings.paper_first_mover_primary_confirmation_seconds
+            )
+            primary_pending_since = self._primary_pending_since.get(candidate.token_id)
+            if primary_pending_since is None:
+                self._primary_pending_since[candidate.token_id] = now
+                primary_pending_since = now
+            elapsed = (now - primary_pending_since).total_seconds()
+            if elapsed < confirmation_seconds:
+                # A fast secondary source (noaa_aviation_weather,
+                # checkwx_metar, nws_tgftp_metar, synoptic_data) refreshes
+                # against the same real-world station every ~15s, so a
+                # genuine primary threshold crossing normally has time to
+                # pick up that corroboration within this window. If it
+                # doesn't, the primary reading still fires alone once the
+                # window elapses -- this delays it, it never blocks it
+                # outright.
+                primary_awaiting_corroboration = True
+                primary_monotonic_confirmation = False
+        else:
+            self._primary_pending_since.pop(candidate.token_id, None)
+
         source_reasons: list[str] = []
         if single_source_awaiting_corroboration:
             source_reasons.append("first_mover_single_source_awaiting_corroboration")
+        if primary_awaiting_corroboration:
+            source_reasons.append("first_mover_primary_awaiting_corroboration")
         if self._settings.paper_require_primary_source_confirmation:
             if (primary is None or not primary_identity_matches) and not secondary_first_mover:
                 source_reasons.append("primary_source_confirmation_unavailable")

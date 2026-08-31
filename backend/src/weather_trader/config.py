@@ -392,6 +392,19 @@ class Settings(BaseSettings):
     paper_first_mover_single_source_confirmation_seconds: float = Field(
         default=20.0, ge=0, le=120
     )
+    # Mirror of the field above, applied to the primary/contractual source
+    # instead of the fast secondary ones. The NYC KNYC loss was the same
+    # "trust one unconfirmed reading" shape as the Austin KAUS loss, just on
+    # the other side of the source split: a single Wunderground/NOAA reading
+    # fired an entry instantly, with no independent source backing it up,
+    # and the reading was later corrected. Holding a lone primary reading
+    # for this long before it can fire alone gives a fast secondary source
+    # (which refreshes on a ~15s cadence against the same real-world
+    # station) a real chance to corroborate it first. Zero restores the old
+    # fire-immediately behavior.
+    paper_first_mover_primary_confirmation_seconds: float = Field(
+        default=20.0, ge=0, le=120
+    )
     paper_first_mover_two_source_probability: Decimal = Field(
         default=Decimal("0.999"), ge=0, le=1
     )

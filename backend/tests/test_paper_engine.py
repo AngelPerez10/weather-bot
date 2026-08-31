@@ -89,7 +89,7 @@ def _candidate(
 
 def test_paper_engine_liquidates_full_position_at_099() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
     engine.cycle([_candidate(now, ".94", ".95")], now)
     assert engine.account(now).reserved_for_orders <= Decimal(12)
     assert engine.account(now).open_orders == 1
@@ -127,7 +127,7 @@ def test_paper_engine_liquidates_full_position_at_099() -> None:
 
 def test_disconnected_cycle_blocks_entries_but_keeps_exit_management() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
 
     engine.cycle(
         [_candidate(now, ".94", ".95")],
@@ -160,7 +160,7 @@ def test_disconnected_cycle_blocks_entries_but_keeps_exit_management() -> None:
 def test_maintenance_cycle_skips_duplicate_entry_evaluation() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     candidate = _candidate(now, ".94", ".95")
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
 
     _, signals = engine.cycle([candidate], now, evaluate_entries=False)
 
@@ -184,7 +184,7 @@ def test_current_date_only_uses_market_city_timezone() -> None:
         ),
         extrema=replace(candidate.extrema, local_date=date(2026, 8, 20)),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_current_date_only=True))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_current_date_only=True))
 
     engine.cycle([tokyo_candidate], now)
 
@@ -204,7 +204,7 @@ def test_current_date_only_rejects_tomorrow_in_market_city() -> None:
         ),
         extrema=replace(candidate.extrema, local_date=date(2026, 8, 20)),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_current_date_only=True))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_current_date_only=True))
 
     engine.cycle([mexico_tomorrow], now)
 
@@ -213,7 +213,7 @@ def test_current_date_only_rejects_tomorrow_in_market_city() -> None:
 
 def test_cycle_returns_new_signals_after_audit_buffer_reaches_limit() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
     _, first_signals = engine.cycle([_candidate(now, ".94", ".95")], now)
     assert len(first_signals) == 1
     engine.signals = [first_signals[0]] * 1000
@@ -232,7 +232,7 @@ def test_cycle_returns_new_signals_after_audit_buffer_reaches_limit() -> None:
 def test_market_update_returns_new_signals_after_audit_buffer_reaches_limit() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     candidate = _candidate(now, ".94", ".95")
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
     _, first_signals = engine.cycle([candidate], now)
     assert len(first_signals) == 1
     engine.signals = [first_signals[0]] * 1000
@@ -261,7 +261,7 @@ def test_fast_exit_waits_for_confirmed_later_book() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_fast_exit_liquidity=True,
         )
     )
@@ -313,7 +313,7 @@ def test_websocket_market_update_enters_and_exits_without_rest_cycle() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_fast_exit_liquidity=True,
             paper_max_order_notional=Decimal(20),
         )
@@ -366,7 +366,7 @@ def test_entry_immediately_arms_full_gtc_exit_and_real_buy_fills_it() -> None:
     candidate.book.asks[Decimal("0.99")] = Decimal(20)
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_monotonic_flash_entry=True,
@@ -399,7 +399,7 @@ def test_stop_loss_closes_position_after_sustained_adverse_repricing() -> None:
     candidate = _candidate(now, ".80", ".78", bid_size="50", ask_size="20")
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_monotonic_flash_entry=True,
@@ -449,7 +449,7 @@ def test_stop_loss_recovery_cancels_the_countdown() -> None:
     candidate = _candidate(now, ".80", ".78", bid_size="50", ask_size="20")
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_monotonic_flash_entry=True,
@@ -485,7 +485,7 @@ def test_stop_loss_recovery_cancels_the_countdown() -> None:
 def test_resting_exit_queue_shrinks_when_visible_asks_are_cancelled() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_monotonic_confirmation=True,
         paper_monotonic_correction_buffer=Decimal(0),
         paper_monotonic_flash_entry=True,
@@ -516,7 +516,7 @@ def test_resting_exit_queue_shrinks_when_visible_asks_are_cancelled() -> None:
 def test_restored_position_keeps_market_key_and_can_close() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_fast_exit_liquidity=True,
         paper_max_order_notional=Decimal(20),
     )
@@ -550,7 +550,7 @@ def test_irreversible_value_entry_does_not_require_prefilled_099_buyer() -> None
     candidate = _candidate(now, ".76", ".78", bid_size="20", ask_size="20")
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal("0.5"),
             paper_monotonic_flash_entry=True,
@@ -572,7 +572,7 @@ def test_entry_above_098_still_requires_prefilled_complete_exit() -> None:
     candidate = _candidate(now, ".97", ".985", bid_size="20", ask_size="20")
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal("0.5"),
             paper_monotonic_flash_entry=True,
@@ -598,7 +598,7 @@ def test_fast_exit_rejects_depth_that_cannot_close_complete_position() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_fast_exit_liquidity=True,
         )
     )
@@ -620,7 +620,7 @@ def test_fast_round_trip_rejects_partial_entry_depth() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_fast_exit_liquidity=True,
         )
     )
@@ -643,7 +643,7 @@ def test_reference_style_allows_cheap_price_gate_but_keeps_confidence_gate() -> 
         represented=represented,
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
 
     engine.cycle([candidate], now)
 
@@ -657,7 +657,7 @@ def test_entry_requires_a_fresh_live_order_book() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     candidate = _candidate(now, ".94", ".95")
     candidate.book.timestamp_ms = int((now - timedelta(seconds=5)).timestamp() * 1000)
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
 
     engine.cycle([candidate], now)
 
@@ -675,7 +675,7 @@ def test_reference_style_rejects_unconfirmed_high_price_entry() -> None:
         ),
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
 
     engine.cycle([candidate], now)
 
@@ -696,7 +696,7 @@ def test_reference_flash_entry_uses_direct_monotonic_breach() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_monotonic_flash_entry=True,
@@ -732,7 +732,7 @@ def test_observation_only_strategy_rejects_ensemble_without_threshold_cross() ->
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_allow_ensemble_confirmation=False,
             paper_forecast_flash_entry=False,
@@ -762,7 +762,7 @@ def test_observation_strategy_uses_report_time_not_recent_fetch_time() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_flash_entry=True,
             paper_weather_max_age_seconds=900,
@@ -784,7 +784,7 @@ def test_observation_strategy_rejects_a_different_station_than_market_rules() ->
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_flash_entry=True,
         )
@@ -803,7 +803,7 @@ def test_rapid_exit_book_rejects_oversized_queue_but_enters_sealed_thin_queue() 
     fast = _candidate(now, ".39", ".40", bid_size="100", ask_size="50")
     fast.book.asks[Decimal("0.99")] = Decimal(50)
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_monotonic_confirmation=True,
         paper_monotonic_correction_buffer=Decimal(0),
         paper_monotonic_flash_entry=True,
@@ -837,7 +837,7 @@ def test_rapid_exit_flow_accepts_queue_only_when_recent_buys_can_clear_it() -> N
     candidate = _candidate(now, ".95", ".96", bid_size="100", ask_size="100")
     candidate.book.asks[Decimal("0.99")] = Decimal(500)
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_monotonic_confirmation=True,
         paper_monotonic_correction_buffer=Decimal(0),
         paper_monotonic_flash_entry=True,
@@ -898,7 +898,7 @@ def test_rapid_exit_flow_still_required_without_monotonic_confirmation() -> None
 
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_monotonic_flash_entry=True,
@@ -924,7 +924,7 @@ def test_passive_burst_warmup_does_not_open_bootstrap_position() -> None:
     candidate.book.asks[Decimal("0.99")] = Decimal(500)
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_monotonic_flash_entry=True,
@@ -950,7 +950,7 @@ def test_lower_price_buy_flow_does_not_fake_fast_099_exit() -> None:
     candidate.book.asks[Decimal("0.99")] = Decimal(500)
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_monotonic_flash_entry=True,
@@ -981,7 +981,7 @@ def test_lower_price_buy_flow_does_not_fake_fast_099_exit() -> None:
 def test_passive_burst_gate_authorizes_learned_multimarket_burst() -> None:
     now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_passive_burst=True,
         paper_passive_burst_min_samples=20,
         paper_require_monotonic_confirmation=True,
@@ -1094,7 +1094,7 @@ def test_fresh_irreversible_report_can_be_first_mover_before_buy_flow() -> None:
         ),
     )
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_monotonic_confirmation=True,
         paper_monotonic_correction_buffer=Decimal(0),
         paper_monotonic_flash_entry=True,
@@ -1128,7 +1128,7 @@ def test_contractual_source_disagreement_blocks_false_monotonic_certainty() -> N
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_primary_source_confirmation=True,
             paper_primary_source_max_disagreement_celsius=Decimal(0),
             paper_quarantined_station_ids="",
@@ -1164,7 +1164,7 @@ def test_fresh_single_secondary_source_uses_bounded_first_mover_lane() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_primary_source_confirmation=True,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_flash_entry=True,
@@ -1207,7 +1207,7 @@ def test_lone_single_source_reading_waits_for_corroboration_before_firing() -> N
         primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
     )
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_primary_source_confirmation=True,
         paper_require_monotonic_confirmation=True,
         paper_monotonic_flash_entry=True,
@@ -1271,7 +1271,7 @@ def test_lone_single_source_reading_fires_once_the_wait_window_elapses() -> None
         primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
     )
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_primary_source_confirmation=True,
         paper_require_monotonic_confirmation=True,
         paper_monotonic_flash_entry=True,
@@ -1307,6 +1307,96 @@ def test_lone_single_source_reading_fires_once_the_wait_window_elapses() -> None
     assert engine.account(later).open_positions == 1
 
 
+def test_lone_primary_reading_waits_for_corroboration_before_firing() -> None:
+    # Mirror of the single-source tests above, but for the other side of the
+    # KNYC bug: a primary/contractual reading with no fast secondary source
+    # backing it up must wait too, and fires immediately once one shows up.
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_primary_source_confirmation=True,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_first_mover_secondary_enabled=True,
+        paper_first_mover_single_source_enabled=True,
+        paper_first_mover_max_observation_lag_seconds=900,
+        paper_first_mover_single_source_confirmation_seconds=0,
+        paper_first_mover_primary_confirmation_seconds=20,
+        paper_quarantined_station_ids="",
+    )
+    engine = PaperTradingEngine(settings)
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is False
+    assert "first_mover_primary_awaiting_corroboration" in signal.reasons
+    assert engine.account(now).open_positions == 0
+
+    # A fast secondary source confirms the same crossing 5s later -- this
+    # should now fire immediately instead of waiting out the rest of the
+    # corroboration window.
+    later = now + timedelta(seconds=5)
+    later_candidate = _candidate(later, ".91", ".92", bid_size="100", ask_size="100")
+    secondary = replace(
+        later_candidate.extrema,
+        latest_observed_at=later - timedelta(seconds=60),
+        latest_received_at=later,
+        latest_source="noaa_aviation_weather",
+    )
+    confirmed_candidate = replace(
+        later_candidate,
+        extrema=secondary,
+        secondary_extrema=(secondary,),
+        primary_extrema=replace(later_candidate.extrema, latest_received_at=later),
+    )
+    engine.cycle([confirmed_candidate], later)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert engine.account(later).open_positions == 1
+
+
+def test_lone_primary_reading_fires_once_the_wait_window_elapses() -> None:
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_primary_source_confirmation=True,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_first_mover_secondary_enabled=True,
+        paper_first_mover_single_source_enabled=True,
+        paper_first_mover_max_observation_lag_seconds=900,
+        paper_first_mover_single_source_confirmation_seconds=0,
+        paper_first_mover_primary_confirmation_seconds=20,
+        paper_quarantined_station_ids="",
+    )
+    engine = PaperTradingEngine(settings)
+
+    engine.cycle([candidate], now)
+    assert engine.signals[-1].allowed is False
+
+    # Still just the primary source, but the wait window has now fully
+    # elapsed -- the lone reading is allowed to fire rather than being
+    # blocked forever.
+    later = now + timedelta(seconds=21)
+    later_candidate = _candidate(later, ".91", ".92", bid_size="100", ask_size="100")
+    later_candidate = replace(
+        later_candidate,
+        primary_extrema=replace(later_candidate.extrema, latest_received_at=later),
+    )
+    engine.cycle([later_candidate], later)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.first_mover_tier == "contractual"
+    assert engine.account(later).open_positions == 1
+
+
 def test_two_secondary_sources_restore_normal_first_mover_sizing() -> None:
     now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
     candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
@@ -1332,7 +1422,7 @@ def test_two_secondary_sources_restore_normal_first_mover_sizing() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_primary_source_confirmation=True,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_flash_entry=True,
@@ -1363,7 +1453,7 @@ def test_targeted_entry_candidates_do_not_disable_other_position_exits() -> None
     now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_flash_entry=True,
             paper_exit_confirmation_seconds=3,
@@ -1390,7 +1480,7 @@ def test_value_lane_crosses_low_ask_only_after_monotonic_breach() -> None:
     candidate = _candidate(now, ".76", ".78", bid_size="20", ask_size="20")
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_monotonic_flash_entry=True,
@@ -1428,7 +1518,7 @@ def test_value_lane_accepts_high_confidence_ensemble_confirmation() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_allow_ensemble_confirmation=True,
             paper_ensemble_entry_floor=Decimal("0.70"),
@@ -1455,7 +1545,7 @@ def test_monotonic_value_entries_are_not_blocked_by_speculative_value_quota() ->
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_monotonic_flash_entry=True,
@@ -1476,7 +1566,7 @@ def test_anomaly_lane_rests_maker_bid_after_irreversible_breach() -> None:
     candidate = _candidate(now, ".56", ".99", bid_size="40", ask_size="40")
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_anomaly_entry_floor=Decimal("0.50"),
@@ -1522,7 +1612,7 @@ def test_hourly_primary_feed_stays_confirmed_between_its_reports() -> None:
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(30)),
     )
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_monotonic_confirmation=True,
         paper_monotonic_correction_buffer=Decimal(0),
         paper_monotonic_flash_entry=True,
@@ -1564,7 +1654,7 @@ def test_anomaly_lane_order_is_capped_by_its_own_notional_limit() -> None:
     candidate = _candidate(now, ".56", ".99", bid_size="40", ask_size="40")
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             paper_anomaly_entry_floor=Decimal("0.50"),
@@ -1615,7 +1705,7 @@ def test_entry_above_98c_requires_a_probability_floor_above_the_price() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_require_fast_exit_liquidity=False,
             paper_forecast_flash_entry=True,
@@ -1653,7 +1743,7 @@ def test_monotonic_only_mode_rejects_ensemble_confirmation() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
         )
     )
@@ -1685,7 +1775,7 @@ def test_reference_style_accepts_unanimous_three_model_ensemble() -> None:
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_forecast_flash_entry=False))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_forecast_flash_entry=False))
 
     engine.cycle([candidate], now)
 
@@ -1724,7 +1814,7 @@ def test_fresh_ensemble_can_use_last_valid_observation_within_one_hour() -> None
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_forecast_flash_entry=False))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_forecast_flash_entry=False))
 
     engine.cycle([candidate], now)
 
@@ -1762,7 +1852,7 @@ def test_high_confidence_forecast_crosses_097_ask_without_prefilled_099_buyer() 
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_require_fast_exit_liquidity=False,
             paper_forecast_flash_entry=True,
@@ -1798,7 +1888,7 @@ def test_fast_exit_path_requires_fresh_high_agreement_and_entry_depth() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_fast_exit_path=True,
             paper_forecast_flash_entry=True,
         )
@@ -1832,7 +1922,7 @@ def test_negative_value_signal_remains_blocked_after_reference_style_relaxation(
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_require_fast_exit_liquidity=False,
             paper_forecast_flash_entry=True,
@@ -1868,7 +1958,7 @@ def test_ensemble_entry_waits_for_market_local_window() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_forecast_min_local_hour_maximum=10,
         )
     )
@@ -1900,7 +1990,7 @@ def test_maximum_ensemble_entry_opens_at_reference_local_hour() -> None:
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_forecast_flash_entry=False))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_forecast_flash_entry=False))
 
     engine.cycle([candidate], now)
 
@@ -1945,7 +2035,7 @@ def test_minimum_ensemble_entry_uses_early_reference_local_hour() -> None:
             bias_celsius=Decimal("0.4"),
         ),
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_forecast_flash_entry=False))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0, paper_forecast_flash_entry=False))
 
     engine.cycle([candidate], now)
 
@@ -1964,7 +2054,7 @@ def test_daily_entry_limit_counts_active_entry_orders() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_max_open_markets=10,
             paper_daily_entry_limit=1,
         )
@@ -1992,7 +2082,7 @@ def test_zero_daily_entry_limit_allows_multiple_active_entry_orders() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_max_open_markets=10,
             paper_daily_entry_limit=0,
         )
@@ -2010,7 +2100,7 @@ def test_zero_daily_entry_limit_allows_multiple_active_entry_orders() -> None:
 
 def test_paper_engine_crosses_ask_after_short_maker_window() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
     engine.cycle([_candidate(now, ".95", ".97")], now)
 
     fill_time = now + timedelta(seconds=12)
@@ -2047,7 +2137,7 @@ def test_paper_engine_can_trade_monotonically_certain_yes_outcome() -> None:
         book=yes_book,
         outcome="Yes",
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
 
     engine.cycle([candidate], now)
 
@@ -2058,7 +2148,7 @@ def test_paper_engine_can_trade_monotonically_certain_yes_outcome() -> None:
 
 def test_profit_scales_full_deploy_limit_without_reserve() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
     engine.cash = Decimal(310)
     engine.realized_pnl = Decimal(10)
     engine.high_water_realized_profit = Decimal(10)
@@ -2071,7 +2161,7 @@ def test_profit_scales_full_deploy_limit_without_reserve() -> None:
 
 def test_realized_loss_reduces_dynamic_deploy_limit() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
     engine.cash = Decimal(292)
     engine.realized_pnl = Decimal(-8)
     engine.high_water_realized_profit = Decimal(12)
@@ -2081,7 +2171,7 @@ def test_realized_loss_reduces_dynamic_deploy_limit() -> None:
 
 def test_closed_market_resolution_settles_open_inventory_at_zero() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
     engine.cash = Decimal(280)
     engine.positions["market-1"] = PaperPosition(
         position_id="position-1",
@@ -2124,7 +2214,7 @@ def test_structural_rejection_names_the_condition_that_failed() -> None:
     candidate = _candidate(now, ".60", ".90", bid_size="40", ask_size="40")
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
             paper_monotonic_correction_buffer=Decimal(0),
             # Off by default in code, on in the deployment this instruments.
@@ -2156,7 +2246,7 @@ def test_passive_history_expiry_matches_a_full_rescan() -> None:
 
     from weather_trader.paper.engine import _BurstBookObservation
 
-    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
     now = datetime(2026, 8, 29, 12, 0, tzinfo=UTC)
     window = engine._settings.paper_passive_burst_history_seconds
     cutoff = now - timedelta(seconds=window)
@@ -2231,7 +2321,7 @@ def test_probabilistic_entry_stays_blocked_without_flow_evidence_by_default() ->
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_require_rapid_exit_book=True,
         )
@@ -2281,7 +2371,7 @@ def test_probabilistic_entry_lane_enters_capped_when_enabled() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_require_rapid_exit_book=True,
             paper_probabilistic_entry_enabled=True,
@@ -2338,7 +2428,7 @@ def test_maximum_forecast_entry_stays_closed_before_local_midmorning() -> None:
         ),
     )
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_monotonic_confirmation=False,
         paper_require_rapid_exit_book=True,
         paper_probabilistic_entry_enabled=True,
@@ -2418,7 +2508,7 @@ def test_stale_single_secondary_source_caps_the_sealed_monotonic_lane() -> None:
         ),
     )
     settings = Settings(
-        execution_mode="paper",
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
         paper_require_primary_source_confirmation=True,
         paper_require_monotonic_confirmation=True,
         paper_monotonic_flash_entry=True,
@@ -2508,7 +2598,7 @@ def test_higher_24h_volume_wins_when_two_signals_compete_for_one_slot() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_max_open_markets=10,
             paper_daily_entry_limit=1,
         )
@@ -2564,7 +2654,7 @@ def test_probabilistic_entry_stays_blocked_when_market_disagrees_with_model() ->
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_require_rapid_exit_book=True,
             paper_probabilistic_entry_enabled=True,
@@ -2615,7 +2705,7 @@ def test_probabilistic_entry_allowed_at_reference_style_price() -> None:
     )
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_require_rapid_exit_book=True,
             paper_probabilistic_entry_enabled=True,
@@ -2680,7 +2770,7 @@ def test_probabilistic_entries_are_paced_not_bursted_from_one_forecast_batch() -
     ]
     engine = PaperTradingEngine(
         Settings(
-            execution_mode="paper",
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_require_rapid_exit_book=True,
             paper_probabilistic_entry_enabled=True,
