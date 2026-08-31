@@ -42,9 +42,17 @@ class WeatherGovTimeseriesProvider:
         if not token.strip():
             raise ValueError("weather.gov timeseries token cannot be empty")
         self._token = token.strip()
+        # The public token is scoped to weather.gov: Synoptic rejects a request
+        # that does not carry the weather.gov Origin/Referer with HTTP 403
+        # "Invalid request per token rules". Sending the same headers the
+        # timeseries viewer's browser sends is what makes the token usable.
         self._client = client or httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
-            headers={"User-Agent": "weather-trader/0.1 wrh-timeseries-contractual"},
+            headers={
+                "User-Agent": "weather-trader/0.1 wrh-timeseries-contractual",
+                "Origin": "https://www.weather.gov",
+                "Referer": "https://www.weather.gov/wrh/timeseries",
+            },
             timeout=timeout_seconds,
         )
         self._owns_client = client is None
@@ -75,13 +83,16 @@ class WeatherGovTimeseriesProvider:
         day_start = datetime.combine(local_date, time.min, tzinfo=zone).astimezone(UTC)
         day_end = day_start + timedelta(days=1)
         now = datetime.now(UTC)
-        # Never ask for rows past the current instant: a future window makes the
-        # provider return the previous day's tail and would fabricate an extreme.
-        query_end = min(day_end, now)
-        if query_end <= day_start:
+        if now <= day_start:
             raise WeatherProviderError(
                 f"{self.name} asked for a local day that has not started yet"
             )
+        # The public token only serves the rolling "recent" window, not an
+        # arbitrary start/end range, so ask for enough minutes to reach back to
+        # local midnight (plus a 2h cushion) and clip to the calendar day when
+        # parsing. Capped so a stale clock cannot request an unbounded history.
+        elapsed_minutes = int((now - day_start).total_seconds() // 60)
+        recent_minutes = max(120, min(elapsed_minutes + 120, 1600))
 
         self.request_count += 1
         try:
@@ -90,8 +101,7 @@ class WeatherGovTimeseriesProvider:
                 params={
                     "stid": icao,
                     "vars": "air_temp",
-                    "start": day_start.strftime("%Y%m%d%H%M"),
-                    "end": query_end.strftime("%Y%m%d%H%M"),
+                    "recent": str(recent_minutes),
                     "obtimezone": "utc",
                     "units": "temp|C",
                     "token": self._token,

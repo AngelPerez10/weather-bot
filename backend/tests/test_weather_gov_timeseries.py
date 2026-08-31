@@ -32,6 +32,9 @@ async def test_daily_extrema_parses_max_and_min_over_the_local_day() -> None:
         assert request.url.params["stid"] == "RJTT"
         assert request.url.params["token"] == "public-token"
         assert request.url.params["vars"] == "air_temp"
+        # The rolling-window param, not start/end: the public token is scoped
+        # to "recent" only.
+        assert int(request.url.params["recent"]) >= 120
         return httpx.Response(
             200,
             json=_timeseries_payload(
@@ -127,6 +130,20 @@ async def test_us_style_ids_are_still_accepted_but_routing_excludes_them() -> No
             local_date=date(2026, 8, 31),
         )
     assert extrema.maximum_celsius == Decimal("20.0")
+
+
+async def test_default_client_carries_the_weather_gov_origin_the_token_requires() -> None:
+    # Synoptic answers the public weather.gov token with HTTP 403 "Invalid
+    # request per token rules" unless the request carries the weather.gov
+    # Origin/Referer, so the provider's own client must set them.
+    provider = WeatherGovTimeseriesProvider(token="public-token")
+    try:
+        assert provider._client.headers["origin"] == "https://www.weather.gov"
+        assert provider._client.headers["referer"].startswith(
+            "https://www.weather.gov"
+        )
+    finally:
+        await provider.aclose()
 
 
 async def test_non_icao_station_is_rejected() -> None:
