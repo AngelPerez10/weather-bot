@@ -236,6 +236,7 @@ class PaperTradingEngine:
     ) -> tuple[bool, tuple[PaperSignal, ...]]:
         decision_time = now or datetime.now(UTC)
         books = {item.token_id: item.book for item in candidates}
+        candidates_by_token = {item.token_id: item for item in candidates}
         market_trades = trades or []
         self._record_market_trades(market_trades, decision_time)
         before = self._portfolio_fingerprint()
@@ -248,7 +249,7 @@ class PaperTradingEngine:
         signal_start = len(self.signals)
         self._arm_exit_orders(books, decision_time)
         self._process_resting_exits(books, decision_time, market_trades)
-        self._mark_and_exit(books, decision_time)
+        self._mark_and_exit(books, decision_time, candidates_by_token)
         if allow_new_entries:
             self._process_orders(books, decision_time, market_trades)
             new_order_ids = (
@@ -262,7 +263,9 @@ class PaperTradingEngine:
         else:
             self._cancel_open_entry_orders("market_stream_disconnected")
             new_order_ids = set()
-        self._process_new_orders_and_exit(books, decision_time, new_order_ids)
+        self._process_new_orders_and_exit(
+            books, decision_time, new_order_ids, candidates_by_token
+        )
         new_signals = tuple(self.signals[signal_start:])
         self._finish_cycle(decision_time)
         return analytics_changed or self._portfolio_fingerprint() != before, new_signals
@@ -290,6 +293,7 @@ class PaperTradingEngine:
         """React to one WebSocket update without waiting for the REST cycle."""
 
         decision_time = now or datetime.now(UTC)
+        candidates_by_token = {item.token_id: item for item in candidates}
         before = self._portfolio_fingerprint()
         analytics_changed = self._observe_quick_exit_timeouts(decision_time)
         signal_start = len(self.signals)
@@ -302,7 +306,7 @@ class PaperTradingEngine:
         analytics_changed = self._passive_checkpoint_due(decision_time) or analytics_changed
         self._arm_exit_orders(books, decision_time)
         self._process_resting_exits(books, decision_time, market_trades)
-        self._mark_and_exit(books, decision_time)
+        self._mark_and_exit(books, decision_time, candidates_by_token)
         self._process_orders(
             books,
             decision_time,
@@ -310,7 +314,9 @@ class PaperTradingEngine:
             cancel_missing_books=False,
         )
         new_order_ids = self._evaluate_entries(candidates, decision_time)
-        self._process_new_orders_and_exit(books, decision_time, new_order_ids)
+        self._process_new_orders_and_exit(
+            books, decision_time, new_order_ids, candidates_by_token
+        )
         new_signals = tuple(self.signals[signal_start:])
         self._finish_cycle(decision_time)
         return analytics_changed or self._portfolio_fingerprint() != before, new_signals
@@ -827,6 +833,7 @@ class PaperTradingEngine:
         books: dict[str, LocalOrderBook],
         decision_time: datetime,
         new_order_ids: set[str],
+        candidates_by_token: dict[str, PaperCandidate] | None = None,
     ) -> None:
         # Newly created flash orders may cross real asks immediately. Process
         # them in the same decision tick and then consume a verified 0.99 bid.
@@ -838,7 +845,7 @@ class PaperTradingEngine:
                 order_ids=new_order_ids,
             )
         self._arm_exit_orders(books, decision_time)
-        self._mark_and_exit(books, decision_time)
+        self._mark_and_exit(books, decision_time, candidates_by_token)
 
     def _finish_cycle(self, decision_time: datetime) -> None:
         self.signals = self.signals[-1000:]
@@ -892,6 +899,28 @@ class PaperTradingEngine:
         return (candidate.outcome == "No" and impossible) or (
             candidate.outcome == "Yes" and certain
         )
+
+    def _position_data_still_supports_outcome(self, candidate: PaperCandidate) -> bool:
+        """Whether the station data behind a monotonic-confirmed entry still
+        supports it -- used to exempt monotonic-confirmed positions from the
+        price-based stop-loss.
+
+        A thin, illiquid order book moving the mark against us is not
+        evidence the trade is wrong, only that few counterparties are quoting
+        right now -- exactly what happened to the KLGA NYC position (78.8F
+        recorded twice by NOAA, never revised, yet the stop-loss still fired
+        on a temporary bid collapse and cost more than the drop itself
+        justified). The only thing that should override a monotonic-
+        confirmed entry is the station's own reading reversing, not the
+        market's mood. Checks both the primary/contractual source and the
+        entry's own station extrema, mirroring exactly what the entry
+        decision itself was based on.
+        """
+
+        primary = candidate.primary_extrema
+        if primary is not None and self._outcome_is_monotonic_for_extrema(candidate, primary):
+            return True
+        return self._outcome_is_monotonic_for_extrema(candidate, candidate.extrema)
 
     def _fresh_first_mover_extrema(self, extrema: StationExtrema, now: datetime) -> bool:
         return self._supporting_extrema_within(
@@ -2399,6 +2428,11 @@ class PaperTradingEngine:
     ) -> int:
         """React to fresh books and close only against full real 0.99 depth."""
 
+        # No fresh weather candidates on this path, so the stop-loss's
+        # data-reversal bypass below has nothing to check against and falls
+        # back to its normal price-based behavior here -- it still gets the
+        # bypass on the next full cycle()/market_update() call that does
+        # carry candidates.
         return self._mark_and_exit(books, now or datetime.now(UTC))
 
     def reconcile_closed_market(
@@ -2452,7 +2486,12 @@ class PaperTradingEngine:
         )
         return "settled_win" if settlement_price == Decimal(1) else "settled_loss"
 
-    def _mark_and_exit(self, books: dict[str, LocalOrderBook], now: datetime) -> int:
+    def _mark_and_exit(
+        self,
+        books: dict[str, LocalOrderBook],
+        now: datetime,
+        candidates_by_token: dict[str, PaperCandidate] | None = None,
+    ) -> int:
         closed = 0
         for market_id, position in list(self.positions.items()):
             book = books.get(position.token_id)
@@ -2510,10 +2549,34 @@ class PaperTradingEngine:
             # countdown, so one stale/erroneous snapshot can't fake a hold.
             # A stale tick simply pauses the clock rather than resetting it,
             # since it carries no information either way.
+            #
+            # A thin, illiquid book pushing the mark down is not evidence the
+            # trade is wrong -- it just means few counterparties are quoting
+            # right now. The KLGA NYC position proved this: NOAA recorded
+            # 78.8F twice, never revised it, and the stop-loss still fired on
+            # a temporary bid collapse. When this cycle carries a fresh
+            # candidate for the position's token and its station data still
+            # supports the entry, the price-based countdown is bypassed
+            # entirely -- only the station's own reading reversing should
+            # override a monotonic-confirmed entry, not the market's mood.
+            # Falls back to the normal price-based behavior whenever no
+            # candidate is available this cycle (e.g. reprice_and_exit's
+            # books-only path) so the position is never left unprotected.
+            candidate = (
+                candidates_by_token.get(position.token_id)
+                if candidates_by_token is not None
+                else None
+            )
+            data_still_supports_entry = bool(
+                candidate is not None
+                and self._position_data_still_supports_outcome(candidate)
+            )
             stop_loss_since = position.stop_loss_since
             stop_loss_ready = False
             if self._settings.paper_stop_loss_enabled and confirmation_elapsed:
-                if (
+                if data_still_supports_entry:
+                    stop_loss_since = None
+                elif (
                     fresh_post_entry_book
                     and best_bid is not None
                     and best_bid <= self._settings.paper_stop_loss_price

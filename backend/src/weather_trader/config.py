@@ -541,7 +541,14 @@ class Settings(BaseSettings):
     # source loss made the old asymmetry visible in real numbers.
     paper_stop_loss_enabled: bool = True
     paper_stop_loss_price: Decimal = Field(default=Decimal("0.50"), gt=0, lt=1)
-    paper_stop_loss_confirmation_seconds: float = Field(default=180.0, ge=0, le=3600)
+    # The KLGA NYC loss showed the old 180s window let the real best bid keep
+    # falling well past the 0.50 trigger before the position actually sold --
+    # the exit fills at whatever the bid is *when the window closes*, not at
+    # the trigger price, so a long window let a bad tape do far more damage
+    # than the trigger price implied (that loss settled near 0.15/share, not
+    # 0.50). Shortened to 45s so the sale locks in much closer to the
+    # trigger. Still long enough that one bad tick can't fire it alone.
+    paper_stop_loss_confirmation_seconds: float = Field(default=45.0, ge=0, le=3600)
 
     @field_validator("allowed_resolution_hosts", mode="before")
     @classmethod

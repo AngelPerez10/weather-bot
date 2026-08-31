@@ -413,10 +413,20 @@ def test_stop_loss_closes_position_after_sustained_adverse_repricing() -> None:
     engine.market_update([candidate], {candidate.token_id: candidate.book}, now)
     assert engine.account(now).open_positions == 1
 
-    # Market reprices hard against us. A single bad tick must not trigger the
-    # exit -- the countdown only starts here.
+    # Market reprices hard against us, and the station data itself has gone
+    # ambiguous (no longer monotonically confirming "No") -- the data-based
+    # bypass only holds a position through *price* noise while the entry's
+    # own reading still supports it, so once that reading is no longer
+    # confirming, the stop-loss falls back to its normal price-based
+    # behavior. A single bad tick must not trigger the exit -- the countdown
+    # only starts here.
     crash_at = now + timedelta(seconds=4)
     crashed = _candidate(crash_at, ".03", ".05", bid_size="50", ask_size="20")
+    crashed = replace(
+        crashed,
+        extrema=replace(crashed.extrema, maximum_celsius=Decimal(20)),
+        primary_extrema=replace(crashed.primary_extrema, maximum_celsius=Decimal(20)),
+    )
     engine.market_update([crashed], {crashed.token_id: crashed.book}, crash_at)
     assert engine.account(crash_at).open_positions == 1
     assert not engine.closed_trades
@@ -424,6 +434,11 @@ def test_stop_loss_closes_position_after_sustained_adverse_repricing() -> None:
     # Still within the confirmation window: stays open.
     still_low_at = crash_at + timedelta(seconds=5)
     still_low = _candidate(still_low_at, ".03", ".05", bid_size="50", ask_size="20")
+    still_low = replace(
+        still_low,
+        extrema=replace(still_low.extrema, maximum_celsius=Decimal(20)),
+        primary_extrema=replace(still_low.primary_extrema, maximum_celsius=Decimal(20)),
+    )
     engine.market_update([still_low], {still_low.token_id: still_low.book}, still_low_at)
     assert engine.account(still_low_at).open_positions == 1
     assert not engine.closed_trades
@@ -432,6 +447,11 @@ def test_stop_loss_closes_position_after_sustained_adverse_repricing() -> None:
     # the loss instead of riding it to settlement.
     trigger_at = crash_at + timedelta(seconds=11)
     triggered = _candidate(trigger_at, ".03", ".05", bid_size="50", ask_size="20")
+    triggered = replace(
+        triggered,
+        extrema=replace(triggered.extrema, maximum_celsius=Decimal(20)),
+        primary_extrema=replace(triggered.primary_extrema, maximum_celsius=Decimal(20)),
+    )
     engine.market_update([triggered], {triggered.token_id: triggered.book}, trigger_at)
 
     assert engine.account(trigger_at).open_positions == 0
@@ -462,8 +482,16 @@ def test_stop_loss_recovery_cancels_the_countdown() -> None:
 
     engine.market_update([candidate], {candidate.token_id: candidate.book}, now)
 
+    # The station data itself has gone ambiguous alongside the price crash,
+    # same as above -- otherwise the data-based bypass would hold the
+    # position through this purely price-driven test scenario.
     crash_at = now + timedelta(seconds=4)
     crashed = _candidate(crash_at, ".03", ".05", bid_size="50", ask_size="20")
+    crashed = replace(
+        crashed,
+        extrema=replace(crashed.extrema, maximum_celsius=Decimal(20)),
+        primary_extrema=replace(crashed.primary_extrema, maximum_celsius=Decimal(20)),
+    )
     engine.market_update([crashed], {crashed.token_id: crashed.book}, crash_at)
     assert engine.positions["market-1"].stop_loss_since == crash_at
 
@@ -477,8 +505,53 @@ def test_stop_loss_recovery_cancels_the_countdown() -> None:
     # not enough on its own to trigger without a new full confirmation window.
     recrash_at = recovered_at + timedelta(seconds=9)
     recrashed = _candidate(recrash_at, ".03", ".05", bid_size="50", ask_size="20")
+    recrashed = replace(
+        recrashed,
+        extrema=replace(recrashed.extrema, maximum_celsius=Decimal(20)),
+        primary_extrema=replace(recrashed.primary_extrema, maximum_celsius=Decimal(20)),
+    )
     engine.market_update([recrashed], {recrashed.token_id: recrashed.book}, recrash_at)
     assert engine.account(recrash_at).open_positions == 1
+    assert not engine.closed_trades
+
+
+def test_stop_loss_is_bypassed_while_station_data_still_supports_the_entry() -> None:
+    # The KLGA NYC loss: NOAA recorded the day's extreme twice, never revised
+    # it, yet the price-based stop-loss still fired on a temporary bid
+    # collapse in a thin book. A crash in price alone -- with the station's
+    # own reading unchanged and still confirming -- must not trigger it.
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".80", ".78", bid_size="50", ask_size="20")
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_correction_buffer=Decimal(0),
+            paper_monotonic_flash_entry=True,
+            paper_exit_confirmation_seconds=3,
+            paper_stop_loss_enabled=True,
+            paper_stop_loss_price=Decimal("0.50"),
+            paper_stop_loss_confirmation_seconds=10,
+        )
+    )
+
+    engine.market_update([candidate], {candidate.token_id: candidate.book}, now)
+    assert engine.account(now).open_positions == 1
+
+    # Book goes thin and the price collapses well past the stop threshold,
+    # but the station data (still the default max=25C, well past the
+    # represented 23C boundary) never changed.
+    crash_at = now + timedelta(seconds=4)
+    crashed = _candidate(crash_at, ".03", ".05", bid_size="50", ask_size="20")
+    engine.market_update([crashed], {crashed.token_id: crashed.book}, crash_at)
+    assert engine.positions["market-1"].stop_loss_since is None
+
+    # Well past what would have been the confirmation window: still open,
+    # still no closed trades, because the data never stopped confirming it.
+    still_low_at = crash_at + timedelta(seconds=30)
+    still_low = _candidate(still_low_at, ".03", ".05", bid_size="50", ask_size="20")
+    engine.market_update([still_low], {still_low.token_id: still_low.book}, still_low_at)
+    assert engine.account(still_low_at).open_positions == 1
     assert not engine.closed_trades
 
 
