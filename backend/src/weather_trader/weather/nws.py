@@ -92,6 +92,8 @@ class NationalWeatherServiceProvider:
                 "NWS observation has no temperature or timestamp"
             )
         observed = datetime.fromisoformat(str(timestamp)).astimezone(UTC)
+        raw_message = properties.get("rawMessage")
+        raw_report = str(raw_message) if raw_message else None
         return Observation(
             station_id=station_id.upper(),
             observed_at=observed,
@@ -101,11 +103,13 @@ class NationalWeatherServiceProvider:
             temperature_celsius=self._decimal(temperature),
             source=self.name,
             report_type=str(properties.get("reportType") or "NWS"),
-            raw_report=(
-                str(properties.get("rawMessage"))
-                if properties.get("rawMessage")
-                else None
-            ),
+            raw_report=raw_report,
+            # This endpoint streams every five-minute ASOS reading alongside
+            # the scheduled reports, and only the scheduled ones carry the
+            # decoded METAR text. That is the same split the resolution page's
+            # "Show Hourly Data" view applies, so it is what a market settling
+            # on that view is allowed to see.
+            hourly_report=raw_report is not None,
         )
 
     @staticmethod

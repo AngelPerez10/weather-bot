@@ -71,6 +71,7 @@ class WeatherGovTimeseriesProvider:
         timezone: str,
         local_date: date,
         source_url: str | None = None,
+        hourly_only: bool = False,
     ) -> PrimaryDailyExtrema:
         icao = self._icao(station_id)
         try:
@@ -100,7 +101,10 @@ class WeatherGovTimeseriesProvider:
                 "/stations/timeseries",
                 params={
                     "stid": icao,
-                    "vars": "air_temp",
+                    # sea_level_pressure is how the resolution page separates a
+                    # station's scheduled reports from its five-minute interim
+                    # rows: only the official METAR/SPECI rows carry it.
+                    "vars": "air_temp,sea_level_pressure",
                     "recent": str(recent_minutes),
                     "obtimezone": "utc",
                     "units": "temp|C",
@@ -137,21 +141,31 @@ class WeatherGovTimeseriesProvider:
         for station in stations:
             if str(station.get("STID", "")).upper() != icao:
                 continue
+            network = str(station.get("SHORTNAME") or "").upper()
             observations = station.get("OBSERVATIONS") or {}
             times = observations.get("date_time") or []
             values = self._temperature_series(observations)
-            for raw_time, raw_value in zip(times, values, strict=False):
+            pressures = observations.get("sea_level_pressure_set_1") or []
+            for index, (raw_time, raw_value) in enumerate(
+                zip(times, values, strict=False)
+            ):
                 observed_at = self._timestamp(raw_time)
                 temperature = self._decimal(raw_value)
                 if observed_at is None or temperature is None:
                     continue
-                if day_start <= observed_at < day_end:
-                    rows.append((observed_at, temperature))
+                if not (day_start <= observed_at < day_end):
+                    continue
+                if hourly_only:
+                    pressure = pressures[index] if index < len(pressures) else None
+                    if not self._is_hourly_row(network, observed_at, pressure):
+                        continue
+                rows.append((observed_at, temperature))
 
         if not rows:
             self.failure_count += 1
+            scope = "hourly rows" if hourly_only else "rows"
             raise WeatherProviderError(
-                f"{self.name} returned no rows for {icao} on {local_date.isoformat()}"
+                f"{self.name} returned no {scope} for {icao} on {local_date.isoformat()}"
             )
 
         temperatures = [temperature for _, temperature in rows]
@@ -167,6 +181,22 @@ class WeatherGovTimeseriesProvider:
             source_url=(source_url or f"https://www.weather.gov/wrh/timeseries?site={icao}"),
             observation_count=len(rows),
         )
+
+    # Mirrors the resolution page's own "Show Hourly Data" filter (its
+    # timeseries/obs.js): a federal ASOS/AWOS site's scheduled reports are the
+    # ones carrying sea level pressure, because only the official METAR/SPECI
+    # rows report it -- everything else is the five-minute sensor stream.
+    # Every other network has no such marker, so the page falls back to the
+    # minutes that bracket the top of the hour.
+    _HOURLY_MINUTES = frozenset({0, 1, 2, 3, 4, 56, 57, 58, 59})
+
+    @classmethod
+    def _is_hourly_row(
+        cls, network: str, observed_at: datetime, pressure: Any
+    ) -> bool:
+        if "ASOS" in network or "AWOS" in network:
+            return pressure is not None
+        return observed_at.minute in cls._HOURLY_MINUTES
 
     @staticmethod
     def _temperature_series(observations: dict[str, Any]) -> list[Any]:

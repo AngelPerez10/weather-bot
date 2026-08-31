@@ -1803,14 +1803,19 @@ class DiscoveryRuntime:
         finally:
             self._hot_weather_refreshed_at = now
 
-    def _nws_contractual_specs(self, now: datetime) -> list[tuple[str, date]]:
+    def _nws_contractual_specs(
+        self, now: datetime
+    ) -> list[tuple[str, date, bool]]:
         """Stations whose own market rules name the weather.gov timeseries page.
 
         api.weather.gov only serves US stations, so international timeseries
-        markets keep falling back to the METAR feed.
+        markets go to the Synoptic-backed feed instead. The third element
+        carries the market's own "Show Hourly Data" clause: api.weather.gov
+        streams the full five-minute ASOS record, and only the scheduled
+        reports may settle a market that names the hourly view.
         """
 
-        keys: list[tuple[str, date]] = []
+        keys: list[tuple[str, date, bool]] = []
         seen: set[tuple[str, date]] = set()
         for spec in self._read_model.specs.values():
             source = (spec.resolution_source or "").casefold()
@@ -1825,7 +1830,7 @@ class DiscoveryRuntime:
             if key in seen:
                 continue
             seen.add(key)
-            keys.append(key)
+            keys.append((station_id, spec.local_date, spec.hourly_data_only))
         return keys[: self._settings.nws_max_stations]
 
     async def _refresh_nws_weather(self, now: datetime) -> None:
@@ -1834,18 +1839,20 @@ class DiscoveryRuntime:
         if self._nws_weather is None:
             return
         keys = self._nws_contractual_specs(now)
-        self._paper_nws_station_count = len({station for station, _ in keys})
+        self._paper_nws_station_count = len({station for station, _, _ in keys})
         if not keys:
             return
         results = await asyncio.gather(
             *(
                 self._nws_weather.observations_for_day(station_id, local_date)
-                for station_id, local_date in keys
+                for station_id, local_date, _ in keys
             ),
             return_exceptions=True,
         )
         failures: list[str] = []
-        for (station_id, local_date), result in zip(keys, results, strict=True):
+        for (station_id, local_date, hourly_only), result in zip(
+            keys, results, strict=True
+        ):
             if isinstance(result, BaseException):
                 failures.append(f"{station_id}:{type(result).__name__}")
                 continue
@@ -1860,11 +1867,20 @@ class DiscoveryRuntime:
                 None,
             )
             extrema = self._extrema_from_observations(
-                result, station_id, spec_timezone or "UTC", local_date
+                result,
+                station_id,
+                spec_timezone or "UTC",
+                local_date,
+                hourly_only=hourly_only,
             )
             if extrema is not None:
                 self._nws_extrema_cache[(station_id, local_date)] = extrema
-        active = set(keys)
+            elif hourly_only:
+                # Fail closed: the market settles on the hourly view and this
+                # station has published no scheduled report for the day yet.
+                self._nws_extrema_cache.pop((station_id, local_date), None)
+                failures.append(f"{station_id}:no_hourly_rows")
+        active = {(station_id, local_date) for station_id, local_date, _ in keys}
         self._nws_extrema_cache = {
             key: value for key, value in self._nws_extrema_cache.items() if key in active
         }
@@ -1887,7 +1903,7 @@ class DiscoveryRuntime:
 
     def _intl_timeseries_specs(
         self, now: datetime
-    ) -> list[tuple[str, date, str]]:
+    ) -> list[tuple[str, date, str, bool]]:
         """Non-US stations whose rules name the weather.gov timeseries page.
 
         The US ("K") stations stay on api.weather.gov via _nws_contractual_specs;
@@ -1895,7 +1911,7 @@ class DiscoveryRuntime:
         actually reads from.
         """
 
-        keys: list[tuple[str, date, str]] = []
+        keys: list[tuple[str, date, str, bool]] = []
         seen: set[tuple[str, date]] = set()
         for spec in self._read_model.specs.values():
             source = (spec.resolution_source or "").casefold()
@@ -1916,7 +1932,9 @@ class DiscoveryRuntime:
             if key in seen:
                 continue
             seen.add(key)
-            keys.append((station_id, spec.local_date, spec.timezone))
+            keys.append(
+                (station_id, spec.local_date, spec.timezone, spec.hourly_data_only)
+            )
         return keys[: self._settings.weather_gov_timeseries_max_stations]
 
     async def _refresh_intl_timeseries(self, now: datetime) -> None:
@@ -1926,7 +1944,7 @@ class DiscoveryRuntime:
             return
         keys = self._intl_timeseries_specs(now)
         self._paper_intl_timeseries_station_count = len(
-            {station for station, _, _ in keys}
+            {station for station, _, _, _ in keys}
         )
         if not keys:
             self._intl_timeseries_extrema_cache = {}
@@ -1939,13 +1957,14 @@ class DiscoveryRuntime:
                     station_id=station_id,
                     timezone=timezone,
                     local_date=local_date,
+                    hourly_only=hourly_only,
                 )
-                for station_id, local_date, timezone in keys
+                for station_id, local_date, timezone, hourly_only in keys
             ),
             return_exceptions=True,
         )
         failures: list[str] = []
-        for (station_id, local_date, _), result in zip(keys, results, strict=True):
+        for (station_id, local_date, _, _), result in zip(keys, results, strict=True):
             if isinstance(result, BaseException):
                 failures.append(f"{station_id}:{type(result).__name__}")
                 continue
@@ -1961,7 +1980,7 @@ class DiscoveryRuntime:
                     latest_source=self._weather_gov_timeseries.name,
                 )
             )
-        active = {(station_id, local_date) for station_id, local_date, _ in keys}
+        active = {(station_id, local_date) for station_id, local_date, _, _ in keys}
         self._intl_timeseries_extrema_cache = {
             key: value
             for key, value in self._intl_timeseries_extrema_cache.items()
@@ -2580,6 +2599,14 @@ class DiscoveryRuntime:
         intl = self._intl_timeseries_extrema_cache.get((station_id, spec.local_date))
         if intl is not None:
             return intl
+        if spec.hourly_data_only:
+            # This market settles on the resolution page's hourly view. The
+            # shared METAR cache below is not filtered that way, so falling
+            # back to it would hand the engine an extreme the contract does
+            # not recognise -- exactly the Austin 2026-08-31 case, where the
+            # five-minute stream read 100F while the hourly view never left
+            # 99F. Withhold instead: no contractual extrema, no entry.
+            return None
         return next(
             (
                 extrema
@@ -2595,8 +2622,16 @@ class DiscoveryRuntime:
         station_id: str,
         timezone: str,
         target_date: date,
+        *,
+        hourly_only: bool = False,
     ) -> StationExtrema | None:
-        """Collapse one provider's rows for a local day into a single extrema."""
+        """Collapse one provider's rows for a local day into a single extrema.
+
+        ``hourly_only`` honours a market that settles on the resolution page's
+        "Show Hourly Data" view: the five-minute interim rows are dropped, and
+        a day with no scheduled report yet yields nothing rather than an
+        extreme the contract would never recognise.
+        """
 
         timezone_info = ZoneInfo(timezone)
         normalized_station = station_id.upper()
@@ -2605,6 +2640,7 @@ class DiscoveryRuntime:
             for observation in observations
             if observation.station_id.upper() == normalized_station
             and observation.observed_at.astimezone(timezone_info).date() == target_date
+            and (not hourly_only or observation.hourly_report is True)
         ]
         if not rows:
             return None

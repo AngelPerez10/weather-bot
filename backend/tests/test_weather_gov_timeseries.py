@@ -31,7 +31,7 @@ async def test_daily_extrema_parses_max_and_min_over_the_local_day() -> None:
         assert request.url.path.endswith("/stations/timeseries")
         assert request.url.params["stid"] == "RJTT"
         assert request.url.params["token"] == "public-token"
-        assert request.url.params["vars"] == "air_temp"
+        assert request.url.params["vars"] == "air_temp,sea_level_pressure"
         # The rolling-window param, not start/end: the public token is scoped
         # to "recent" only.
         assert int(request.url.params["recent"]) >= 120
@@ -157,4 +157,128 @@ async def test_non_icao_station_is_rejected() -> None:
                 station_id="LONDON",
                 timezone="Europe/London",
                 local_date=date(2026, 8, 31),
+            )
+
+
+def _network_payload(
+    stid: str,
+    shortname: str,
+    rows: list[tuple[str, float, float | None]],
+) -> dict:
+    return {
+        "SUMMARY": {"RESPONSE_CODE": 1, "RESPONSE_MESSAGE": "OK"},
+        "STATION": [
+            {
+                "STID": stid,
+                "SHORTNAME": shortname,
+                "OBSERVATIONS": {
+                    "date_time": [ts for ts, _, _ in rows],
+                    "air_temp_set_1": [t for _, t, _ in rows],
+                    "sea_level_pressure_set_1": [p for _, _, p in rows],
+                },
+            }
+        ],
+    }
+
+
+async def test_hourly_only_keeps_scheduled_asos_reports_and_drops_five_minute_rows() -> (
+    None
+):
+    """The Austin 2026-08-31 case, reproduced.
+
+    The five-minute ASOS stream read 38.0C (100F) while the scheduled 20:53Z
+    METAR -- the only row carrying sea level pressure, and the only one the
+    resolution page's hourly view shows -- read 37.2C (99F). A market that
+    settles on that view must never see the 38.0C rows.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_network_payload(
+                "KAUS",
+                "ASOS/AWOS",
+                [
+                    ("2026-08-31T20:45:00Z", 38.0, None),   # 5-minute
+                    ("2026-08-31T20:53:00Z", 37.2, 1012.3),  # scheduled METAR
+                    ("2026-08-31T21:00:00Z", 38.0, None),   # 5-minute
+                    ("2026-08-31T21:15:00Z", 38.0, None),   # 5-minute
+                ],
+            ),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://test"
+    ) as client:
+        provider = WeatherGovTimeseriesProvider(token="public-token", client=client)
+        every_row = await provider.daily_extrema(
+            station_id="KAUS",
+            timezone="America/Chicago",
+            local_date=date(2026, 8, 31),
+        )
+        hourly = await provider.daily_extrema(
+            station_id="KAUS",
+            timezone="America/Chicago",
+            local_date=date(2026, 8, 31),
+            hourly_only=True,
+        )
+
+    assert every_row.maximum_celsius == Decimal("38.0")
+    assert hourly.maximum_celsius == Decimal("37.2")
+    assert hourly.observation_count == 1
+
+
+async def test_hourly_only_uses_top_of_hour_rows_for_non_asos_networks() -> None:
+    # GLOBAL-METAR sites report no sea level pressure, so the resolution page
+    # falls back to the minutes bracketing the top of the hour.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_network_payload(
+                "NZWN",
+                "GLOBAL-METAR",
+                [
+                    ("2026-08-31T18:00:00Z", 5.0, None),   # :00 -> kept
+                    ("2026-08-31T18:30:00Z", 2.0, None),   # :30 -> dropped
+                    ("2026-08-31T19:00:00Z", 6.0, None),   # :00 -> kept
+                ],
+            ),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://test"
+    ) as client:
+        provider = WeatherGovTimeseriesProvider(token="public-token", client=client)
+        hourly = await provider.daily_extrema(
+            station_id="NZWN",
+            timezone="Pacific/Auckland",
+            local_date=date(2026, 9, 1),
+            hourly_only=True,
+        )
+
+    assert hourly.minimum_celsius == Decimal("5.0")
+    assert hourly.observation_count == 2
+
+
+async def test_hourly_only_fails_closed_when_no_scheduled_report_exists_yet() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_network_payload(
+                "KAUS",
+                "ASOS/AWOS",
+                [("2026-08-31T20:45:00Z", 38.0, None)],
+            ),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://test"
+    ) as client:
+        provider = WeatherGovTimeseriesProvider(token="public-token", client=client)
+        with pytest.raises(WeatherProviderError):
+            await provider.daily_extrema(
+                station_id="KAUS",
+                timezone="America/Chicago",
+                local_date=date(2026, 8, 31),
+                hourly_only=True,
             )

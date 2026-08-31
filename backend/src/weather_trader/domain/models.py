@@ -79,6 +79,12 @@ class ResolutionSpec(BaseModel):
     observation_window_start: datetime | None = None
     observation_window_end: datetime | None = None
     official_daily_report_required: bool = False
+    # Some markets settle off the resolution page's "Show Hourly Data" view
+    # rather than every row it publishes. A modern ASOS station streams a
+    # reading every five minutes, and those interim rows routinely run a whole
+    # degree above/below the official hourly report -- so treating them as the
+    # day's extreme claims a certainty the contract never offered.
+    hourly_data_only: bool = False
     confidence: Decimal = Field(default=Decimal(0), ge=0, le=1)
     ambiguities: tuple[str, ...] = ()
     trade_allowed: bool = False
@@ -99,6 +105,11 @@ class Observation(BaseModel):
     raw_report: str | None = None
     quality_flags: tuple[str, ...] = ()
     corrected: bool = False
+    # True when this row is an official hourly/scheduled report rather than an
+    # interim five-minute sensor reading, i.e. the rows the resolution page's
+    # "Show Hourly Data" view keeps. None means the feed cannot tell, which
+    # fails closed for markets that settle on the hourly view.
+    hourly_report: bool | None = None
 
 
 class StationMetadata(BaseModel):

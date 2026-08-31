@@ -127,3 +127,38 @@ def test_reference_city_timezones_are_supported() -> None:
         assert spec.station_id == station_id
         assert spec.timezone == timezone
         assert spec.trade_allowed is True
+
+
+def test_hourly_data_clause_is_detected_and_absent_by_default() -> None:
+    parser = ResolutionRulesParser({"www.weather.gov"})
+    hourly_rules = (
+        "This market will resolve to the temperature range that contains the "
+        "highest temperature recorded by NOAA at the Austin-Bergstrom "
+        "International Airport Station in degrees Fahrenheit on 31 Aug '26.\n"
+        "This market will resolve off of the Hourly Data provided using the "
+        '"Show Hourly Data" button.\n'
+        "https://www.weather.gov/wrh/timeseries?site=kaus"
+    )
+    plain_rules = (
+        "This market will resolve to the temperature range that contains the "
+        "lowest temperature recorded by NOAA at the Wellington Intl Airport "
+        "Station in degrees Celsius on 1 Sep '26, specifically the lowest "
+        'reading under the "Temp" column for all times on this day.\n'
+        "https://www.weather.gov/wrh/timeseries?site=nzwn"
+    )
+
+    hourly = parser.parse(
+        market_id="austin",
+        question="Will the highest temperature in Austin be between 98-99°F on August 31?",
+        rules=hourly_rules,
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=kaus",
+    )
+    plain = parser.parse(
+        market_id="wellington",
+        question="Will the lowest temperature in Wellington be 7°C on September 1?",
+        rules=plain_rules,
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=nzwn",
+    )
+
+    assert hourly.hourly_data_only is True
+    assert plain.hourly_data_only is False

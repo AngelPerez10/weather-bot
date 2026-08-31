@@ -79,6 +79,16 @@ class ResolutionRulesParser:
     )
     _icao = re.compile(r"\b([A-Z]{4})\b")
     _site_parameter = re.compile(r"[?&]site=([A-Za-z]{4})\b")
+    # "This market will resolve off of the Hourly Data provided using the
+    # 'Show Hourly Data' button." The resolution page publishes a reading every
+    # five minutes for a modern ASOS station, and those interim rows regularly
+    # sit a whole degree away from the official hourly report -- Austin
+    # 2026-08-31 peaked at 100F on the five-minute stream while the hourly view
+    # never left 99F. Reading the wrong rows manufactures a certainty the
+    # contract never offered, so this clause has to be honoured explicitly.
+    _hourly_only = re.compile(
+        r"hourly\s+data|show\s+hourly", re.IGNORECASE
+    )
 
     def __init__(self, allowed_source_hosts: Iterable[str] = ()) -> None:
         self._allowed_source_hosts = frozenset(
@@ -146,6 +156,7 @@ class ResolutionRulesParser:
             observation_window_end=end,
             official_daily_report_required="daily extract" in normalized.lower()
             or "daily observations" in normalized.lower(),
+            hourly_data_only=bool(self._hourly_only.search(normalized)),
             confidence=confidence,
             ambiguities=tuple(ambiguities),
             trade_allowed=confidence >= Decimal("0.98"),

@@ -658,7 +658,7 @@ def test_intl_timeseries_specs_selects_non_us_stations_only() -> None:
     )()
     runtime._is_market_local_today = lambda spec, now: True
 
-    stations = {station for station, _, _ in runtime._intl_timeseries_specs(now)}
+    stations = {station for station, _, _, _ in runtime._intl_timeseries_specs(now)}
     assert stations == {"LEMD", "RJTT"}
 
 
@@ -944,3 +944,84 @@ async def test_positions_command_splits_into_multiple_messages_when_many_open() 
     combined = "\n".join(reply)
     for i in range(14):
         assert f"City{i}" in combined
+
+
+def _obs(station: str, when: datetime, celsius: str, *, hourly: bool | None) -> Observation:
+    return Observation(
+        station_id=station,
+        observed_at=when,
+        received_at=when,
+        provider_received_at=when,
+        temperature_original=Decimal(celsius),
+        original_unit="C",
+        temperature_celsius=Decimal(celsius),
+        source="noaa_nws",
+        hourly_report=hourly,
+    )
+
+
+def test_extrema_from_observations_drops_five_minute_rows_when_hourly_only() -> None:
+    """The Austin 2026-08-31 shape: api.weather.gov streams the whole
+    five-minute ASOS record and only the scheduled report carries a METAR."""
+
+    runtime = object.__new__(DiscoveryRuntime)
+    day = date(2026, 8, 31)
+    rows = [
+        _obs("KAUS", datetime(2026, 8, 31, 20, 45, tzinfo=UTC), "38.0", hourly=False),
+        _obs("KAUS", datetime(2026, 8, 31, 20, 53, tzinfo=UTC), "37.2", hourly=True),
+        _obs("KAUS", datetime(2026, 8, 31, 21, 0, tzinfo=UTC), "38.0", hourly=False),
+    ]
+
+    every_row = runtime._extrema_from_observations(rows, "KAUS", "UTC", day)
+    hourly = runtime._extrema_from_observations(
+        rows, "KAUS", "UTC", day, hourly_only=True
+    )
+
+    assert every_row is not None and every_row.maximum_celsius == Decimal("38.0")
+    assert hourly is not None and hourly.maximum_celsius == Decimal("37.2")
+
+
+def test_extrema_from_observations_returns_nothing_without_a_scheduled_report() -> None:
+    runtime = object.__new__(DiscoveryRuntime)
+    rows = [
+        _obs("KAUS", datetime(2026, 8, 31, 20, 45, tzinfo=UTC), "38.0", hourly=False),
+        # An unknown flag must not be treated as hourly.
+        _obs("KAUS", datetime(2026, 8, 31, 20, 50, tzinfo=UTC), "38.0", hourly=None),
+    ]
+
+    assert (
+        runtime._extrema_from_observations(
+            rows, "KAUS", "UTC", date(2026, 8, 31), hourly_only=True
+        )
+        is None
+    )
+
+
+def test_hourly_only_market_never_falls_back_to_the_unfiltered_metar_cache() -> None:
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+    spec = ResolutionSpec(
+        market_id="austin-hourly",
+        station_id="RCSS",
+        timezone="UTC",
+        local_date=now.date(),
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=rcss",
+        hourly_data_only=True,
+        original_rules="rules",
+        rules_hash="hash",
+    )
+
+    runtime = _contractual_runtime(now)
+    secondary = runtime._secondary_extrema_by_source("RCSS", "UTC", now.date())
+
+    # The METAR cache has a reading, but it is not the hourly view this market
+    # settles on, so the contract yields nothing and the engine fails closed.
+    assert secondary
+    assert runtime._contractual_extrema(spec, secondary) is None
+
+    # The same spec without the clause still uses the METAR fallback.
+    assert (
+        runtime._contractual_extrema(
+            spec.model_copy(update={"hourly_data_only": False}), secondary
+        )
+        is not None
+    )
