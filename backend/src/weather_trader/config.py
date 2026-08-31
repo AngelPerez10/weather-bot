@@ -517,8 +517,18 @@ class Settings(BaseSettings):
     # observation) could otherwise ride uncapped to full loss at settlement.
     # This sells into the real best bid once it holds at/below the threshold
     # for the confirmation window, so one bad tick can't trigger it alone.
+    #
+    # A typical winning trade nets ~20-25c/share (entry ~0.79-0.91 -> exit
+    # 0.99). At the old 0.05 threshold, a single loss could cost 75-90c/share
+    # -- 4-5x a typical win -- because a wrong position was allowed to ride
+    # almost all the way to a total loss before anything cut it. Raised to
+    # 0.50 so a bad trade is cut at roughly half its entry value instead:
+    # about 2x a typical win in the worst case, not 4-5x. This does mean some
+    # positions that would have recovered get sold at a smaller loss instead
+    # -- the trade-off is deliberate, made explicit after the KAUS single-
+    # source loss made the old asymmetry visible in real numbers.
     paper_stop_loss_enabled: bool = True
-    paper_stop_loss_price: Decimal = Field(default=Decimal("0.05"), gt=0, lt=1)
+    paper_stop_loss_price: Decimal = Field(default=Decimal("0.50"), gt=0, lt=1)
     paper_stop_loss_confirmation_seconds: float = Field(default=180.0, ge=0, le=3600)
 
     @field_validator("allowed_resolution_hosts", mode="before")
