@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
@@ -119,6 +119,10 @@ class PaperTradingEngine:
         self.analytics = PaperAnalytics()
         self._recent_buy_trades: dict[str, list[MarketTrade]] = {}
         self._burst_book_history: dict[str, list[_BurstBookObservation]] = {}
+        # Paces the forecast-confirmed lane specifically: its source (the
+        # ensemble) refreshes every station in one batch, so without this
+        # every station it newly qualifies enters in the same instant.
+        self._last_probabilistic_entry_at: datetime | None = None
         self._passive_burst_features: dict[str, _PassiveBurstFeatures] = {}
         self._passive_analytics_dirty = False
         self._last_passive_checkpoint_at: datetime | None = None
@@ -361,6 +365,21 @@ class PaperTradingEngine:
             Decimal(0),
         )
 
+    @staticmethod
+    def _observation_at_or_before(
+        history: list[_BurstBookObservation], cutoff: datetime
+    ) -> _BurstBookObservation | None:
+        """The most recent entry timed at or before ``cutoff``, or ``None``.
+
+        ``history`` is appended in time order, so this is the same entry a
+        reverse scan for the first ``observed_at <= cutoff`` would find --
+        just located by a bisect instead of walking the list, which matters
+        here because this runs per tracked token on every book update.
+        """
+
+        index = bisect_right(history, cutoff, key=lambda item: item.observed_at)
+        return history[index - 1] if index else None
+
     def _observe_passive_candidates(
         self, candidates: list[PaperCandidate], now: datetime
     ) -> bool:
@@ -390,14 +409,7 @@ class PaperTradingEngine:
             if not history:
                 continue
             latest = history[-1]
-            earlier = next(
-                (
-                    item
-                    for item in reversed(history)
-                    if item.observed_at <= recent_start
-                ),
-                None,
-            )
+            earlier = self._observation_at_or_before(history, recent_start)
             if earlier is None:
                 continue
             bid_up = (
@@ -415,14 +427,7 @@ class PaperTradingEngine:
 
         for candidate in candidates:
             history = self._burst_book_history.get(candidate.token_id, [])
-            earlier = next(
-                (
-                    item
-                    for item in reversed(history)
-                    if item.observed_at <= recent_start
-                ),
-                None,
-            )
+            earlier = self._observation_at_or_before(history, recent_start)
             if earlier is None:
                 continue
             current_bid = candidate.book.best_bid
@@ -732,6 +737,18 @@ class PaperTradingEngine:
                         )
                     )
                 )
+                # Liquidity is not evenly spread: the busiest 10% of markets
+                # carry roughly two-thirds of all 24h volume, and this is what
+                # predicts whether the 0.99 exit fills in seconds or sits
+                # waiting for resolution -- capital tied up 55 minutes in a
+                # dead market is capital that cannot take the next signal.
+                # Capped so one enormous market cannot swamp every other term;
+                # $1,000 is already deep into the liquid end of this universe.
+                volume_score = (
+                    min(candidate.market.volume_24hr or Decimal(0), Decimal(1000))
+                    / Decimal(1000)
+                    * Decimal("0.15")
+                )
                 reference_score = (
                     Decimal(1)
                     - distance
@@ -741,6 +758,7 @@ class PaperTradingEngine:
                     - min(signal.quick_exit_expected_seconds, Decimal("900")) / Decimal("9000")
                     + signal.local_time_priority
                     + lane_bonus
+                    + volume_score
                     + (Decimal("0.20") if signal.first_mover_observation else Decimal(0))
                 )
                 ranked.append((reference_score, lane, candidate, signal))
@@ -783,6 +801,8 @@ class PaperTradingEngine:
                 daily_value_entries += int(lane == "value")
                 value_open_markets += int(lane == "value")
                 anomaly_open_markets += int(lane == "anomaly")
+                if signal.probabilistic_entry:
+                    self._last_probabilistic_entry_at = decision_time
         return new_order_ids
 
     def _process_new_orders_and_exit(
@@ -1183,6 +1203,18 @@ class PaperTradingEngine:
             not self._settings.paper_require_primary_source_confirmation
             and ((candidate.outcome == "No" and impossible) or (candidate.outcome == "Yes" and certain))
         )
+        # True only when nothing but one unconfirmed, up-to-30-minutes-old
+        # station report is doing the work: the primary contractual source
+        # didn't confirm it, and it didn't qualify for the (separately
+        # tracked, separately capped) first-mover tiers either. This is the
+        # exact shape of the Houston KHOU case that established the cap in
+        # _entry_order -- one source, no corroboration, full-size exposure to
+        # whatever that source got wrong.
+        single_source_monotonic_entry = bool(
+            monotonic_confirmation
+            and not primary_monotonic_confirmation
+            and not secondary_first_mover
+        )
         maker_quote = self._maker_limit(candidate.book, candidate.tick_size)
         anomaly_maker_quote = bool(
             monotonic_confirmation
@@ -1537,10 +1569,22 @@ class PaperTradingEngine:
         # This is not the sealed case above: the forecast can still be the rare
         # miss, so sizing carries a separate cap (see _entry_order) rather than
         # the full per-order budget.
+        # The Madrid/Houston failures were not "bought before sealing" --
+        # they were buying while the market screamed disagreement (asks of
+        # 0.31 and 0.14 against a 0.997 model claim). The reference trader's
+        # own real range for this style of entry bottoms out around 0.70-0.77
+        # (a $1,050 Denver buy at 0.77 that closed at 0.99 is the concrete
+        # case that set this floor); below that, a gap this wide between the
+        # market and the model is evidence the model is the one that is
+        # wrong, not a bigger discount to capture.
+        market_agrees_with_model = bool(
+            ask is not None and ask >= self._settings.paper_probabilistic_entry_min_ask_price
+        )
         probabilistic_flow_bypass = bool(
             self._settings.paper_probabilistic_entry_enabled
             and fast_forecast_confirmation
             and not monotonic_confirmation
+            and market_agrees_with_model
         )
         projected_flow_ready = bool(
             first_mover_observation
@@ -1736,6 +1780,7 @@ class PaperTradingEngine:
             confirming_sources=confirming_sources,
             primary_source_disagreement=source_disagreement,
             probabilistic_entry=probabilistic_flow_bypass,
+            single_source_monotonic_entry=single_source_monotonic_entry,
         )
 
     @staticmethod
@@ -1791,6 +1836,18 @@ class PaperTradingEngine:
     def _entry_order(
         self, candidate: PaperCandidate, signal: PaperSignal, now: datetime
     ) -> PaperOrder | None:
+        # The ensemble forecast refreshes for every station in one batch, so
+        # every candidate it newly qualifies becomes eligible in the same
+        # instant -- the 7-city, same-second entry that established this. The
+        # reference trader's own trades have a 1,768s median gap; a single
+        # bad forecast refresh should not be able to open several of these
+        # at once just because they all cleared their gates together.
+        # Monotonic entries are untouched: those are paced by real, staggered
+        # weather crossings, not a synchronized model refresh.
+        if signal.probabilistic_entry and self._last_probabilistic_entry_at is not None:
+            elapsed = (now - self._last_probabilistic_entry_at).total_seconds()
+            if elapsed < self._settings.paper_probabilistic_entry_min_interval_seconds:
+                return None
         ask = candidate.book.best_ask
         limit = self._maker_limit(candidate.book, candidate.tick_size)
         if limit is None or limit <= 0 or (ask is not None and limit >= ask):
@@ -1868,6 +1925,11 @@ class PaperTradingEngine:
             (
                 self._settings.paper_probabilistic_entry_max_order_notional
                 if signal.probabilistic_entry
+                else self._max_order_notional()
+            ),
+            (
+                self._settings.paper_monotonic_single_source_max_order_notional
+                if signal.single_source_monotonic_entry
                 else self._max_order_notional()
             ),
             self._available_to_deploy(),
@@ -2368,6 +2430,38 @@ class PaperTradingEngine:
                 and confirmation_elapsed
                 and fresh_post_entry_book
             )
+            # Protective stop-loss: only a *fresh* book can start or extend the
+            # countdown, so one stale/erroneous snapshot can't fake a hold.
+            # A stale tick simply pauses the clock rather than resetting it,
+            # since it carries no information either way.
+            stop_loss_since = position.stop_loss_since
+            stop_loss_ready = False
+            if self._settings.paper_stop_loss_enabled and confirmation_elapsed:
+                if (
+                    fresh_post_entry_book
+                    and best_bid is not None
+                    and best_bid <= self._settings.paper_stop_loss_price
+                ):
+                    if stop_loss_since is None:
+                        stop_loss_since = now
+                    elapsed = (now - stop_loss_since).total_seconds()
+                    stop_loss_ready = (
+                        elapsed >= self._settings.paper_stop_loss_confirmation_seconds
+                    )
+                elif fresh_post_entry_book:
+                    stop_loss_since = None
+            updated = updated.model_copy(update={"stop_loss_since": stop_loss_since})
+            if stop_loss_ready and best_bid is not None:
+                self._close(
+                    market_id,
+                    updated,
+                    updated.shares,
+                    best_bid,
+                    now,
+                    "stop_loss_protective_exit",
+                )
+                closed += 1
+                continue
             if not confirmation_elapsed:
                 exit_status = "confirming_entry"
             elif not fresh_post_entry_book:

@@ -47,6 +47,13 @@ class DiscoveredMarket(BaseModel):
     outcomes: tuple[Outcome, ...]
     liquidity: Decimal | None = None
     volume: Decimal | None = None
+    # Lifetime volume rewards a market's age as much as its current activity.
+    # Trading-day liquidity is uneven enough that the busiest 10% of markets
+    # carry roughly two-thirds of all 24h volume while over a tenth of
+    # markets see none at all -- this is what actually predicts whether an
+    # exit fills in seconds or sits waiting, so entry ranking needs it
+    # specifically rather than the all-time total.
+    volume_24hr: Decimal | None = None
     closes_at: datetime | None = None
     restricted: bool
     accepting_orders: bool

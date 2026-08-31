@@ -68,6 +68,7 @@ from weather_trader.weather import (
     OpenMeteoEnsembleProvider,
     PrimaryDailyExtrema,
     ResolutionSourceVerifier,
+    SynopticObservationProvider,
     TgftpObservationProvider,
     WeatherCompanyObservationProvider,
     WeatherProviderError,
@@ -81,6 +82,40 @@ def _telegram_text(value: object) -> str:
     """Escape dynamic market data before sending Telegram HTML."""
 
     return escape(str(value), quote=False)
+
+
+# Telegram rejects a message outright past 4096 UTF-16 code units -- the bot
+# never sees the failure, the operator just gets silence. A dozen open
+# positions in the existing rich format measured 6,755, so any list-style
+# reply must paginate rather than trust a single sendMessage. The margin
+# below the hard cap covers multi-unit emoji and keeps the arithmetic simple.
+_TELEGRAM_MESSAGE_BUDGET = 3500
+
+
+def _paginate_telegram_blocks(
+    header: list[str], blocks: list[list[str]]
+) -> list[str]:
+    """Group pre-rendered line blocks into messages under Telegram's limit.
+
+    Never splits inside one block, so each position/order entry -- and its
+    HTML tags -- always lands whole in a single message.
+    """
+
+    def rendered_len(rendered_lines: list[str]) -> int:
+        return sum(len(line) + 1 for line in rendered_lines)
+
+    pages: list[str] = []
+    current = list(header)
+    for block in blocks:
+        if (
+            len(current) > len(header)
+            and rendered_len(current) + rendered_len(block) > _TELEGRAM_MESSAGE_BUDGET
+        ):
+            pages.append("\n".join(current))
+            current = list(header)
+        current.extend(block)
+    pages.append("\n".join(current))
+    return pages
 
 
 def _position_exit_status(value: str) -> str:
@@ -247,6 +282,19 @@ class DiscoveryRuntime:
                 base_url=str(settings.twc_base_url),
             )
             if settings.twc_enabled and twc_api_key
+            else None
+        )
+        synoptic_token = (
+            settings.synoptic_token.get_secret_value()
+            if settings.synoptic_token is not None
+            else None
+        )
+        self._synoptic_weather = (
+            SynopticObservationProvider(
+                synoptic_token,
+                base_url=str(settings.synoptic_base_url),
+            )
+            if settings.synoptic_enabled and synoptic_token
             else None
         )
         self._nws_weather = (
@@ -419,6 +467,9 @@ class DiscoveryRuntime:
         self._paper_twc_weather_refresh_error: str | None = None
         self._paper_twc_weather_station_count = 0
         self._paper_twc_weather_effective_interval_seconds: float | None = None
+        self._paper_synoptic_refresh_error: str | None = None
+        self._paper_synoptic_station_count = 0
+        self._paper_synoptic_covered_station_count = 0
         self._paper_forecast_refresh_error: str | None = None
         self._paper_forecast_refresh_ms: float | None = None
         self._paper_resolution_last_checked_at: datetime | None = None
@@ -491,6 +542,13 @@ class DiscoveryRuntime:
                         name="weather-twc-comparison",
                     )
                 )
+            if self._synoptic_weather is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_synoptic_weather(),
+                        name="weather-synoptic-corroboration",
+                    )
+                )
             if self._nws_weather is not None:
                 self._tasks.append(
                     asyncio.create_task(
@@ -558,6 +616,8 @@ class DiscoveryRuntime:
             await self._fast_weather.aclose()
         if self._twc_weather is not None:
             await self._twc_weather.aclose()
+        if self._synoptic_weather is not None:
+            await self._synoptic_weather.aclose()
         if self._nws_weather is not None:
             await self._nws_weather.aclose()
         await self._source_verifier.aclose()
@@ -851,6 +911,39 @@ class DiscoveryRuntime:
                     type(exc).__name__,
                 )
             await asyncio.sleep(interval)
+
+    async def _run_synoptic_weather(self) -> None:
+        """Poll Synoptic as a second, independent US-station feed.
+
+        One request covers every station -- unlike TWC's per-ICAO calls --
+        so there is no per-request budget to spread over the day. Free-tier
+        accounts silently omit stations they do not cover; that shows up as
+        a smaller ingested count, not an error, so international stations
+        cost nothing to include in the request.
+        """
+
+        while True:
+            try:
+                if self._synoptic_weather is not None:
+                    now = datetime.now(UTC)
+                    station_ids = self._active_observation_station_ids(now)
+                    self._paper_synoptic_station_count = len(station_ids)
+                    if station_ids:
+                        observations = (
+                            await self._synoptic_weather.latest_observations_for_stations(
+                                station_ids
+                            )
+                        )
+                        self._ingest_weather_observations(observations, now)
+                        self._paper_synoptic_covered_station_count = len(observations)
+                        self._paper_synoptic_refresh_error = None
+            except Exception as exc:  # noqa: BLE001 - keep comparison task alive
+                self._paper_synoptic_refresh_error = type(exc).__name__
+                logger.warning(
+                    "Synoptic corroboration refresh unavailable; execution feeds remain active: %s",
+                    type(exc).__name__,
+                )
+            await asyncio.sleep(self._settings.synoptic_refresh_seconds)
 
     async def _run_paper_resolutions(self) -> None:
         """Reconcile inventory that has left active Gamma discovery."""
@@ -2308,11 +2401,11 @@ class DiscoveryRuntime:
 
         spec = self._read_model.specs.get(position.market_id)
         if spec is None or not spec.station_id or not spec.timezone or spec.local_date is None:
-            return ("🌡️ <b>Máxima observada</b>  <i>sin dato en caché</i>",)
+            return ("🌡 <i>Sin dato en caché</i>",)
 
         extrema = self._extrema(spec.station_id, spec.timezone, spec.local_date)
         if extrema is None:
-            return ("🌡️ <b>Máxima observada</b>  <i>sin dato en caché</i>",)
+            return ("🌡 <i>Sin dato en caché</i>",)
 
         # Resolution rules can omit the display unit. The market question is
         # the authoritative representation for Telegram (e.g. 90-91°F), so
@@ -2322,21 +2415,28 @@ class DiscoveryRuntime:
             represented.unit if represented is not None and represented.unit else (spec.unit or "C")
         ).upper()
         maximum = celsius_to_unit(extrema.maximum_celsius, unit)
-        latest = (
-            celsius_to_unit(extrema.latest_temperature_celsius, unit)
-            if extrema.latest_temperature_celsius is not None
-            else None
-        )
         observation_timestamp = extrema.latest_observed_at or extrema.latest_received_at
         age = max(0.0, (now - observation_timestamp).total_seconds())
-        lines = (
-            f"🌡️ <b>Máxima observada</b>  <code>{maximum:.1f}°{_telegram_text(unit)}</code>",
-            f"📡 <b>Última lectura</b>  "
-            f"<code>{latest:.1f}°{_telegram_text(unit)}</code> · "
-            f"hace <code>{_short_duration(age)}</code> · "
-            f"estación <code>{_telegram_text(extrema.station_id)}</code>",
+        # The running extreme and the latest reading are the same value far
+        # more often than not (the day's peak simply *is* the last report),
+        # so showing both every time repeated the same number twice for no
+        # reason. The reading is the headline number; the peak-so-far note
+        # returns only once it has actually pulled away from it.
+        if extrema.latest_temperature_celsius is not None:
+            reading = celsius_to_unit(extrema.latest_temperature_celsius, unit)
+            peak_note = (
+                f" · pico del día <code>{maximum:.1f}°{_telegram_text(unit)}</code>"
+                if extrema.latest_temperature_celsius != extrema.maximum_celsius
+                else ""
+            )
+        else:
+            reading = maximum
+            peak_note = ""
+        return (
+            f"🌡 <code>{reading:.1f}°{_telegram_text(unit)}</code> ahora"
+            f" · hace <code>{_short_duration(age)}</code>"
+            f" ({_telegram_text(extrema.station_id)}){peak_note}",
         )
-        return lines
 
     async def _restore_paper(self) -> None:
         payload: dict[str, object] | None = None
@@ -2978,7 +3078,7 @@ class DiscoveryRuntime:
         )
         self._telegram_summary_dates.add(summary_date)
 
-    async def _handle_telegram_command(self, raw_command: str) -> str:
+    async def _handle_telegram_command(self, raw_command: str) -> str | list[str]:
         command = raw_command.strip().split(maxsplit=1)[0].casefold().split("@", 1)[0]
         if command in {"/ayuda", "/help", "/start"}:
             return (
@@ -3091,33 +3191,38 @@ class DiscoveryRuntime:
                             f"<code>{pnl_sign}${trade.pnl:.2f}</code>  · {trade.exit_price:.2f}"
                         )
                 return "\n".join(lines)
-            lines = [
+            header = [
                 "<b>📦 POSICIONES ABIERTAS · PAPER</b>",
                 "<code>🧪 SHADOW MODE · seguimiento en tiempo real</code>",
                 "━━━━━━━━━━━━━━━━━━",
             ]
             now = datetime.now(UTC)
-            for index, position in enumerate(list(self._paper.positions.values())[:12], start=1):
+            blocks: list[list[str]] = []
+            for index, position in enumerate(self._paper.positions.values(), start=1):
                 best_bid = f"{position.best_bid:.2f}" if position.best_bid is not None else "—"
                 best_ask = f"{position.best_ask:.2f}" if position.best_ask is not None else "—"
-                lines.extend(
-                    (
-                        f"<b>🔹 POSICIÓN {index} · {_telegram_text(position.city)} · 🎲 {position.outcome}</b>",
-                        f"📜 <i>{_telegram_text(position.title)}</i>",
-                        f"📅 Mercado del <code>{position.target_date:%d/%m/%Y}</code>",
-                        "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄",
-                        f"📦 <b>Acciones</b>  <code>{position.shares:.2f}</code>   ·   📥 Entrada  <code>{position.average_entry:.2f}</code>",
-                        f"💰 P&amp;L no realizado  <code>{position.unrealized_pnl:+.2f}</code>",
+                pnl_icon = "🟢" if position.unrealized_pnl >= 0 else "🔴"
+                # Grouped as one line per topic (dinero, clima, libro, estado)
+                # with a blank line to separate the question from the facts,
+                # rather than one emoji-labeled line per individual field --
+                # the same numbers, but scannable instead of a wall of icons.
+                blocks.append(
+                    [
+                        f"<b>{index}. {_telegram_text(position.city)}</b> · {position.outcome}",
+                        f"<i>{_telegram_text(position.title)}</i>",
+                        "",
+                        f"{pnl_icon} <b>{position.unrealized_pnl:+.2f}</b>"
+                        f"  ·  {position.shares:.2f} acciones @ {position.average_entry:.2f}"
+                        f" → objetivo {position.exit_order_price:.2f}",
                         *self._cached_position_observation_text(position, now),
-                        f"📗 Comprador  <code>{best_bid}</code>   ·   📕 Vendedor  <code>{best_ask}</code>",
-                        f"🎯 Salida objetivo  <code>{position.exit_order_price:.2f}</code>",
-                        f"🌊 Profundidad  <code>{position.exit_bid_depth:.2f}</code>   ·   🚦 Cola delante  <code>{position.exit_queue_ahead_shares:.2f}</code>",
-                        f"⏱️ Abierta hace  <code>{_short_duration((now - position.opened_at).total_seconds())}</code>",
-                        f"🔎 <i>{_telegram_text(_position_exit_status(position.exit_status))}</i>",
+                        f"📊 Compra {best_bid} / Venta {best_ask}"
+                        f"  ·  cola delante {position.exit_queue_ahead_shares:.2f}",
+                        f"⏱ {_short_duration((now - position.opened_at).total_seconds())}"
+                        f"  ·  {_telegram_text(_position_exit_status(position.exit_status))}",
                         "━━━━━━━━━━━━━━━━━━",
-                    )
+                    ]
                 )
-            return "\n".join(lines)
+            return _paginate_telegram_blocks(header, blocks)
         if command == "/ordenes":
             orders = [
                 order
@@ -3146,17 +3251,19 @@ class DiscoveryRuntime:
                             f"<code>{order.status}</code> · {order.limit_price:.2f}"
                         )
                 return "\n".join(lines)
-            lines = [
+            header = [
                 "<b>🧾 ÓRDENES ABIERTAS · PAPER</b>",
                 "<code>🧪 SHADOW MODE</code>",
                 "────────────────────",
             ]
-            for order in orders[:12]:
-                lines.append(
+            blocks = [
+                [
                     f"🔔 <b>{_telegram_text(order.city)}</b> · {order.side} {order.outcome}\n"
                     f"  📦 {order.remaining_shares:.2f} acciones @ 🏷️ {order.limit_price:.2f}"
-                )
-            return "\n".join(lines)
+                ]
+                for order in orders
+            ]
+            return _paginate_telegram_blocks(header, blocks)
         return "Comando no reconocido. Usa <code>/ayuda</code>."
 
     def health(self) -> dict[str, str | int | float | None]:
@@ -3647,6 +3754,25 @@ class DiscoveryRuntime:
             "paper_twc_average_observation_lag_seconds": (
                 sum(twc_lags) / len(twc_lags) if twc_lags else None
             ),
+            "paper_synoptic_enabled": int(self._synoptic_weather is not None),
+            "paper_synoptic_refresh_error": self._paper_synoptic_refresh_error,
+            "paper_synoptic_http_requests": (
+                self._synoptic_weather.request_count
+                if self._synoptic_weather is not None
+                else 0
+            ),
+            "paper_synoptic_http_successes": (
+                self._synoptic_weather.success_count
+                if self._synoptic_weather is not None
+                else 0
+            ),
+            "paper_synoptic_http_failures": (
+                self._synoptic_weather.failure_count
+                if self._synoptic_weather is not None
+                else 0
+            ),
+            "paper_synoptic_station_count": self._paper_synoptic_station_count,
+            "paper_synoptic_covered_station_count": self._paper_synoptic_covered_station_count,
             "paper_twc_fast_compared_station_count": len(twc_fast_pairs),
             "paper_twc_fast_temperature_match_count": sum(
                 int(twc.temperature_celsius == fast.temperature_celsius)

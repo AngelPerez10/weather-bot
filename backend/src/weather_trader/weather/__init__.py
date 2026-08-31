@@ -12,6 +12,7 @@ from .nws import NationalWeatherServiceProvider
 from .reconciliation import ObservationReconciler, ReconciliationResult
 from .registry import ProviderBinding, WeatherProviderRegistry
 from .station_state import DailyMaximumTracker, DailyStationState
+from .synoptic import SynopticObservationProvider
 from .tgftp import TgftpObservationProvider
 from .validation import (
     ResolutionSourceVerifier,
@@ -40,6 +41,7 @@ __all__ = [
     "SourceHealth",
     "StationValidation",
     "StationValidator",
+    "SynopticObservationProvider",
     "TgftpObservationProvider",
     "WeatherCompanyObservationProvider",
     "WeatherProvider",

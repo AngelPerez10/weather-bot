@@ -109,6 +109,7 @@ class MarketDiscoveryService:
             outcomes=outcomes,
             liquidity=self._decimal(raw.get("liquidity")),
             volume=self._decimal(raw.get("volume")),
+            volume_24hr=self._decimal(raw.get("volume24hr")),
             closes_at=self._datetime(raw.get("endDate")),
             restricted=restricted,
             accepting_orders=accepting_orders,

@@ -394,6 +394,94 @@ def test_entry_immediately_arms_full_gtc_exit_and_real_buy_fills_it() -> None:
     assert engine.closed_trades[-1].exit_price == Decimal("0.99")
 
 
+def test_stop_loss_closes_position_after_sustained_adverse_repricing() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".80", ".78", bid_size="50", ask_size="20")
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_correction_buffer=Decimal(0),
+            paper_monotonic_flash_entry=True,
+            paper_exit_confirmation_seconds=3,
+            paper_stop_loss_enabled=True,
+            paper_stop_loss_price=Decimal("0.05"),
+            paper_stop_loss_confirmation_seconds=10,
+        )
+    )
+
+    engine.market_update([candidate], {candidate.token_id: candidate.book}, now)
+    assert engine.account(now).open_positions == 1
+
+    # Market reprices hard against us. A single bad tick must not trigger the
+    # exit -- the countdown only starts here.
+    crash_at = now + timedelta(seconds=4)
+    crashed = _candidate(crash_at, ".03", ".05", bid_size="50", ask_size="20")
+    engine.market_update([crashed], {crashed.token_id: crashed.book}, crash_at)
+    assert engine.account(crash_at).open_positions == 1
+    assert not engine.closed_trades
+
+    # Still within the confirmation window: stays open.
+    still_low_at = crash_at + timedelta(seconds=5)
+    still_low = _candidate(still_low_at, ".03", ".05", bid_size="50", ask_size="20")
+    engine.market_update([still_low], {still_low.token_id: still_low.book}, still_low_at)
+    assert engine.account(still_low_at).open_positions == 1
+    assert not engine.closed_trades
+
+    # The adverse price held continuously past the confirmation window: cut
+    # the loss instead of riding it to settlement.
+    trigger_at = crash_at + timedelta(seconds=11)
+    triggered = _candidate(trigger_at, ".03", ".05", bid_size="50", ask_size="20")
+    engine.market_update([triggered], {triggered.token_id: triggered.book}, trigger_at)
+
+    assert engine.account(trigger_at).open_positions == 0
+    assert engine.closed_trades[-1].reason == "stop_loss_protective_exit"
+    assert engine.closed_trades[-1].exit_price == Decimal("0.03")
+    assert engine.closed_trades[-1].pnl < 0
+    # The loss is capped near the stop threshold, not left to ride to zero.
+    assert engine.closed_trades[-1].pnl > -engine.closed_trades[-1].entry_fee - (
+        engine.closed_trades[-1].shares * Decimal("0.9")
+    )
+
+
+def test_stop_loss_recovery_cancels_the_countdown() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".80", ".78", bid_size="50", ask_size="20")
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_correction_buffer=Decimal(0),
+            paper_monotonic_flash_entry=True,
+            paper_exit_confirmation_seconds=3,
+            paper_stop_loss_enabled=True,
+            paper_stop_loss_price=Decimal("0.05"),
+            paper_stop_loss_confirmation_seconds=10,
+        )
+    )
+
+    engine.market_update([candidate], {candidate.token_id: candidate.book}, now)
+
+    crash_at = now + timedelta(seconds=4)
+    crashed = _candidate(crash_at, ".03", ".05", bid_size="50", ask_size="20")
+    engine.market_update([crashed], {crashed.token_id: crashed.book}, crash_at)
+    assert engine.positions["market-1"].stop_loss_since == crash_at
+
+    # Price recovers above the stop threshold: the countdown resets.
+    recovered_at = crash_at + timedelta(seconds=2)
+    recovered = _candidate(recovered_at, ".50", ".52", bid_size="50", ask_size="20")
+    engine.market_update([recovered], {recovered.token_id: recovered.book}, recovered_at)
+    assert engine.positions["market-1"].stop_loss_since is None
+
+    # Even after another crash, only 9s have elapsed since the fresh reset --
+    # not enough on its own to trigger without a new full confirmation window.
+    recrash_at = recovered_at + timedelta(seconds=9)
+    recrashed = _candidate(recrash_at, ".03", ".05", bid_size="50", ask_size="20")
+    engine.market_update([recrashed], {recrashed.token_id: recrashed.book}, recrash_at)
+    assert engine.account(recrash_at).open_positions == 1
+    assert not engine.closed_trades
+
+
 def test_resting_exit_queue_shrinks_when_visible_asks_are_cancelled() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     settings = Settings(
@@ -2090,3 +2178,412 @@ def test_probabilistic_entry_lane_enters_capped_when_enabled() -> None:
     notional = position.shares * position.average_entry
     assert notional <= Decimal(10) + Decimal("0.01")
     assert engine.signals[-1].probabilistic_entry is True
+
+
+def test_maximum_forecast_entry_stays_closed_before_local_midmorning() -> None:
+    """A pre-dawn "highest temperature" forecast is a guess, not yet a fact.
+
+    Madrid at 05:34 local produced exactly this: model_probability 0.997
+    against a market pricing 0.26-0.29, i.e. the crowd betting heavily
+    against the model. 1,074 matched reference buys on "highest" markets
+    back this floor -- 01:00-07:00 local totals 9 entries combined, while
+    10:00-16:00 each hold 80-180.
+    """
+
+    now = datetime(2026, 8, 30, 3, 30, tzinfo=UTC)  # 05:30 Europe/Madrid
+    candidate = _candidate(now, ".26", ".29", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        spec=candidate.spec.model_copy(update={"station_id": "LEMD", "timezone": "Europe/Madrid"}),
+        represented=QuestionTemperatureRange(
+            lower=Decimal(33), upper=Decimal(33), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(16),
+            latest_received_at=now - timedelta(minutes=5),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(16),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=5),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LEMD",
+            local_date=date(2026, 8, 30),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 182,
+            member_minima_celsius=(Decimal(10),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_monotonic_confirmation=False,
+        paper_require_rapid_exit_book=True,
+        paper_probabilistic_entry_enabled=True,
+    )
+    engine = PaperTradingEngine(settings)
+    engine.cycle([candidate], now)
+    blocked = engine.signals[-1]
+    assert blocked.allowed is False
+    assert "ensemble_local_entry_window_not_open" in blocked.reasons
+
+    later = now.replace(hour=10, minute=30)  # 12:30 Europe/Madrid
+    candidate_afternoon = replace(
+        candidate,
+        extrema=replace(candidate.extrema, latest_received_at=later - timedelta(minutes=5)),
+        primary_extrema=replace(
+            candidate.primary_extrema,
+            latest_received_at=later,
+            latest_observed_at=later - timedelta(minutes=5),
+        ),
+        forecast=replace(candidate.forecast, generated_at=later),
+    )
+    engine_afternoon = PaperTradingEngine(settings)
+    engine_afternoon.cycle([candidate_afternoon], later)
+    allowed = engine_afternoon.signals[-1]
+    assert "ensemble_local_entry_window_not_open" not in allowed.reasons
+
+
+def test_stale_single_secondary_source_caps_the_sealed_monotonic_lane() -> None:
+    """The Houston KHOU case: one unconfirmed source, sealed but not fresh.
+
+    Distinct from the fast first-mover single-source lane above (arrival age
+    under paper_first_mover_max_arrival_age_seconds), this report is too old
+    to race but still within the wider sealed-confirmation budget
+    (paper_monotonic_confirmation_max_arrival_age_seconds). With no primary
+    source and no second feed agreeing, this is exactly one station's word
+    deciding the trade -- and that word was wrong for KHOU, so it must not
+    get the unbounded general-purpose budget.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".14", ".15", bid_size="2000", ask_size="2000")
+    # The primary (contractual) source is present, fresh, and does not itself
+    # cross the strike -- exactly like KHOU's real Daily Observations table,
+    # which never showed the low leaving 77F. Only one stale secondary
+    # report claims otherwise.
+    fresh_primary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(22),
+        latest_observed_at=now,
+        latest_received_at=now,
+    )
+    stale_crossing_secondary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now - timedelta(seconds=600),
+        latest_received_at=now - timedelta(seconds=600),
+        latest_source="noaa_aviation_weather",
+    )
+    candidate = replace(
+        candidate,
+        # The bot's own current-best reading matches the primary source; only
+        # the secondary array carries the stale, anomalous report.
+        extrema=fresh_primary,
+        secondary_extrema=(stale_crossing_secondary,),
+        primary_extrema=fresh_primary,
+        # A real entry needs the probability/edge gates satisfied too; this
+        # test isolates the sizing behaviour, so give it an unambiguous
+        # forecast rather than weakening those unrelated gates.
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(30),) * 182,
+            member_minima_celsius=(Decimal(10),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    settings = Settings(
+        execution_mode="paper",
+        paper_require_primary_source_confirmation=True,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_first_mover_secondary_enabled=True,
+        paper_first_mover_max_observation_lag_seconds=900,
+        paper_monotonic_single_source_max_order_notional=Decimal(10),
+        paper_quarantined_station_ids="",
+    )
+    engine = PaperTradingEngine(settings)
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.single_source_monotonic_entry is True
+    assert engine.account(now).open_positions == 1
+    assert engine.account(now).deployed <= Decimal(10) + Decimal("0.01")
+
+
+def test_observation_at_or_before_matches_a_reverse_scan() -> None:
+    """The bisect replacement must find exactly what a linear scan would.
+
+    _observe_passive_candidates calls this per tracked token on every book
+    update, so it was rewritten from a reverse scan to a bisect; this locks
+    the two searches to identical results across the boundary cases.
+    """
+
+    from weather_trader.paper.engine import PaperTradingEngine, _BurstBookObservation
+
+    base = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+
+    def observation(seconds: float) -> _BurstBookObservation:
+        return _BurstBookObservation(
+            observed_at=base + timedelta(seconds=seconds),
+            event_id="e1",
+            best_bid=Decimal("0.5"),
+            best_ask=Decimal("0.6"),
+            exit_queue=Decimal(0),
+        )
+
+    def reverse_scan(history, cutoff):
+        return next(
+            (item for item in reversed(history) if item.observed_at <= cutoff), None
+        )
+
+    history = [observation(s) for s in (0, 1, 1, 3, 5, 5, 8)]
+    cases = [
+        base + timedelta(seconds=-1),  # before everything
+        base + timedelta(seconds=0),  # exact match on the first entry
+        base + timedelta(seconds=1),  # exact match on a duplicate timestamp
+        base + timedelta(seconds=2),  # strictly between two entries
+        base + timedelta(seconds=5),  # exact match on a later duplicate
+        base + timedelta(seconds=9),  # after everything
+    ]
+    for cutoff in cases:
+        expected = reverse_scan(history, cutoff)
+        actual = PaperTradingEngine._observation_at_or_before(history, cutoff)
+        assert actual is expected, f"cutoff={cutoff}"
+
+    assert PaperTradingEngine._observation_at_or_before([], base) is None
+
+
+def test_higher_24h_volume_wins_when_two_signals_compete_for_one_slot() -> None:
+    """Liquid markets fill their exit fast; dead ones sit tying up capital.
+
+    With two otherwise-identical monotonic entries and room for only one,
+    the busier market must be the one that gets the slot -- that is the
+    entire point of ranking by volume_24hr, not just a passive tiebreaker.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    quiet = _candidate(now, ".94", ".95")
+    quiet = replace(
+        quiet,
+        market=quiet.market.model_copy(
+            update={"volume_24hr": Decimal(5), "market_id": "market-quiet"}
+        ),
+        spec=quiet.spec.model_copy(update={"market_id": "market-quiet"}),
+    )
+    busy = replace(
+        quiet,
+        market=quiet.market.model_copy(
+            update={"volume_24hr": Decimal(20_000), "market_id": "market-busy"}
+        ),
+        spec=quiet.spec.model_copy(update={"market_id": "market-busy"}),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_max_open_markets=10,
+            paper_daily_entry_limit=1,
+        )
+    )
+
+    engine.cycle([quiet, busy], now)
+
+    active_entries = [
+        order
+        for order in engine.orders.values()
+        if order.purpose == "ENTRY" and order.status == "OPEN"
+    ]
+    assert len(active_entries) == 1
+    assert active_entries[0].market_id == "market-busy"
+
+
+def test_probabilistic_entry_stays_blocked_when_market_disagrees_with_model() -> None:
+    """The Madrid/Houston shape: model confident, market pricing the opposite.
+
+    Madrid (0.31) and Houston (0.14) both cleared every other gate and were
+    still wrong -- the market was already saying so. The floor exists
+    precisely to keep a confident-but-mistaken forecast from buying into
+    that disagreement again.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".28", ".30", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 182,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=False,
+            paper_require_rapid_exit_book=True,
+            paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_entry_min_ask_price=Decimal("0.70"),
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 0
+
+
+def test_probabilistic_entry_allowed_at_reference_style_price() -> None:
+    """The Denver shape: a real reference-trader trade at 0.77, closed at 0.99.
+
+    This is the concrete evidence the 0.70 floor is calibrated against, not
+    an arbitrary number -- a $1,050 buy at 0.77 that the reference trader
+    actually made and closed for a full win.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".76", ".77", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 182,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=False,
+            paper_require_rapid_exit_book=True,
+            paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_entry_min_ask_price=Decimal("0.70"),
+            paper_probabilistic_entry_max_order_notional=Decimal(10),
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 1
+
+
+def _forecast_candidate(now: datetime, market_id: str, station: str) -> PaperCandidate:
+    base = _candidate(now, ".95", ".97", bid_size="20", ask_size="20")
+    return replace(
+        base,
+        market=base.market.model_copy(update={"market_id": market_id}),
+        spec=base.spec.model_copy(update={"market_id": market_id, "station_id": station}),
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            base.extrema,
+            station_id=station,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            base.extrema,
+            station_id=station,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id=station,
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(30),) * 182,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+
+
+def test_probabilistic_entries_are_paced_not_bursted_from_one_forecast_batch() -> None:
+    """The Aug 30 shape: 7 cities, one forecast refresh, one instant.
+
+    The ensemble refreshes every station in a single batch, so multiple
+    candidates can become eligible in the exact same reactor cycle sharing
+    the identical probability value. Only one probabilistic entry may land
+    per cooldown window; the rest must wait for a later cycle.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidates = [
+        _forecast_candidate(now, "market-a", "AAAA"),
+        _forecast_candidate(now, "market-b", "BBBB"),
+        _forecast_candidate(now, "market-c", "CCCC"),
+    ]
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_require_monotonic_confirmation=False,
+            paper_require_rapid_exit_book=True,
+            paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_entry_max_order_notional=Decimal(10),
+            paper_probabilistic_entry_min_interval_seconds=90,
+        )
+    )
+
+    engine.cycle(candidates, now)
+
+    assert engine.account(now).open_positions == 1
+
+    # Once the cooldown has actually elapsed, the next signal is free to land.
+    # A fresh book per candidate matters here -- reusing the first cycle's
+    # book would read as stale/desynchronized at the later timestamp and
+    # mask the cooldown behaviour behind an unrelated rejection.
+    later = now + timedelta(seconds=91)
+    still_pending = [
+        _forecast_candidate(later, "market-b", "BBBB"),
+        _forecast_candidate(later, "market-c", "CCCC"),
+    ]
+    engine.cycle(still_pending, later)
+
+    assert engine.account(later).open_positions == 2

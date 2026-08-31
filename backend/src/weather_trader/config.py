@@ -39,6 +39,15 @@ class Settings(BaseSettings):
     twc_daily_request_budget: int = Field(default=50_000, ge=1_000, le=5_000_000)
     twc_refresh_seconds: int = Field(default=5, ge=5, le=300)
     twc_priority_station_count: int = Field(default=5, ge=1, le=25)
+    # Synoptic measured 500-650s behind the observation on the same US
+    # reports -- slower than the METAR text pipeline already in use -- so it
+    # is not a speed source. It is wired purely to give the two-source and
+    # sealed-single-source confirmation lanes a second, independent US-station
+    # feed to corroborate against. Free-tier accounts only cover US stations.
+    synoptic_enabled: bool = False
+    synoptic_base_url: str = "https://api.synopticdata.com/v2"
+    synoptic_token: SecretStr | None = None
+    synoptic_refresh_seconds: int = Field(default=60, ge=15, le=900)
     # api.weather.gov is the data behind the weather.gov timeseries page that
     # those markets name as their resolution source, and it publishes roughly
     # every five minutes instead of the METAR half-hour. It is contractual for
@@ -237,9 +246,16 @@ class Settings(BaseSettings):
     paper_forecast_min_members: int = Field(default=100, ge=20, le=500)
     paper_forecast_min_models: int = Field(default=3, ge=1, le=10)
     paper_forecast_max_bias_celsius: Decimal = Field(default=Decimal("2.5"), ge=0, le=10)
-    # No artificial clock gate: the reference can enter at any local hour when
-    # the forecast, price, edge, book freshness, and exit liquidity qualify.
-    paper_forecast_min_local_hour_maximum: int = Field(default=0, ge=0, le=23)
+    # A "highest temperature" forecast is a guess about heat that has not
+    # happened yet; before the day's warmth has developed, that guess carries
+    # real error the market correctly prices in (the Madrid 33C entry at
+    # 05:34 local -- market at 0.26-0.29 against a 0.997 model claim -- is the
+    # case that established this). 1,074 matched reference buys on "highest"
+    # markets confirm the trader waits: 10-16 local hold 89-180 entries each,
+    # while every hour from 01:00-07:00 totals 9 entries combined. "lowest"
+    # markets need no floor -- 87% of those 341 buys already land 00:00-06:00,
+    # the overnight cooling minimum being set in real time.
+    paper_forecast_min_local_hour_maximum: int = Field(default=10, ge=0, le=23)
     paper_forecast_min_local_hour_minimum: int = Field(default=0, ge=0, le=23)
     # The fast lane is deliberately stricter than the general paper selector.
     # It remains available as a ranking/telemetry signal, but is not a global
@@ -331,13 +347,35 @@ class Settings(BaseSettings):
     paper_first_mover_single_source_max_order_notional: Decimal | None = Field(
         default=None, gt=0
     )
+    # A *different* single-source lane from the one above: this one confirms a
+    # report is still sealed up to 30 minutes after arrival (see
+    # paper_monotonic_confirmation_max_arrival_age_seconds) rather than racing
+    # a fresh one, and it fed full, uncapped sizing on nothing but one
+    # station's word. The Houston KHOU case that established this cap is
+    # exactly the "data error" scenario the comment above worried about: the
+    # true low never left 77F, but one source's reading briefly implied it
+    # had already fallen below the market's 76-77F band, and the resulting
+    # position -- $136.79 against a market pricing that side near zero -- sat
+    # entirely on that one unconfirmed reading. A second source is what
+    # this bot cannot substitute for with a longer wait.
+    paper_monotonic_single_source_max_order_notional: Decimal = Field(
+        default=Decimal(10), gt=0
+    )
     paper_first_mover_single_source_probability: Decimal = Field(
         default=Decimal("0.997"), ge=0, le=1
     )
     paper_first_mover_two_source_probability: Decimal = Field(
         default=Decimal("0.999"), ge=0, le=1
     )
-    paper_first_mover_single_sources: str = "noaa_aviation_weather,checkwx_metar"
+    # nws_tgftp_metar is the fast lane's own provider (see TgftpObservationProvider
+    # in runtime.py) -- measured 5s behind NOAA's own receipt time and ahead of
+    # both alternatives on the same reports -- yet it was missing from both
+    # lists below, so it fed the candidate pool but could never itself confirm
+    # a first-mover or two-source entry. That left both tiers at zero fires
+    # across a full day even while it was the majority source of observations.
+    paper_first_mover_single_sources: str = (
+        "noaa_aviation_weather,checkwx_metar,nws_tgftp_metar,synoptic_data"
+    )
     # A monotonic (sealed) entry needs no proof of exit demand: the outcome
     # cannot reverse, so a slow flip only locks capital rather than risking
     # it. A forecast-confirmed entry has no such guarantee -- the reference
@@ -348,8 +386,27 @@ class Settings(BaseSettings):
     paper_probabilistic_entry_max_order_notional: Decimal = Field(
         default=Decimal(10), gt=0
     )
+    # Below this ask, the market is not pricing "a bit uncertain" -- it is
+    # pricing outright disagreement with the model's confidence claim. The
+    # reference trader's own real trades bottom out near here (a $1,050
+    # Denver buy at 0.77 that closed at 0.99); Madrid (0.31) and Houston
+    # (0.14) were both well under it and both would have been rejected here.
+    paper_probabilistic_entry_min_ask_price: Decimal = Field(
+        default=Decimal("0.70"), gt=0, lt=1
+    )
+    # The ensemble forecast refreshes every station in one batch (see
+    # paper_forecast_refresh_seconds), so without a cooldown every station it
+    # newly qualifies enters in the same instant -- a real 7-city burst,
+    # all sharing one forecast run's identical probability value, is what
+    # established this. The reference trader's own trades run a 1,768s
+    # median gap; this does not try to match that number, just to keep one
+    # bad forecast refresh from opening several positions at once.
+    paper_probabilistic_entry_min_interval_seconds: int = Field(
+        default=90, ge=0, le=3600
+    )
     paper_first_mover_confirmation_sources: str = (
-        "noaa_aviation_weather,checkwx_metar,twc_currents_on_demand"
+        "noaa_aviation_weather,checkwx_metar,twc_currents_on_demand,"
+        "nws_tgftp_metar,synoptic_data"
     )
     # These bounds now cover the complete valid CLOB price domain. Admission is
     # determined by probability, net edge after fees, fresh data, book quality,
@@ -413,6 +470,15 @@ class Settings(BaseSettings):
     paper_entry_book_max_age_seconds: float = Field(default=4.0, gt=0, le=30)
     paper_max_entry_spread: Decimal = Field(default=Decimal("0.02"), ge=0, le=1)
     paper_charge_exit_taker_fee: bool = True
+    # Protective exit for positions the market has repriced hard against us.
+    # The 0.99 GTC exit above is a take-profit target; it never fires once a
+    # position is wrong, so a bad single-source read (stale/erroneous station
+    # observation) could otherwise ride uncapped to full loss at settlement.
+    # This sells into the real best bid once it holds at/below the threshold
+    # for the confirmation window, so one bad tick can't trigger it alone.
+    paper_stop_loss_enabled: bool = True
+    paper_stop_loss_price: Decimal = Field(default=Decimal("0.05"), gt=0, lt=1)
+    paper_stop_loss_confirmation_seconds: float = Field(default=180.0, ge=0, le=3600)
 
     @field_validator("allowed_resolution_hosts", mode="before")
     @classmethod

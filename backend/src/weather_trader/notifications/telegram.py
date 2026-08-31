@@ -21,7 +21,7 @@ class TelegramNotifier:
         api_base_url: str = "https://api.telegram.org",
         timeout_seconds: float = 8,
         poll_seconds: float = 3,
-        command_handler: Callable[[str], Awaitable[str]] | None = None,
+        command_handler: Callable[[str], Awaitable[str | list[str]]] | None = None,
     ) -> None:
         self.enabled = bool(enabled and bot_token and chat_id)
         self._configured = bool(bot_token and chat_id)
@@ -159,7 +159,19 @@ class TelegramNotifier:
                     if handler is None:
                         continue
                     reply = await handler(text)
-                    self.notify(reply, reply_markup=self._menu_markup())
+                    # A list means the reply already exceeded Telegram's
+                    # per-message limit and was split at safe boundaries; the
+                    # keyboard only needs to ride on the final part.
+                    chunks = reply if isinstance(reply, list) else [reply]
+                    for chunk_index, chunk in enumerate(chunks):
+                        self.notify(
+                            chunk,
+                            reply_markup=(
+                                self._menu_markup()
+                                if chunk_index == len(chunks) - 1
+                                else None
+                            ),
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception:

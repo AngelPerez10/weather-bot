@@ -9,7 +9,7 @@ import pytest
 from weather_trader.config import Settings
 from weather_trader.domain.models import Observation, ResolutionSpec
 from weather_trader.market_data import LocalOrderBook
-from weather_trader.paper import PaperSignal, StationExtrema
+from weather_trader.paper import PaperPosition, PaperSignal, StationExtrema
 from weather_trader.runtime import (
     DiscoveryRuntime,
     _average,
@@ -579,3 +579,98 @@ async def test_discovery_loop_abandons_a_refresh_that_never_returns() -> None:
     with contextlib.suppress(asyncio.CancelledError):
         await task
     assert runtime.last_error == "discovery_refresh_timeout"
+
+
+def test_paginate_telegram_blocks_never_splits_one_entry() -> None:
+    """Pagination must respect Telegram's 4096-unit hard cap per message.
+
+    A dozen open positions in the real /posiciones format measured 6,755
+    characters -- 65% over the limit -- and Telegram rejects the whole
+    message rather than truncating it, which is why the command went silent.
+    """
+
+    from weather_trader.runtime import _paginate_telegram_blocks
+
+    header = ["HEADER", "----"]
+    long_line = "x" * 400
+    blocks = [[f"entry {i}", long_line, "===="] for i in range(20)]
+
+    pages = _paginate_telegram_blocks(header, blocks)
+
+    assert len(pages) > 1
+    for page in pages:
+        assert len(page) <= 4096
+        assert page.startswith("HEADER")
+    # Every entry marker survives exactly once, in exactly one page.
+    for i in range(20):
+        marker = f"entry {i}\n"
+        assert sum(marker in page for page in pages) == 1
+
+
+def test_paginate_telegram_blocks_stays_single_message_when_short() -> None:
+    from weather_trader.runtime import _paginate_telegram_blocks
+
+    header = ["HEADER"]
+    blocks = [["short entry"] for _ in range(5)]
+
+    pages = _paginate_telegram_blocks(header, blocks)
+
+    assert len(pages) == 1
+
+
+class _StubReadModel:
+    specs: dict[str, ResolutionSpec] = {}
+
+
+class _StubPaperEngine:
+    def __init__(self, positions: dict[str, PaperPosition]) -> None:
+        self.positions = positions
+        self.orders: dict[str, object] = {}
+        self.closed_trades: tuple[object, ...] = ()
+
+
+def _open_position(index: int, now: datetime) -> PaperPosition:
+    return PaperPosition(
+        position_id=f"pos-{index}",
+        market_id=f"market-{index}",
+        token_id=f"token-{index}",
+        title=f"Will the highest temperature in City{index} be 30°C on August 30?",
+        city=f"City{index}",
+        target_date=date(2026, 8, 30),
+        outcome="No",
+        opened_at=now - timedelta(minutes=10),
+        shares=Decimal("10.5"),
+        average_entry=Decimal("0.97"),
+        cost_basis=Decimal("10.19"),
+        mark_price=Decimal("0.96"),
+        unrealized_pnl=Decimal("-0.10"),
+        best_bid=Decimal("0.96"),
+        best_ask=Decimal("0.98"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_positions_command_splits_into_multiple_messages_when_many_open() -> None:
+    """The real regression: many open positions must never go silent.
+
+    Before pagination, /posiciones built one oversized string and Telegram's
+    sendMessage rejected it outright -- the operator saw nothing at all.
+    """
+
+    now = datetime(2026, 8, 30, 12, tzinfo=UTC)
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._read_model = _StubReadModel()
+    runtime._paper = _StubPaperEngine(
+        {f"pos-{i}": _open_position(i, now) for i in range(14)}
+    )
+
+    reply = await runtime._handle_telegram_command("/posiciones")
+
+    assert isinstance(reply, list)
+    assert len(reply) > 1
+    for page in reply:
+        assert len(page) <= 4096
+    combined = "\n".join(reply)
+    for i in range(14):
+        assert f"City{i}" in combined

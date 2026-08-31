@@ -68,6 +68,12 @@ class PaperSignal(BaseModel):
     # can still lose if the forecast is the rare miss, so sizing must cap it
     # separately rather than let it use the full per-order budget.
     probabilistic_entry: bool = False
+    # True when the sealed/irreversible verdict rests on exactly one
+    # unconfirmed station report (up to 30 minutes old) rather than the
+    # primary contractual source or two independent feeds agreeing. One bad
+    # reading from that single source is then the entire basis for the
+    # trade, so sizing caps it the same way as a forecast-only entry.
+    single_source_monotonic_entry: bool = False
 
 
 class PaperOrder(BaseModel):
@@ -146,6 +152,10 @@ class PaperPosition(BaseModel):
         "none"
     )
     confirming_sources: tuple[str, ...] = ()
+    # First timestamp at which the real best bid was seen at/below the stop
+    # threshold, held continuously. Cleared the moment the bid recovers above
+    # it, so one bad tick can never trigger the exit on its own.
+    stop_loss_since: datetime | None = None
 
 
 class PaperClosedTrade(BaseModel):
