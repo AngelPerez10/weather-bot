@@ -306,6 +306,10 @@ class Settings(BaseSettings):
     paper_forecast_hot_promotion_probability: Decimal = Field(
         default=Decimal("0.90"), ge=0, le=1
     )
+    # Hard cap on how many of the hot-lane slots the ensemble may claim, so a
+    # broadly-confident forecast can never crowd out the stations whose real
+    # order books are actually moving. The most confident few win the slots.
+    paper_forecast_hot_promotion_max_stations: int = Field(default=3, ge=0, le=25)
     paper_forecast_hot_promotion_min_ask: Decimal = Field(
         default=Decimal("0.03"), gt=0, lt=1
     )

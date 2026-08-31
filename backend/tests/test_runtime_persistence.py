@@ -389,6 +389,62 @@ def test_forecast_prepositioning_skips_already_priced_and_uncertain_books() -> N
     assert runtime._forecast_hot_station_ids(now) == []
 
 
+def test_forecast_hot_station_ids_are_ranked_most_confident_first() -> None:
+    now = datetime(2026, 8, 20, 12, tzinfo=UTC)
+    # All below the 23C strike, but LEMD is unanimous (all 20C) while EGLC has
+    # a few members brushing the strike, so LEMD is the more confident signal.
+    lemd = _forecast_candidate(
+        now, station_id="LEMD", ask="0.40", member_maxima=(Decimal(20),) * 182
+    )
+    eglc = _forecast_candidate(
+        now,
+        station_id="EGLC",
+        ask="0.40",
+        member_maxima=(Decimal(20),) * 170 + (Decimal(24),) * 12,
+    )
+    runtime = _forecast_promotion_runtime(now, [eglc, lemd])
+
+    assert runtime._forecast_hot_station_ids(now) == ["LEMD", "EGLC"]
+
+
+def test_forecast_prepositioning_contribution_is_capped_by_budget() -> None:
+    now = datetime(2026, 8, 20, 12, tzinfo=UTC)
+    # Four forecast-confident stations, each with a mediocre book (ask 0.40).
+    confident = [
+        _forecast_candidate(
+            now, station_id=stid, ask="0.40", member_maxima=(Decimal(20),) * 182
+        )
+        for stid in ("EGLC", "LEMD", "LFPB", "EDDM")
+    ]
+    # A forecast-uncertain station whose book is the best of the set (ask near
+    # the 0.96 target), so the normal scorer ranks it first.
+    strong_book = _forecast_candidate(
+        now,
+        station_id="KAUS",
+        ask="0.95",
+        member_maxima=tuple(Decimal(18 + (i % 12)) for i in range(182)),
+    )
+    candidates = [*confident, strong_book]
+
+    tight = _forecast_promotion_runtime(now, candidates)
+    tight._settings = Settings(
+        execution_mode="paper",
+        paper_forecast_hot_promotion_max_stations=1,
+        paper_hot_weather_station_count=3,
+    )
+    wide = _forecast_promotion_runtime(now, candidates)
+    wide._settings = Settings(
+        execution_mode="paper",
+        paper_forecast_hot_promotion_max_stations=5,
+        paper_hot_weather_station_count=3,
+    )
+
+    # With a 1-station forecast budget the strong-book station keeps a slot;
+    # with a 5-station budget the forecast crowds it out entirely.
+    assert "KAUS" in tight._priority_observation_station_ids(now)
+    assert "KAUS" not in wide._priority_observation_station_ids(now)
+
+
 def test_forecast_prepositioning_ignores_a_stale_forecast() -> None:
     now = datetime(2026, 8, 20, 12, tzinfo=UTC)
     candidate = _forecast_candidate(
