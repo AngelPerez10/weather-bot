@@ -294,6 +294,36 @@ class Settings(BaseSettings):
     # the overnight cooling minimum being set in real time.
     paper_forecast_min_local_hour_maximum: int = Field(default=10, ge=0, le=23)
     paper_forecast_min_local_hour_minimum: int = Field(default=0, ge=0, le=23)
+    # --- Ensemble as an advisory-only aid. Neither setting below can authorize
+    # an entry; the monotonic/primary/corroboration/edge/book gates are
+    # untouched. They only change polling priority and can *withhold* an
+    # already-suspect uncorroborated reading. ---
+    # (1) Hot-lane pre-positioning: when the ensemble is already highly
+    # confident about an outcome the CLOB has not priced, promote that
+    # station into the 3s observation lane so the real sealed reading is
+    # picked up faster. Pure latency; worst case is a few wasted polls.
+    paper_forecast_hot_promotion_enabled: bool = True
+    paper_forecast_hot_promotion_probability: Decimal = Field(
+        default=Decimal("0.90"), ge=0, le=1
+    )
+    paper_forecast_hot_promotion_min_ask: Decimal = Field(
+        default=Decimal("0.03"), gt=0, lt=1
+    )
+    paper_forecast_hot_promotion_max_ask: Decimal = Field(
+        default=Decimal("0.97"), gt=0, lt=1
+    )
+    # (2) Sanity veto: when the only thing carrying an entry is one
+    # uncorroborated station reading (the KHOU/ZGSZ single-source shape) and a
+    # fresh ensemble puts that candidate's own outcome below this floor, treat
+    # the reading as a possible data error and withhold it until a second
+    # independent source agrees. Strictly subtractive -- it can only block
+    # such an entry, never allow one, and never touches a primary- or
+    # two-source-confirmed reading. A stale or thin ensemble disables it.
+    paper_forecast_sanity_veto_enabled: bool = True
+    paper_forecast_sanity_veto_min_outcome_probability: Decimal = Field(
+        default=Decimal("0.15"), ge=0, le=1
+    )
+    paper_forecast_sanity_veto_min_members: int = Field(default=100, ge=20, le=500)
     # The fast lane is deliberately stricter than the general paper selector.
     # It remains available as a ranking/telemetry signal, but is not a global
     # pre-entry requirement: the reference-style ensemble lane can enter on

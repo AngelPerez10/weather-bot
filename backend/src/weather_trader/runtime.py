@@ -2197,6 +2197,15 @@ class DiscoveryRuntime:
                 promoted_until.items(), key=lambda item: item[1], reverse=True
             )[:maximum]
         ]
+        # Ensemble pre-positioning: stations a fresh forecast is already
+        # confident about, but the order book has not priced, join the hot
+        # lane so the real sealed reading is picked up faster. Advisory only --
+        # this reorders polling, it touches nothing in the entry path.
+        if self._settings.paper_forecast_hot_promotion_enabled:
+            for station_id in self._forecast_hot_station_ids(now):
+                if station_id not in selected:
+                    selected.append(station_id)
+            selected = selected[:maximum]
         scores: dict[str, tuple[int, Decimal, Decimal]] = {}
         for candidate in self._paper_candidates.values():
             station_id = (candidate.spec.station_id or "").upper()
@@ -2230,6 +2239,46 @@ class DiscoveryRuntime:
             if station_id not in selected
         ]
         return (selected + ranked)[:maximum]
+
+    def _forecast_hot_station_ids(self, now: datetime) -> list[str]:
+        """Stations whose fresh ensemble is already confident about an outcome
+        the order book has not priced yet.
+
+        Advisory only: these join the low-latency observation lane so a real
+        sealed reading is picked up sooner. Nothing here can authorize an
+        entry, and a stale/absent forecast simply contributes no stations.
+        """
+
+        threshold = self._settings.paper_forecast_hot_promotion_probability
+        min_ask = self._settings.paper_forecast_hot_promotion_min_ask
+        max_ask = self._settings.paper_forecast_hot_promotion_max_ask
+        max_age = self._settings.paper_forecast_max_age_seconds
+        hot: list[str] = []
+        seen: set[str] = set()
+        for candidate in self._paper_candidates.values():
+            station_id = (candidate.spec.station_id or "").upper()
+            if (
+                not station_id
+                or station_id in seen
+                or candidate.forecast is None
+                or not self._is_market_local_today(candidate.spec, now)
+            ):
+                continue
+            if (
+                now - candidate.forecast.generated_at
+            ).total_seconds() > max_age:
+                continue
+            ask = candidate.book.best_ask
+            if ask is None or ask < min_ask or ask > max_ask:
+                continue
+            probability_yes = self._paper._forecast_probability_yes(candidate)
+            if probability_yes is None:
+                continue
+            if max(probability_yes, Decimal(1) - probability_yes) < threshold:
+                continue
+            seen.add(station_id)
+            hot.append(station_id)
+        return hot
 
     def _promote_actionable_stations(
         self, candidates: list[PaperCandidate], now: datetime
@@ -3850,6 +3899,11 @@ class DiscoveryRuntime:
             ),
             "paper_actionable_station_promotions": (
                 self._paper_actionable_station_promotions
+            ),
+            "paper_forecast_hot_promotion_station_ids": ",".join(
+                self._forecast_hot_station_ids(datetime.now(UTC))
+                if self._settings.paper_forecast_hot_promotion_enabled
+                else ()
             ),
             "paper_promoted_station_ids": ",".join(
                 sorted(

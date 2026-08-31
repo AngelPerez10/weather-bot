@@ -1320,6 +1320,19 @@ class PaperTradingEngine:
             and not primary_monotonic_confirmation
             and not secondary_first_mover
         )
+        # Advisory ensemble check -- can only withhold, never grant. If the
+        # only thing carrying this entry is one uncorroborated station reading
+        # (single-source monotonic, or the single_source first-mover tier) and
+        # that reading sits well outside a fresh ensemble's member envelope,
+        # treat it as a possible data error and wait for a second independent
+        # source. A primary- or two-source-confirmed reading is never touched.
+        uncorroborated_single_source = single_source_monotonic_entry or (
+            secondary_first_mover and secondary_first_mover_tier == "single_source"
+        )
+        if uncorroborated_single_source and self._ensemble_reading_is_implausible(
+            candidate, authoritative_extrema, now
+        ):
+            source_reasons.append("ensemble_sanity_veto_uncorroborated_reading")
         maker_quote = self._maker_limit(candidate.book, candidate.tick_size)
         anomaly_maker_quote = bool(
             monotonic_confirmation
@@ -1912,6 +1925,51 @@ class PaperTradingEngine:
         if Decimal(0) <= hour < Decimal(9):
             return Decimal("0.08")
         return Decimal(0)
+
+    def _ensemble_reading_is_implausible(
+        self,
+        candidate: PaperCandidate,
+        extrema: StationExtrema,
+        now: datetime,
+    ) -> bool:
+        """True when a fresh ensemble finds this candidate's own outcome
+        unlikely, so a lone reading asserting it is a possible data error.
+
+        Advisory only. Callers use it to *withhold* an uncorroborated
+        single-source confirmation until a second source agrees -- it never
+        grants a confirmation, and a stale or thin ensemble simply returns
+        False so an Open-Meteo outage cannot block trading. The check is on
+        the outcome the reading seals, not on the observed-so-far extreme,
+        so a maximum that has not peaked yet is never mistaken for an error.
+        """
+
+        if not self._settings.paper_forecast_sanity_veto_enabled:
+            return False
+        forecast = candidate.forecast
+        if forecast is None or forecast.local_date != extrema.local_date:
+            return False
+        forecast_age = (now - forecast.generated_at).total_seconds()
+        if forecast_age > self._settings.paper_forecast_max_age_seconds:
+            return False
+        members = (
+            forecast.member_maxima_celsius
+            if candidate.represented.kind == "maximum"
+            else forecast.member_minima_celsius
+        )
+        if len(members) < self._settings.paper_forecast_sanity_veto_min_members:
+            return False
+        probability_yes = self._forecast_probability_yes(candidate)
+        if probability_yes is None:
+            return False
+        ensemble_probability_for_outcome = (
+            probability_yes
+            if candidate.outcome == "Yes"
+            else Decimal(1) - probability_yes
+        )
+        return (
+            ensemble_probability_for_outcome
+            < self._settings.paper_forecast_sanity_veto_min_outcome_probability
+        )
 
     @staticmethod
     def _forecast_probability_yes(candidate: PaperCandidate) -> Decimal | None:

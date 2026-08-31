@@ -2627,6 +2627,147 @@ def test_stale_single_secondary_source_caps_the_sealed_monotonic_lane() -> None:
     assert engine.account(now).deployed <= Decimal(10) + Decimal("0.01")
 
 
+def _first_mover_single_source_candidate(
+    now: datetime, *, member_maxima: tuple[Decimal, ...] | None
+) -> PaperCandidate:
+    """The bounded first-mover single_source lane (the Austin KAUS shape): one
+    fresh secondary crossing the 23C strike, primary present but not crossing.
+
+    ``member_maxima`` is the ensemble's forecast for the day's high. None means
+    no forecast at all. This lane's model_probability is a fixed 0.997, so the
+    probability gate never depends on the forecast -- the sanity veto is the
+    only thing that can weigh the ensemble here.
+    """
+
+    candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
+    secondary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now - timedelta(seconds=600),
+        latest_received_at=now,
+        latest_source="noaa_aviation_weather",
+    )
+    forecast = (
+        None
+        if member_maxima is None
+        else EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=member_maxima,
+            member_minima_celsius=(Decimal(10),) * len(member_maxima),
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        )
+    )
+    return replace(
+        candidate,
+        extrema=secondary,
+        secondary_extrema=(secondary,),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        forecast=forecast,
+    )
+
+
+def _first_mover_single_source_settings(**overrides: object) -> Settings:
+    base: dict[str, object] = dict(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_primary_source_confirmation=True,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_first_mover_secondary_enabled=True,
+        paper_first_mover_single_source_enabled=True,
+        paper_first_mover_max_observation_lag_seconds=900,
+        paper_first_mover_single_source_max_order_notional=Decimal(5),
+        paper_first_mover_single_source_confirmation_seconds=0,
+        paper_quarantined_station_ids="",
+    )
+    base.update(overrides)
+    return Settings(**base)  # type: ignore[arg-type]
+
+
+_VETO_REASON = "ensemble_sanity_veto_uncorroborated_reading"
+
+
+def test_ensemble_sanity_veto_blocks_a_single_source_reading_the_forecast_rejects() -> None:
+    # Models put the day's high at 20C -> "23C or below" is what they expect,
+    # so the NO thesis (it will exceed 23) is the unlikely one. The lone fresh
+    # secondary claiming 25C is exactly the KAUS-style data error to withhold.
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _first_mover_single_source_candidate(
+        now, member_maxima=(Decimal(20),) * 182
+    )
+    engine = PaperTradingEngine(_first_mover_single_source_settings())
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is False
+    assert _VETO_REASON in signal.reasons
+    assert signal.model_probability == Decimal("0.997")  # gate not the blocker
+    assert engine.account(now).open_positions == 0
+
+
+def test_ensemble_sanity_veto_stays_out_of_the_way_when_the_forecast_agrees() -> None:
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _first_mover_single_source_candidate(
+        now, member_maxima=(Decimal(30),) * 182
+    )
+    engine = PaperTradingEngine(_first_mover_single_source_settings())
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert _VETO_REASON not in signal.reasons
+    assert signal.first_mover_tier == "single_source"
+    assert signal.allowed is True
+
+
+def test_ensemble_sanity_veto_does_nothing_without_a_forecast() -> None:
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _first_mover_single_source_candidate(now, member_maxima=None)
+    engine = PaperTradingEngine(_first_mover_single_source_settings())
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert _VETO_REASON not in signal.reasons
+    assert signal.allowed is True
+
+
+def test_ensemble_sanity_veto_can_be_disabled() -> None:
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _first_mover_single_source_candidate(
+        now, member_maxima=(Decimal(20),) * 182
+    )
+    engine = PaperTradingEngine(
+        _first_mover_single_source_settings(paper_forecast_sanity_veto_enabled=False)
+    )
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert _VETO_REASON not in signal.reasons
+    assert signal.allowed is True
+
+
+def test_ensemble_sanity_veto_needs_a_thick_enough_ensemble_to_judge() -> None:
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    # Only 10 members -- below paper_forecast_sanity_veto_min_members.
+    candidate = _first_mover_single_source_candidate(
+        now, member_maxima=(Decimal(20),) * 10
+    )
+    engine = PaperTradingEngine(_first_mover_single_source_settings())
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert _VETO_REASON not in signal.reasons
+    assert signal.allowed is True
+
+
 def test_observation_at_or_before_matches_a_reverse_scan() -> None:
     """The bisect replacement must find exactly what a linear scan would.
 

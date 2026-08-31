@@ -7,15 +7,28 @@ from typing import Any
 import pytest
 
 from weather_trader.config import Settings
-from weather_trader.domain.models import Observation, ResolutionSpec
+from weather_trader.domain.models import (
+    DiscoveredMarket,
+    Observation,
+    Outcome,
+    ResolutionSpec,
+    TradeStatus,
+)
 from weather_trader.market_data import LocalOrderBook
-from weather_trader.paper import PaperPosition, PaperSignal, StationExtrema
+from weather_trader.paper import (
+    PaperCandidate,
+    PaperPosition,
+    PaperSignal,
+    PaperTradingEngine,
+    StationExtrema,
+)
 from weather_trader.runtime import (
     DiscoveryRuntime,
     _average,
     _PaperPersistenceBatch,
 )
-from weather_trader.weather import WeatherProviderError
+from weather_trader.signals.temperature_market import QuestionTemperatureRange
+from weather_trader.weather import EnsembleExtremeForecast, WeatherProviderError
 
 
 class _RepositoryStub:
@@ -271,6 +284,123 @@ def test_actionable_book_promotes_station_into_hot_weather_lane() -> None:
     assert runtime._paper_hot_weather_wakeup.is_set()
     assert runtime._paper_actionable_station_promotions == 1
     assert runtime._priority_observation_station_ids(now)[0] == "MPMG"
+
+
+def _forecast_candidate(
+    now: datetime,
+    *,
+    station_id: str,
+    ask: str,
+    member_maxima: tuple[Decimal, ...],
+    forecast_age: timedelta = timedelta(0),
+) -> PaperCandidate:
+    spec = ResolutionSpec(
+        market_id=f"{station_id}-mkt",
+        city=station_id,
+        station_id=station_id,
+        timezone="UTC",
+        local_date=now.date(),
+        unit="C",
+        original_rules="rules",
+        rules_hash="hash",
+    )
+    market = DiscoveredMarket(
+        market_id=spec.market_id,
+        condition_id="c",
+        event_id="e",
+        slug="s",
+        question=f"Will the highest temperature at {station_id} be 23C or below today?",
+        description="rules",
+        resolution_source="https://www.weather.gov/wrh/timeseries",
+        outcomes=(Outcome(label="Yes", token_id="yes"), Outcome(label="No", token_id="no")),
+        restricted=False,
+        accepting_orders=True,
+        rule_hash="a" * 64,
+        status=TradeStatus.NO_TRADE,
+    )
+    book = LocalOrderBook("no")
+    book.apply(
+        {
+            "event_type": "book",
+            "asset_id": "no",
+            "bids": [{"price": str(Decimal(ask) - Decimal("0.01")), "size": "50"}],
+            "asks": [{"price": ask, "size": "50"}],
+            "hash": ask,
+            "timestamp": int(now.timestamp() * 1000),
+        }
+    )
+    return PaperCandidate(
+        market=market,
+        spec=spec,
+        represented=QuestionTemperatureRange(
+            lower=None, upper=Decimal(23), unit="C", kind="maximum"
+        ),
+        extrema=StationExtrema(station_id, now.date(), Decimal(19), Decimal(11), now),
+        token_id="no",
+        book=book,
+        forecast=EnsembleExtremeForecast(
+            station_id=station_id,
+            local_date=now.date(),
+            generated_at=now - forecast_age,
+            member_maxima_celsius=member_maxima,
+            member_minima_celsius=(Decimal(10),) * len(member_maxima),
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+
+
+def _forecast_promotion_runtime(now: datetime, candidates: list[PaperCandidate]):
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._paper = PaperTradingEngine(Settings(execution_mode="paper"))
+    runtime._paper_candidates = {c.token_id + c.spec.station_id: c for c in candidates}
+    runtime._paper_promoted_station_until = {}
+    runtime._read_model = type(
+        "ReadModelStub", (), {"specs": {c.spec.market_id: c.spec for c in candidates}}
+    )()
+    return runtime
+
+
+def test_confident_unpriced_forecast_prepositions_the_hot_lane() -> None:
+    now = datetime(2026, 8, 20, 12, tzinfo=UTC)
+    # Ensemble is ~unanimous that the high stays <=23 (all members 20C) while
+    # the book is still mid-range at 0.40 -- an outcome the CLOB has not priced.
+    candidate = _forecast_candidate(
+        now, station_id="EGLC", ask="0.40", member_maxima=(Decimal(20),) * 182
+    )
+    runtime = _forecast_promotion_runtime(now, [candidate])
+
+    assert runtime._forecast_hot_station_ids(now) == ["EGLC"]
+    assert "EGLC" in runtime._priority_observation_station_ids(now)
+
+
+def test_forecast_prepositioning_skips_already_priced_and_uncertain_books() -> None:
+    now = datetime(2026, 8, 20, 12, tzinfo=UTC)
+    already_priced = _forecast_candidate(
+        now, station_id="LEMD", ask="0.995", member_maxima=(Decimal(20),) * 182
+    )
+    model_uncertain = _forecast_candidate(
+        now, station_id="LFPB", ask="0.40",
+        member_maxima=tuple(Decimal(20 + (i % 12)) for i in range(182)),
+    )
+    runtime = _forecast_promotion_runtime(now, [already_priced, model_uncertain])
+
+    assert runtime._forecast_hot_station_ids(now) == []
+
+
+def test_forecast_prepositioning_ignores_a_stale_forecast() -> None:
+    now = datetime(2026, 8, 20, 12, tzinfo=UTC)
+    candidate = _forecast_candidate(
+        now,
+        station_id="EGLC",
+        ask="0.40",
+        member_maxima=(Decimal(20),) * 182,
+        forecast_age=timedelta(hours=3),
+    )
+    runtime = _forecast_promotion_runtime(now, [candidate])
+
+    assert runtime._forecast_hot_station_ids(now) == []
 
 
 def _contractual_runtime(now: datetime) -> DiscoveryRuntime:
