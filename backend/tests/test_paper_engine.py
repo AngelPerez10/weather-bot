@@ -89,7 +89,15 @@ def _candidate(
 
 def test_paper_engine_liquidates_full_position_at_099() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            # Pin the ticket size so the fill/exit mechanics under test stay
+            # predictable regardless of the default paper capital.
+            paper_max_order_notional=Decimal(12),
+        )
+    )
     engine.cycle([_candidate(now, ".94", ".95")], now)
     assert engine.account(now).reserved_for_orders <= Decimal(12)
     assert engine.account(now).open_orders == 1
@@ -127,7 +135,14 @@ def test_paper_engine_liquidates_full_position_at_099() -> None:
 
 def test_disconnected_cycle_blocks_entries_but_keeps_exit_management() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            # Keep the position small enough for the 20-share exit book below.
+            paper_max_order_notional=Decimal(12),
+        )
+    )
 
     engine.cycle(
         [_candidate(now, ".94", ".95")],
@@ -2246,7 +2261,16 @@ def test_paper_engine_can_trade_monotonically_certain_yes_outcome() -> None:
 
 def test_profit_scales_full_deploy_limit_without_reserve() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            # Pin the base figures so this exercises the profit-scaling formula,
+            # not whatever the default paper capital happens to be.
+            paper_deploy_limit=Decimal(150),
+            paper_max_order_notional=Decimal(12),
+        )
+    )
     engine.cash = Decimal(310)
     engine.realized_pnl = Decimal(10)
     engine.high_water_realized_profit = Decimal(10)
@@ -2259,7 +2283,13 @@ def test_profit_scales_full_deploy_limit_without_reserve() -> None:
 
 def test_realized_loss_reduces_dynamic_deploy_limit() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_deploy_limit=Decimal(150),
+        )
+    )
     engine.cash = Decimal(292)
     engine.realized_pnl = Decimal(-8)
     engine.high_water_realized_profit = Decimal(12)
