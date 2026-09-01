@@ -74,6 +74,10 @@ class PaperSignal(BaseModel):
     # reading from that single source is then the entire basis for the
     # trade, so sizing caps it the same way as a forecast-only entry.
     single_source_monotonic_entry: bool = False
+    # True when a sealed (monotonic-confirmed) entry was allowed through a
+    # thin/wide book because it will be held to resolution rather than flipped
+    # at 0.99. Sizing caps it small so a thin book can absorb the fill.
+    hold_to_resolution_entry: bool = False
 
 
 class PaperOrder(BaseModel):

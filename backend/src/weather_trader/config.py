@@ -294,6 +294,27 @@ class Settings(BaseSettings):
     # waiting for an additional whole-degree cushion.
     paper_monotonic_correction_buffer: Decimal = Field(default=Decimal("0.5"), ge=0, le=5)
     paper_monotonic_flash_entry: bool = False
+    # Hold-to-resolution lane. When the daily extreme is already sealed
+    # (monotonic_confirmation) the outcome is a physical fact, so a live but
+    # thin/wide book is only an *exit-speed* risk, not a loss risk: the position
+    # is held, the stop-loss already disables itself while the station reading
+    # still supports the outcome, and the resolution poller settles it at 1.00.
+    # This lane therefore waives the rapid-exit / fast-exit-path book gates for
+    # a sealed entry, but ONLY when it is cheap enough to keep a real margin
+    # even if it has to be flipped at 0.99, and only in small size a thin book
+    # can absorb. Everything else (monotonic gate, station match, primary-source
+    # confirmation, quarantine, sanity veto, fresh synchronized book, max entry
+    # price) still applies.
+    paper_hold_to_resolution_enabled: bool = True
+    paper_hold_to_resolution_max_ask: Decimal = Field(
+        default=Decimal("0.94"), gt=0, lt=1
+    )
+    paper_hold_to_resolution_min_net_edge: Decimal = Field(
+        default=Decimal("0.02"), ge=0, le=1
+    )
+    paper_hold_to_resolution_max_order_notional: Decimal = Field(
+        default=Decimal("25"), gt=0
+    )
     # A unanimous, fresh multi-model ensemble may cross an economically valid
     # visible ask and then rest the full exit at 99c. This does not
     # require a 99c buyer to exist before entry; the paper engine still requires

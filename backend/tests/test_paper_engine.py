@@ -2317,6 +2317,10 @@ def test_structural_rejection_names_the_condition_that_failed() -> None:
             paper_monotonic_correction_buffer=Decimal(0),
             # Off by default in code, on in the deployment this instruments.
             paper_require_rapid_exit_book=True,
+            # The hold-to-resolution lane would waive the rapid-exit gate for
+            # this sealed 0.90 entry; disable it so the structural diagnostic is
+            # what is under test.
+            paper_hold_to_resolution_enabled=False,
             # The general entry-spread gate rejects a wide book before the
             # structural gate runs, so it is widened here to isolate the one
             # condition under test.
@@ -2332,6 +2336,101 @@ def test_structural_rejection_names_the_condition_that_failed() -> None:
     assert "rapid_exit_structural_spread_too_wide" in reasons
     assert "rapid_exit_structural_book_stale" not in reasons
     assert "rapid_exit_structural_no_ask" not in reasons
+
+
+def _hold_to_resolution_settings(**overrides: object) -> Settings:
+    base: dict[str, object] = dict(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_correction_buffer=Decimal(0),
+        paper_require_rapid_exit_book=True,
+        paper_require_fast_exit_path=True,
+        # Widen the general entry-spread gate so the thin book reaches the
+        # book-speed gates the hold lane is meant to waive.
+        paper_max_entry_spread=Decimal("0.50"),
+        paper_fast_exit_max_spread=Decimal("0.02"),
+        paper_quarantined_station_ids="",
+    )
+    base.update(overrides)
+    return Settings(**base)  # type: ignore[arg-type]
+
+
+def test_hold_to_resolution_lets_a_sealed_cheap_entry_through_a_thin_book() -> None:
+    """A sealed fact at 0.88 with a wide book is only an exit-speed risk: it is
+    held to resolution, so the rapid-exit gate must not veto it."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    # Observed max 25 already clears "23C or below", so "No" is a sealed fact.
+    candidate = _candidate(now, ".55", ".88", bid_size="8", ask_size="8")
+    engine = PaperTradingEngine(_hold_to_resolution_settings())
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.hold_to_resolution_entry is True
+    assert signal.first_mover_tier == "contractual"
+    assert "rapid_exit_book_not_ready" not in signal.reasons
+    assert "fast_exit_path_not_ready" not in signal.reasons
+    # Small size a thin book can absorb.
+    assert engine.account(now).open_orders == 1
+    assert engine.account(now).reserved_for_orders <= Decimal("25")
+
+
+def test_hold_to_resolution_still_needs_a_real_margin() -> None:
+    """At 0.96 the round trip barely profits after fees, so the lane must not
+    open -- the normal rapid-exit gate still applies."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".55", ".96", bid_size="8", ask_size="8")
+    engine = PaperTradingEngine(_hold_to_resolution_settings())
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.hold_to_resolution_entry is False
+    assert signal.allowed is False
+    assert "rapid_exit_book_not_ready" in signal.reasons
+
+
+def test_hold_to_resolution_never_opens_without_a_sealed_extreme() -> None:
+    """An unsealed market is exactly what the exit gate protects against, so a
+    cheap ask alone must not open the lane."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".55", ".88", bid_size="8", ask_size="8")
+    # Pull every extreme below the 23C threshold: "23C or below" is undecided.
+    unsealed = replace(candidate.extrema, maximum_celsius=Decimal(22))
+    candidate = replace(
+        candidate,
+        extrema=unsealed,
+        primary_extrema=unsealed,
+        secondary_extrema=(),
+    )
+    engine = PaperTradingEngine(_hold_to_resolution_settings())
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.hold_to_resolution_entry is False
+    assert signal.allowed is False
+    assert "monotonic_confirmation_required" in signal.reasons
+
+
+def test_hold_to_resolution_can_be_disabled() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".55", ".88", bid_size="8", ask_size="8")
+    engine = PaperTradingEngine(
+        _hold_to_resolution_settings(paper_hold_to_resolution_enabled=False)
+    )
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.hold_to_resolution_entry is False
+    assert signal.allowed is False
+    assert "rapid_exit_book_not_ready" in signal.reasons
 
 
 def test_passive_history_expiry_matches_a_full_rescan() -> None:

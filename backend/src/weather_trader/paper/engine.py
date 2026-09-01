@@ -1546,6 +1546,28 @@ class PaperTradingEngine:
                 reasons.append("high_confidence_confirmation_required")
         strict_price_entry = reference_price > Decimal("0.98")
         fast_exit_ready = final_exit_depth >= candidate.min_order_size
+        round_trip_net = (
+            self._settings.paper_exit_final
+            - self._exit_fee_per_share(self._settings.paper_exit_final)
+            - reference_price
+            - self._taker_fee_per_share(reference_price)
+        )
+        # Hold-to-resolution: the daily extreme is sealed, so the outcome is a
+        # physical fact. A thin/wide book is only an exit-speed risk here -- the
+        # position is held (the stop-loss disables itself while the station
+        # reading still supports the outcome) and settles at 1.00. Waive the
+        # book-speed gates, but only when it is cheap enough to still profit if
+        # flipped at 0.99 and the book is fresh and synchronized. Size is capped
+        # separately so a thin book can absorb the fill.
+        hold_to_resolution_entry = bool(
+            self._settings.paper_hold_to_resolution_enabled
+            and monotonic_confirmation
+            and reference_price <= self._settings.paper_hold_to_resolution_max_ask
+            and round_trip_net >= self._settings.paper_hold_to_resolution_min_net_edge
+            and decision.expected_value > 0
+            and candidate.book.synchronized
+            and entry_book_fresh
+        )
         # A low ask and a 0.99 bid cannot coexist in a valid same-token book.
         # Requiring the 0.99 buyer before every entry therefore eliminated the
         # reference-style irreversible lane. Exempt only direct irreversible
@@ -1556,16 +1578,12 @@ class PaperTradingEngine:
             and reference_price <= Decimal("0.98")
         )
         prefilled_exit_required = bool(
-            self._settings.paper_require_fast_exit_liquidity and not irreversible_flash_entry
+            self._settings.paper_require_fast_exit_liquidity
+            and not irreversible_flash_entry
+            and not hold_to_resolution_entry
         )
         if prefilled_exit_required and not fast_exit_ready:
             reasons.append("fast_exit_liquidity_insufficient")
-        round_trip_net = (
-            self._settings.paper_exit_final
-            - self._exit_fee_per_share(self._settings.paper_exit_final)
-            - reference_price
-            - self._taker_fee_per_share(reference_price)
-        )
         strict_price_criteria = True
         # Above 98c the base gate only demands expected value > 0, which reduces
         # to probability > ask: a razor-thin test with no room for model error,
@@ -1605,7 +1623,11 @@ class PaperTradingEngine:
             and entry_book_fresh
             and fast_entry_depth >= candidate.min_order_size
         )
-        if self._settings.paper_require_fast_exit_path and not fast_path_ready:
+        if (
+            self._settings.paper_require_fast_exit_path
+            and not fast_path_ready
+            and not hold_to_resolution_entry
+        ):
             reasons.append("fast_exit_path_not_ready")
         rapid_confirmation = bool(
             monotonic_confirmation
@@ -1760,7 +1782,11 @@ class PaperTradingEngine:
                 else "not_ready"
             )
         )
-        if self._settings.paper_require_rapid_exit_book and not rapid_exit_gate_ready:
+        if (
+            self._settings.paper_require_rapid_exit_book
+            and not rapid_exit_gate_ready
+            and not hold_to_resolution_entry
+        ):
             reasons.append("rapid_exit_book_not_ready")
             if not projected_flow_ready:
                 reasons.append("rapid_exit_flow_too_slow")
@@ -1860,8 +1886,16 @@ class PaperTradingEngine:
                 and value_confirmation_satisfied
                 and (not prefilled_exit_required or fast_exit_ready)
                 and strict_price_criteria
-                and (not self._settings.paper_require_fast_exit_path or fast_path_ready)
-                and (not self._settings.paper_require_rapid_exit_book or rapid_exit_gate_ready)
+                and (
+                    not self._settings.paper_require_fast_exit_path
+                    or fast_path_ready
+                    or hold_to_resolution_entry
+                )
+                and (
+                    not self._settings.paper_require_rapid_exit_book
+                    or rapid_exit_gate_ready
+                    or hold_to_resolution_entry
+                )
                 and (
                     not self._settings.paper_require_passive_burst
                     or passive_burst_ready
@@ -1899,6 +1933,7 @@ class PaperTradingEngine:
             primary_source_disagreement=source_disagreement,
             probabilistic_entry=probabilistic_flow_bypass,
             single_source_monotonic_entry=single_source_monotonic_entry,
+            hold_to_resolution_entry=hold_to_resolution_entry,
         )
 
     @staticmethod
@@ -2093,6 +2128,11 @@ class PaperTradingEngine:
             (
                 self._settings.paper_monotonic_single_source_max_order_notional
                 if signal.single_source_monotonic_entry
+                else self._max_order_notional()
+            ),
+            (
+                self._settings.paper_hold_to_resolution_max_order_notional
+                if signal.hold_to_resolution_entry
                 else self._max_order_notional()
             ),
             self._available_to_deploy(),
