@@ -69,8 +69,8 @@ def test_paper_cycle_and_weather_tolerance_match_operational_feeds() -> None:
     assert settings.tgftp_station_count == 48
     assert settings.paper_fast_weather_station_count == 25
     assert settings.paper_first_mover_enabled is True
-    assert settings.paper_hot_weather_refresh_seconds == 3
-    assert settings.paper_hot_weather_station_count == 14
+    assert settings.paper_hot_weather_refresh_seconds == 2
+    assert settings.paper_hot_weather_station_count == 20
     assert settings.paper_actionable_station_promotion_seconds == 180
     assert settings.paper_require_passive_burst is False
     assert settings.paper_passive_burst_min_samples == 20

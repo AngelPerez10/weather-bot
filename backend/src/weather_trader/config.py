@@ -174,14 +174,20 @@ class Settings(BaseSettings):
     # Keep a small, dynamically ranked set of stations on a faster official
     # METAR loop.  The remaining universe continues on the normal grouped
     # refresh, so first-mover latency improves without multiplying all traffic.
-    paper_hot_weather_refresh_seconds: int = Field(default=3, ge=2, le=30)
-    # Widened from 8: whenever more than eight books were actionable at once the
-    # ninth-ranked station dropped to the 15s fast loop and lost the first-mover
-    # race on a freshly published METAR. tgftp requests are conditional (304 for
-    # an unchanged station file) so covering 14 on the 3s loop is still cheap on
-    # a static NWS text server; the ranking in _priority_observation_station_ids
-    # keeps the most executable books in the slots.
-    paper_hot_weather_station_count: int = Field(default=14, ge=1, le=25)
+    # 2s is the floor: a METAR publishes ~once an hour, so a faster poll only
+    # shrinks the "published -> noticed" gap (already <3s) and otherwise just
+    # collects more 304s. Below 2s the sustained request rate against the free
+    # public NWS text server risks an IP block, which would cost the fast lane
+    # entirely -- a net slowdown.
+    paper_hot_weather_refresh_seconds: int = Field(default=2, ge=2, le=30)
+    # Widened from 8 -> 14 -> 20: whenever more books were actionable at once
+    # than there were slots, the overflow dropped to the 15s fast loop and lost
+    # the first-mover race on a freshly published METAR. tgftp requests are
+    # conditional (304 for an unchanged station file) so a 20-station 2s loop is
+    # still ~10 mostly-empty req/s on a static NWS server; the ranking in
+    # _priority_observation_station_ids keeps the most executable books in the
+    # slots. 25 is the ceiling and is deliberately left as headroom, not default.
+    paper_hot_weather_station_count: int = Field(default=20, ge=1, le=25)
     paper_actionable_station_promotion_seconds: int = Field(
         default=180, ge=30, le=900
     )
