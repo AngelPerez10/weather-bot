@@ -1,19 +1,19 @@
 # Especificación técnica del Weather Bot
 
-Este documento proporciona a otra IA (o a un operador humano) el contexto técnico y operativo completo del proyecto. Última revisión arquitectónica: **2026-08-31**.
+Este documento está pensado para proporcionar a otra IA el contexto técnico y operativo completo del proyecto.
 
 ## 1. Resumen ejecutivo
 
 Weather Bot es un sistema asíncrono de investigación y trading simulado para mercados diarios de temperatura de Polymarket.
 
-Su objetivo operativo del usuario es **cero pérdidas**: cada entrada debe estar respaldada por certeza física (extremo diario ya registrado e irreversible), no por una probabilidad de pronóstico. El bot compra cuando existe oportunidad válida y publica inmediatamente una salida completa a `0.99`.
+Su objetivo es detectar contratos meteorológicos con una probabilidad elevada de ganar, especialmente posiciones `No`, comprarlos cuando existe una oportunidad válida y publicar inmediatamente una salida completa a `0.99`.
 
-El bot intenta capturar principalmente:
+El bot intenta capturar dos clases de oportunidades:
 
-1. **First mover meteorológico.** Una observación oficial nueva hace que un outcome sea irreversible antes de que el libro de Polymarket termine de reaccionar.
-2. **Movimiento rápido de mercado.** El extremo del día ya está sellado y el libro muestra señales de que el precio podría alcanzar `0.99` rápidamente: compras reales a 99¢, reducción de cola, cambios de otros grados del mismo evento y comportamiento histórico similar.
+1. **First mover meteorológico.** Una observación oficial nueva hace que un resultado sea irreversible antes de que el libro de Polymarket termine de reaccionar.
+2. **Movimiento rápido de mercado.** El pronóstico mantiene confianza elevada y el libro muestra señales de que el precio podría alcanzar `0.99` rápidamente: compras en 99¢, reducción de cola, cambios de otros grados del mismo evento y comportamiento histórico similar.
 
-Actualmente funciona exclusivamente en **`paper/shadow`**. Simula órdenes con reglas realistas de profundidad, cola, comisiones y frescura del libro, pero no transmite órdenes reales ni mueve dinero. `shadow-live` valida cada fill paper contra la política de ejecución real sin enviarla al CLOB.
+Actualmente funciona exclusivamente en `paper/shadow`. Simula órdenes con reglas realistas de profundidad, cola, comisiones y frescura del libro, pero no transmite órdenes reales ni mueve dinero.
 
 El wallet de referencia:
 
@@ -21,172 +21,102 @@ El wallet de referencia:
 0x6011655c4afb76f36dd1b08a137a1ba73466b31e
 ```
 
-se utiliza exclusivamente para estudiar patrones generales de precios, horarios y duración. Sus operaciones **nunca** son una señal de entrada y no existe copytrading.
-
-### Estado operativo (2026-08-31)
-
-- Las métricas paper se reiniciaron a cero el 2026-08-31 ~21:56 UTC con todos los arreglos de pérdida activos. El estado previo está archivado en `/var/lib/weather-trader/reset-archive-20260831T215548Z/` del VPS.
-- `paper_require_monotonic_confirmation=true`: el carril de entrada por ensemble/pronóstico está **cerrado**; toda entrada exige extremo diario irreversible.
-- Gates de corroboración simétricos (20 s cada uno) para lecturas de fuente única.
-- Stop-loss a 50¢ tras 45 s, con bypass si la estación sigue confirmando monotónicamente la entrada.
-- Filtro `hourly_data_only` para mercados que resuelven con la tabla horaria oficial (no lecturas de 5 minutos).
+se utiliza exclusivamente para estudiar patrones generales de precios, horarios y duración. Sus operaciones nunca son una señal de entrada y no existe copytrading.
 
 ## 2. Vista general de arquitectura
 
-### 2.1 Diagrama principal
-
 ```mermaid
-flowchart TB
-    subgraph Polymarket["Polymarket"]
-        Gamma[Gamma API]
-        ClobREST[CLOB REST]
-        ClobWS[CLOB WebSocket]
-    end
+flowchart LR
+    Gamma[Polymarket Gamma API] --> Discovery[Descubrimiento y reglas]
+    ClobREST[CLOB REST] --> Books[Libros locales]
+    ClobWS[CLOB WebSocket] --> Books
 
-    subgraph Discovery["Descubrimiento"]
-        DiscSvc[MarketDiscoveryService]
-        RulesParser[ResolutionRulesParser]
-        Gamma --> DiscSvc
-        DiscSvc --> RulesParser
-    end
+    NOAA[NOAA / Aviation Weather] --> Weather[Reconciliación meteorológica]
+    CheckWX[CheckWX METAR] --> Weather
+    TWC[The Weather Company] --> Weather
+    WU[Weather Underground contractual] --> Weather
+    OpenMeteo[Open-Meteo Ensemble] --> Forecast[Distribución probabilística]
 
-    subgraph Weather["Capa meteorológica"]
-        direction TB
-        subgraph Contractual["Fuentes contractuales"]
-            WU[Weather Underground Daily]
-            NWS[api.weather.gov NWS]
-            IntlTS[weather.gov/wrh/timeseries<br/>Synoptic vía WeatherGovTimeseries]
-        end
-        subgraph Fast["Fast lane velocidad"]
-            TGFTP[tgftp METAR]
-            AWC[NOAA Aviation Weather]
-            CheckWX[CheckWX METAR]
-        end
-        subgraph Corroboration["Corroboración independiente"]
-            TWC[The Weather Company]
-            Synoptic[Synoptic Data]
-            CheckWXCorr[CheckWX corroboración global]
-        end
-        Ensemble[Open-Meteo Ensemble<br/>solo asesor]
-    end
+    Discovery --> Candidates[Mercados candidatos]
+    Books --> Candidates
+    Weather --> Candidates
+    Forecast --> Candidates
 
-    subgraph Runtime["DiscoveryRuntime — runtime.py"]
-        ReadModel[ReadModel en memoria]
-        Books[LocalOrderBook por token]
-        ClobWS --> Books
-        ClobREST --> Books
-        DiscSvc --> ReadModel
-        Weather --> Extrema[Caches de extremos por estación/fecha]
-        Extrema --> Candidates[Candidatos PaperCandidate]
-        Books --> Candidates
-        ReadModel --> Candidates
-        Ensemble -.->|hot promotion + sanity veto| Candidates
-    end
+    Candidates --> Signal[Modelo de señal]
+    Signal --> Gates[Filtros de entrada]
+    Gates --> Risk[Riesgo y capital]
+    Risk --> Paper[Motor paper/shadow]
 
-    subgraph Execution["Motor paper"]
-        Engine[PaperTradingEngine]
-        Gates[Gates: monotónica, corroboración,<br/>edge, libro, stop-loss]
-        Candidates --> Engine
-        Engine --> Gates
-        Gates --> Paper[Órdenes / posiciones simuladas]
-        Shadow[DryRunExecutionRouter<br/>shadow-live]
-        Paper --> Shadow
-    end
+    Paper --> Exit[Venta completa a 0.99]
+    Paper --> Checkpoint[Checkpoint local]
+    Paper --> Postgres[Auditoría PostgreSQL]
+    Paper --> Telegram[Telegram]
+    Paper --> API[FastAPI]
 
-    subgraph Outputs["Salidas"]
-        Checkpoint[Checkpoint JSON local]
-        Postgres[(PostgreSQL auditoría)]
-        Telegram[Telegram]
-        API[FastAPI :8080]
-        Frontend[React Dashboard]
-        Paper --> Checkpoint
-        Paper --> Postgres
-        Paper --> Telegram
-        Paper --> API
-        API --> Frontend
-    end
-
-    Books -->|reactor WS 50ms| Engine
+    API --> Frontend[React Dashboard]
+    API --> Metrics[Prometheus / healthz]
 ```
 
-### 2.2 Jerarquía de fuentes contractuales
+El componente central que coordina todo es `backend/src/weather_trader/runtime.py`. No contiene toda la lógica, sino que conecta los proveedores, cachés, modelos, libros, ejecución, persistencia, Telegram y API.
 
-```mermaid
-flowchart TD
-    Rules[Reglas del mercado] --> Source{Fuente de resolución}
-    Source -->|Wunderground| WU[WU Daily Observations]
-    Source -->|weather.gov timeseries| Geo{Estación US K?}
-    Geo -->|Sí| NWS[api.weather.gov]
-    Geo -->|No| Intl[WeatherGovTimeseriesProvider]
-    WU --> Hourly{hourly_data_only?}
-    NWS --> Hourly
-    Intl --> Hourly
-    Hourly -->|Sí, sin fila horaria| Fail[None — fail-closed]
-    Hourly -->|Sí, con fila horaria| OK[Extrema contractual]
-    Hourly -->|No| OK
-    Hourly -->|No, sin contractual| METAR[METAR AWC último recurso]
-```
-
-El componente central que coordina todo es `backend/src/weather_trader/runtime.py` (`DiscoveryRuntime`). No contiene toda la lógica de trading; conecta proveedores, cachés, libros, motor paper, persistencia, Telegram y API.
-
-## 3. Runtime: loops y tareas asíncronas
-
-`DiscoveryRuntime` arranca múltiples tareas concurrentes al iniciar (`api/app.py` → `lifespan`):
-
-| Tarea | Intervalo (prod) | Función |
-|---|---|---|
-| `_run` | ~300 s | Discovery Gamma, parseo de reglas, upsert PostgreSQL, reconfiguración de shards WebSocket |
-| `_run_paper_data` | ~1 s (loop) | Refresco base: AWC (~30 s), fast lane, fuentes primarias, ensemble |
-| `_run_hot_weather` | ~3 s | Estaciones hot (promovidas por libro + forecast-hot) |
-| `_run_twc_weather` | ~10 s | TWC como corroboración |
-| `_run_synoptic_weather` | ~60 s | Synoptic US como corroboración |
-| `_run_checkwx_corroboration` | ~15 s | CheckWX global como segunda fuente independiente |
-| `_run_nws_weather` | ~60 s | Extrema contractuales US vía api.weather.gov |
-| `_run_intl_timeseries` | ~120 s | Extrema contractuales internacionales |
-| `_run_paper` | ~3 s | Ciclo REST completo: construye candidatos → `engine.cycle()` |
-| `_run_paper_market_reactor` | Event-driven | Reacción a updates WebSocket coalescidos (50 ms) → `engine.market_update()` |
-| `_run_paper_resolutions` | ~60 s | Reconciliación de mercados cerrados vía Gamma |
-| `_run_paper_persistence` | Cola async | Checkpoint JSON + PostgreSQL (no bloquea hot path) |
-
-**Dual-path de evaluación:** el ciclo REST (~3 s) cubre todo el universo; el market reactor reacciona en sub-segundo a cambios de libro vía WebSocket. Los movimientos accionables del libro promueven temporalmente sus estaciones meteorológicas (`paper_actionable_station_promotion_seconds=180`).
-
-## 4. Tecnologías utilizadas
+## 3. Tecnologías utilizadas
 
 ### Backend
 
-- Python 3.12, FastAPI, Uvicorn, `asyncio`
-- Pydantic 2, Pydantic Settings
-- HTTPX asíncrono, WebSockets
-- SQLAlchemy 2 asíncrono, asyncpg, PostgreSQL, Alembic
-- Prometheus Client, `py-clob-client-v2`
-- ZoneInfo, `tzdata`, Pytest, Ruff, MyPy estricto
+- Python 3.12.
+- FastAPI.
+- Uvicorn.
+- `asyncio`.
+- Pydantic 2.
+- Pydantic Settings.
+- HTTPX asíncrono.
+- WebSockets.
+- SQLAlchemy 2 asíncrono.
+- asyncpg.
+- PostgreSQL.
+- Alembic.
+- Prometheus Client.
+- `py-clob-client-v2`.
+- ZoneInfo y `tzdata`.
+- Pytest.
+- Ruff.
+- MyPy en modo estricto.
 
-Definición en `backend/pyproject.toml`. Redis aparece como dependencia y variable de configuración, pero **no** es dependencia crítica del flujo operativo.
+La definición está en `backend/pyproject.toml`.
+
+Redis aparece como dependencia y existe una variable de configuración, pero actualmente no es una dependencia crítica del flujo operativo.
 
 ### Frontend
 
-- React 19, TypeScript 5.8, Vite 6, Tailwind CSS 4, Lucide React, pnpm
+- React 19.
+- TypeScript 5.8.
+- Vite 6.
+- Tailwind CSS 4.
+- Lucide React.
+- pnpm.
 
-Definición en `frontend/package.json`.
+La definición está en `frontend/package.json`.
 
 ### Infraestructura
 
-- Ubuntu 24.04, VPS (`185.99.255.238`)
-- systemd (`weather-trader.service`), venv Python
-- Release activa en `/opt/weather-trader/releases/<timestamp>` con symlink `current`
-- PostgreSQL como auditoría asíncrona
-- Checkpoint JSON en `/var/lib/weather-trader/paper-state.json`
-- API enlazada a `127.0.0.1:8080` (acceso vía túnel SSH)
-- Despliegue: `backend/deploy/deploy-shadow-live.ps1`
-- Config producción: `backend/deploy/weather-trader-checkpoint.conf`
+- Ubuntu 24.04.
+- VPS.
+- systemd.
+- Entorno virtual Python.
+- PostgreSQL administrado como auditoría.
+- Checkpoint JSON local en el VPS.
+- Túnel SSH para acceder al panel local.
+- Servicio HTTP enlazado únicamente a `127.0.0.1:8080`.
 
-## 5. Estructura principal del backend
+## 4. Estructura principal del backend
 
 ### `api/`
 
-Expone la API HTTP del panel y monitoreo. Archivo principal: `backend/src/weather_trader/api/app.py`.
+Expone la API HTTP usada por el panel y monitoreo.
 
-Endpoints:
+Archivo principal: `backend/src/weather_trader/api/app.py`.
+
+Endpoints principales:
 
 ```text
 GET /healthz
@@ -202,303 +132,504 @@ GET /v1/paper/trades
 GET /v1/paper/signals
 ```
 
-La API **no** consulta PostgreSQL en cada petición. Lee un `ReadModel` en memoria actualizado por el runtime.
+La API no consulta PostgreSQL para cada petición. Lee un modelo en memoria llamado `ReadModel`, actualizado por el runtime.
 
 ### `discovery/`
 
-- `gamma.py` — cliente REST Gamma
-- `service.py` — filtra eventos de temperatura, asocia token IDs, detecta cambios de reglas
+Descubre mercados mediante Gamma API.
 
-Responsabilidades: paginar eventos activos, filtrar máxima/mínima, extraer tokens Yes/No, registrar liquidez, descargar mercados cerrados para liquidación, invalidar si cambian reglas (~300 s).
+Archivos principales:
+
+- `backend/src/weather_trader/discovery/gamma.py`.
+- `backend/src/weather_trader/discovery/service.py`.
+
+Responsabilidades:
+
+- Paginar eventos activos.
+- Filtrar eventos de temperatura máxima o mínima.
+- Extraer los mercados individuales de cada evento.
+- Asociar etiquetas `Yes` y `No` con sus token IDs CLOB.
+- Registrar liquidez, volumen, fecha de cierre y restricciones.
+- Descargar posteriormente mercados cerrados para liquidación.
+- Detectar si las reglas cambiaron.
+
+La actualización general de descubrimiento se realiza aproximadamente cada cinco minutos.
 
 ### `resolution_rules/`
 
-- `parser.py` — convierte reglas textuales en `ResolutionSpec` determinista
+Convierte las reglas textuales de Polymarket en una especificación determinista.
 
-Extrae: ciudad, fecha local, zona horaria, estación ICAO, fuente de resolución, unidad, redondeo, ventana de observación, **`hourly_data_only`**, ambigüedades. Calcula hash SHA-256; si cambia, el mercado queda invalidado. Falla cerrado si falta estación, fecha, zona, unidad o redondeo.
+Archivo: `backend/src/weather_trader/resolution_rules/parser.py`.
 
-### `weather/`
+Extrae:
 
-Proveedores meteorológicos (ver sección 9).
+- Ciudad.
+- Fecha del mercado.
+- Zona horaria.
+- Estación ICAO.
+- Fuente de resolución.
+- Unidad Celsius o Fahrenheit.
+- Regla de redondeo.
+- Ventana local de observación.
+- Si se requiere tabla diaria oficial.
+- Ambigüedades.
 
-### `market_data/`
+El parser falla cerrado. Si no puede identificar estación, fecha, zona, unidad o redondeo, marca el mercado como no autorizado.
 
-- `websocket.py` — WebSocket CLOB multi-shard
-- `order_book.py` — `LocalOrderBook` con snapshot+delta
-- `rest.py` — reconciliación REST
-- `contracts.py` — tipos de libro
+También calcula un hash SHA-256 de las reglas. Si el hash cambia, el mercado queda invalidado hasta volver a comprobarse.
 
-### `paper/`
+## 5. Interpretación de los contratos
 
-- `engine.py` — motor de trading simulado (entradas, salidas, stop-loss, analytics)
-- `models.py` — `PaperSignal`, `PaperOrder`, `PaperPosition`, `PaperClosedTrade`, `PaperAccount`
-- `analytics.py` — calibración y modelo pasivo de salida a 99¢
-- `checkpoint.py` — persistencia atómica JSON
-- `audit.py` — compactación de señales
-
-### `execution/`
-
-- `paper.py` — simulador de fills taker
-- `dry_run.py` — `DryRunExecutionRouter` (shadow-live)
-- `shadow.py` — propuestas shadow deterministas
-- `live.py` — router CLOB autenticado (**deshabilitado** en producción)
-- `guard.py` — stub legacy
-
-### `signals/`
-
-- `gate.py` — gate genérico fail-closed
-- `temperature_market.py` — parseo de rangos y lógica monotónica
-- `intraday_model.py`, `empirical_model.py`, `outcomes.py` — soporte backtesting
-
-### `database/`
-
-SQLAlchemy async + repositorios. PostgreSQL es auditoría append-only; no bloquea el ciclo.
-
-### `notifications/`
-
-- `telegram.py` — cola async, comandos de solo lectura
-
-### `monitoring/`
-
-- `readiness.py` — blockers shadow-live y live
-
-## 6. Interpretación de los contratos
-
-Cada pregunta se convierte en un intervalo matemático. Parser en `signals/temperature_market.py`.
+Cada pregunta se convierte en un intervalo matemático.
 
 Ejemplos:
 
 ```text
-Will the highest temperature be 30°C?          → exactamente 30°C
-Will the highest temperature be between 90-91°F? → intervalo 90–91°F
-Will the highest temperature be 29°C or below?   → ≤ 29°C
-Will the highest temperature be 35°C or higher?  → ≥ 35°C
+Will the highest temperature be 30°C?
 ```
 
-El bot diferencia: máxima/mínima, Celsius/Fahrenheit, exacto/intervalo/límite inferior/límite superior. Cálculos internos con `Decimal`, nunca `float`.
+representa exactamente 30°C.
 
-## 7. Fecha local de cada mercado
+```text
+Will the highest temperature be between 90-91°F?
+```
 
-El bot **no** considera "hoy" exclusivamente desde Ciudad de México (`paper_current_date_only=true` en prod evalúa la fecha en la zona horaria de cada ciudad).
+representa el intervalo 90–91°F.
 
-Para cada mercado: obtiene ciudad → zona horaria → convierte UTC a hora local → compara con la fecha del contrato. No opera mercados pasados ni de mañana respecto a la ciudad correspondiente.
+```text
+Will the highest temperature be 29°C or below?
+```
 
-## 8. Datos del libro de Polymarket
+representa cualquier resultado menor o igual a 29°C.
+
+```text
+Will the highest temperature be 35°C or higher?
+```
+
+representa cualquier resultado mayor o igual a 35°C.
+
+El parser se encuentra en `backend/src/weather_trader/signals/temperature_market.py`.
+
+El bot diferencia:
+
+- Temperatura máxima.
+- Temperatura mínima.
+- Celsius.
+- Fahrenheit.
+- Mercado exacto.
+- Intervalo.
+- Límite inferior.
+- Límite superior.
+
+Los cálculos internos se realizan con `Decimal`, no con `float`.
+
+## 6. Fecha local de cada mercado
+
+El bot no considera “hoy” exclusivamente desde Ciudad de México.
+
+Para cada mercado:
+
+1. Obtiene la ciudad.
+2. Resuelve su zona horaria.
+3. Convierte la hora UTC a la hora local de esa ciudad.
+4. Compara la fecha local con la fecha escrita en el contrato.
+
+Por ejemplo, si en México aún es 20 de agosto pero en Tokio ya es 21, el bot puede analizar mercados de Tokio del 21.
+
+No debe operar mercados pasados ni mercados de mañana respecto a la ciudad correspondiente.
+
+## 7. Datos del libro de Polymarket
 
 ### WebSocket público
 
-Archivos: `market_data/websocket.py`, `market_data/order_book.py`.
+El precio reacciona principalmente mediante el WebSocket CLOB.
 
-Configuración de producción:
+Archivos:
 
-```text
-Hasta 400 tokens por conexión
-Hasta 8 conexiones WebSocket
-Coalesce de eventos: 50 ms
-Universo accionable: ~2,000+ tokens
-```
+- `backend/src/weather_trader/market_data/websocket.py`.
+- `backend/src/weather_trader/market_data/order_book.py`.
 
-Cada token mantiene un `LocalOrderBook` con: mejores compradores/vendedores, profundidad por precio, hash, timestamps (exchange, recepción, validación), estado sincronizado/desincronizado.
+La configuración de producción divide los tokens en:
+
+- Hasta 400 tokens por conexión.
+- Hasta cinco conexiones WebSocket.
+- Agrupación de eventos durante 50 ms.
+
+El sistema puede cubrir aproximadamente 2,000 tokens simultáneamente.
+
+Cada token mantiene un `LocalOrderBook` con:
+
+- Mejores compradores.
+- Mejores vendedores.
+- Profundidad por precio.
+- Hash del libro.
+- Timestamp del exchange.
+- Timestamp de recepción.
+- Timestamp de validación.
+- Estado sincronizado o desincronizado.
 
 ### REST
 
-Carga libro inicial, repara desincronizados, reconcilia periódicamente (~30 s). No depende exclusivamente de deltas incrementales.
+REST se utiliza para:
 
-### Dual-path de evaluación
+- Cargar el libro inicial.
+- Reparar libros desincronizados.
+- Reconciliar periódicamente.
+- Evitar depender completamente de mensajes incrementales.
 
-- **Market reactor:** reacción a cambios WebSocket (sub-segundo con coalesce 50 ms)
-- **Ciclo REST:** revisión completa cada ~3 s
+La reconciliación general ocurre aproximadamente cada 30 segundos.
 
-El WebSocket despierta evaluación sin esperar al ciclo completo. Los cambios accionables del libro promueven estaciones meteorológicas para refresco observacional prioritario.
+### Ciclo de evaluación
 
-## 9. Fuentes meteorológicas
+Hay dos caminos:
 
-### 9.1 Roles por fuente
+- Reacción a cambios WebSocket.
+- Revisión general de seguridad cada tres segundos.
 
-| Provider | `name` interno | Rol | Archivo |
-|---|---|---|---|
-| **WeatherUndergroundDailyProvider** | `wunderground_daily_observations` | **Contractual** (tabla Daily Observations) | `wunderground.py` |
-| **NationalWeatherServiceProvider** | `noaa_nws` | **Contractual** US K-stations (~5 min) | `nws.py` |
-| **WeatherGovTimeseriesProvider** | `weather_gov_wrh_timeseries` | **Contractual internacional** (Synoptic con token público weather.gov) | `weather_gov_timeseries.py` |
-| **AviationWeatherProvider** | `noaa_aviation_weather` | Secundario/rápido, historial METAR | `aviation_weather.py` |
-| **TgftpObservationProvider** | `nws_tgftp_metar` | **Fast lane** (más baja latencia METAR, sin costo) | `tgftp.py` |
-| **CheckWxObservationProvider** | `checkwx_metar` | Fast lane fallback **o** corroboración global | `checkwx.py` |
-| **SynopticObservationProvider** | `synoptic_data` | Corroboración US independiente | `synoptic.py` |
-| **WeatherCompanyObservationProvider** | `twc_currents_on_demand` | Comparación/corroboración (no contractual) | `weather_company.py` |
-| **OpenMeteoEnsembleProvider** | (ensemble) | **Asesor únicamente** — nunca autoriza entradas | `ensemble.py` |
+El WebSocket puede despertar una evaluación sin esperar al siguiente ciclo completo.
 
-### 9.2 Jerarquía contractual (`_contractual_extrema` en runtime)
+## 8. Fuentes meteorológicas
 
-1. Reglas apuntan a **Wunderground** → `_primary_extrema_cache`
-2. Reglas apuntan a **weather.gov/wrh/timeseries**:
-   - Estación US K → `_nws_extrema_cache` (api.weather.gov)
-   - Internacional → `_intl_timeseries_extrema_cache`
-   - Si `hourly_data_only=True` y no hay extrema filtrada → **`None` (fail-closed)**
-   - Último recurso (solo si no hourly-only): METAR AWC del mismo día
+### NOAA Aviation Weather
 
-### 9.3 Fast lane (velocidad, no autoridad)
+Es la fuente gratuita general de METAR.
 
-- **tgftp** (`tgftp_enabled=true`): servidor raw-text NWS, ~21–87 s adelante de aviationweather.gov, 48 estaciones, refresh ~15 s
-- **NOAA Aviation Weather**: universo completo, refresh base ~30 s
-- **CheckWX**: acelerador METAR con presupuesto diario (prod: 250,000 req/día → ~15 s entre lotes de 25 estaciones)
+Se utiliza para:
 
-Hot lane: hasta 8 estaciones prioritarias cada ~3 s (promovidas por actividad del libro o forecast-hot).
+- Obtener observaciones oficiales.
+- Cubrir el universo completo de estaciones.
+- Mantener historial reciente.
+- Detectar METAR y SPECI nuevos.
 
-### 9.4 Corroboración independiente
+Existe un grupo prioritario de hasta ocho estaciones consultado aproximadamente cada tres segundos. El resto se actualiza en lotes más lentos.
 
-Fuentes que **nunca** sustituyen silenciosamente la fuente contractual, pero alimentan los gates de dos fuentes:
+### CheckWX
 
-- **CheckWX corroboración** (`checkwx_corroboration_enabled`): segunda lectura METAR global independiente
-- **Synoptic**: feed US independiente (lento, ~60 s)
-- **TWC**: comparación rápida (~10 s en estaciones prioritarias)
+CheckWX funciona como acelerador de METAR.
 
-### 9.5 Weather Underground (contractual)
+Archivo: `backend/src/weather_trader/weather/checkwx.py`.
 
-Cuando las reglas indican WU como fuente de resolución, su tabla Daily Observations es la autoridad. Refresh completo ~300 s; estaciones promovidas ~10 s. `paper_require_primary_source_confirmation=true` exige tabla contractual fresca o first-mover secundario.
+Características:
 
-### 9.6 api.weather.gov / NWS (contractual US)
+- API REST v2.
+- Hasta 25 estaciones ICAO por solicitud.
+- Se consume el reporte METAR crudo.
+- La temperatura se decodifica localmente.
+- Se utiliza el grupo preciso `Txxxx` cuando está disponible.
+- Si no existe, utiliza el valor entero del METAR.
+- No se confía ciegamente en un campo propietario de condiciones actuales.
 
-Publica ~cada 5 minutos (más frecuente que METAR horario). Caché propia `_nws_extrema_cache` separada del caché METAR general para evitar colisiones de clave `(station, observed_at)`.
+La frecuencia se calcula automáticamente según el presupuesto diario:
 
-### 9.7 WeatherGovTimeseries (contractual internacional)
+- Trial 200/día: aproximadamente un lote cada 432 segundos.
+- Starter 3,000/día: aproximadamente cada 29 segundos.
+- Developer 50,000/día: puede utilizar el mínimo configurado de cinco segundos.
+- Business 250,000/día: también queda limitado por el mínimo configurado.
 
-Mercados no-US que nombran `www.weather.gov/wrh/timeseries?site=<ICAO>` como fuente. La página es un visor JS sobre el endpoint `stations/timeseries` de Synoptic con token público de weather.gov. El provider envía cabecera `Origin: https://www.weather.gov` y ventana `recent=` (no rango start/end). No requiere cuenta Synoptic propia. Verificado en producción: 35+ estaciones internacionales con extrema contractual.
+Aumentar el plan reduce el tiempo entre la publicación del reporte y su detección, pero no garantiza adelantarse al mercado.
 
-### 9.8 Open-Meteo Professional Ensemble
+### The Weather Company
 
-Modelos: ICON Seamless, GFS 0.25, ECMWF IFS 0.25, Google WeatherNext 2 Ensemble.
+Se utiliza como fuente secundaria y de comparación.
 
-Configuración: lotes de 5 ubicaciones, 4 concurrentes, refresh ~10 min, presupuesto 140,000 llamadas ponderadas/día, mínimo 100 miembros, 3 modelos, corrección de sesgo máx 2.5°C.
+Puede actualizar un grupo prioritario cada diez segundos.
 
-**Rol estrictamente asesor** (con `paper_require_monotonic_confirmation=true`):
+No sustituye automáticamente a la fuente contractual. Sirve para:
 
-1. **Hot promotion** (`paper_forecast_hot_promotion_*`): promueve hasta 3 estaciones al carril de observación de 3 s cuando el ensemble ya da el outcome casi seguro y el libro aún no lo valora. Puramente latencia; no autoriza entradas.
-2. **Sanity veto** (`paper_forecast_sanity_veto_*`): retiene lecturas de fuente única sin corroborar cuyo outcome el ensemble pone por debajo del 15%. Estrictamente sustractivo: solo puede bloquear, nunca permitir.
+- Confirmar una observación.
+- Detectar desacuerdos.
+- Ayudar a activar una vía experimental de first mover.
+- Comparar temperatura con CheckWX y NOAA.
 
-## 10. Granularidad de resolución (`hourly_data_only`)
+### Weather Underground
 
-Muchos mercados dicen: *"This market will resolve off of the Hourly Data provided using the Show Hourly Data button"*.
+Cuando las reglas de Polymarket indican Weather Underground como fuente de resolución, su tabla diaria es la autoridad contractual.
 
-Una estación ASOS moderna publica lecturas cada 5 minutos; esas filas intermedias pueden salirse un grado entero del reporte horario oficial. Caso real: Austin 2026-08-31 marcó 100°F en el flujo de 5 minutos mientras la vista horaria nunca pasó de 99°F.
+Se utiliza para:
 
-`ResolutionSpec.hourly_data_only` se parsea de las reglas. Cada `Observation` lleva `hourly_report`:
+- Confirmar máxima o mínima oficial.
+- Validar que la estación correcta haya cruzado un grado.
+- Evitar asumir que un METAR auxiliar resolverá exactamente igual.
+- Detectar desacuerdos entre fuente contractual y secundaria.
 
-- **NWS**: filas con `rawMessage` (METAR/SPECI programado)
-- **Intl timeseries**: filas con `sea_level_pressure` (solo METAR/SPECI oficial lo reporta)
-- **Otras redes**: minutos alrededor de la hora en punto
+La actualización completa ocurre aproximadamente cada cinco minutos. Las estaciones promovidas pueden revisarse cada diez segundos.
 
-Si un mercado horario no tiene lectura contractual filtrada, `_contractual_extrema` devuelve `None` y **no se entra**. Nunca caer al caché METAR sin filtrar para esos mercados.
+### Open-Meteo Professional Ensemble
 
-## 11. Ingesta y deduplicación meteorológica
+Archivo: `backend/src/weather_trader/weather/ensemble.py`.
 
-Cada observación contiene: `station_id`, `observed_at`, `received_at`, `provider_received_at`, temperatura original y en Celsius, `source`, `raw_report`, `quality_flags`, `corrected`, `hourly_report`.
-
-El sistema diferencia: momento real de observación, recepción del proveedor, recepción local. Evita look-ahead y mide latencia real.
-
-Deduplicación por `station_id + observed_at`. Si NOAA y CheckWX entregan el mismo METAR, la segunda copia no reinicia el reloj de first mover.
-
-Por estación y fecha local se mantienen: máxima/mínima observada, última lectura, fuente, retrasos de proveedor y detección.
-
-**Frescura por `observed_at`**, no por re-descarga: un METAR viejo re-descargado no parece nuevo.
-
-## 12. Cálculo de probabilidades
-
-### Evidencia monotónica (autoriza entradas)
-
-Una máxima diaria nunca puede disminuir; una mínima nunca puede aumentar. Si la estación ya reportó un valor que hace imposible el outcome `Yes`, el `No` puede tratarse como irreversible (sujeto a fuente, reglas, libro y riesgo).
-
-### Evidencia de ensemble (carril cerrado para entradas)
-
-Con `paper_require_monotonic_confirmation=true`, el ensemble **no autoriza entradas**. Sigue informando hot promotion y sanity veto. Sin esta restricción, el ensemble contaría miembros dentro del rango y calcularía P(Yes)/P(No) con ajustes de sesgo, redondeo y calibración.
-
-## 13. Significado de confianza `0.997`
-
-Una confianza de `0.997` significa que el modelo estima ~99.7% de probabilidad para el outcome comprado. **No** significa: apuesta garantizada, comprador a 99¢, cierre en segundos, fuente de resolución idéntica al METAR auxiliar, ni que el mercado no pueda moverse en contra.
-
-## 14. Calibración histórica
-
-Archivo: `paper/analytics.py`. Se actualiza únicamente con resoluciones oficiales. Un cierre a 99¢ no es prueba meteorológica.
-
-Agrupa por estación, ciudad y global. Corrección máxima ~5 puntos porcentuales. Resultado acotado entre `0.0005` y `0.9995`.
-
-## 15. Modelo pasivo de llegada a 99¢
-
-El bot observa libros sin comprar. Registra si apareció comprador ejecutable a 99¢ en horizontes 5/15/60/300 s. No usa capital; reduce sesgo de entrenar solo con posiciones seleccionadas.
-
-Contexto: clima reciente, ask barato, aceleración de compras a 99¢, reducción de cola, movimientos de otros grados, ciudad, estación, banda de precio.
-
-Priors conservadores sin datos: P(99¢ en 5s)=5%, 15s=10%, 60s=20%, 300s=35%. Probabilidades acumulativas (60s ≥ 15s).
-
-Proyección de flujo:
+El bot solicita miembros individuales de varios modelos:
 
 ```text
-tiempo_proyectado = (cola_en_99 + acciones_propias) × ventana / compras_reales_en_99
+ICON Seamless
+GFS 0.25
+ECMWF IFS 0.25
+Google WeatherNext 2 Ensemble
 ```
 
-Sin flujo comprador real: valor conservador 900 s. Una cola pequeña **no** autoriza por sí sola.
+Configuración:
 
-Ensayos pasivos solo en instantáneas de alta confianza con cambios accionables de microestructura (`paper_passive_burst_min_feature_count=2`).
+- Lotes de cinco ubicaciones.
+- Cuatro solicitudes concurrentes.
+- Actualización aproximadamente cada diez minutos.
+- Pronóstico válido hasta 15 minutos.
+- Mínimo 100 miembros.
+- Mínimo tres modelos.
+- Corrección máxima de sesgo de 2.5°C.
+- Presupuesto de 140,000 llamadas ponderadas diarias.
 
-## 16. Rutas de entrada
+La concurrencia reduce el tiempo total sin aumentar las llamadas ponderadas.
 
-### 16.1 Lanes de precio
+Open-Meteo sirve para pronóstico probabilístico. No sustituye la observación oficial ni demuestra por sí mismo que una máxima ya sea irreversible.
 
-| Lane | Condición ask | Confirmación requerida |
-|---|---|---|
-| **monotonic** | Cualquiera (prioridad en ranking) | Extremo diario **irreversible** |
-| **fast** | ask ≥ 0.97 | Monotónica (ensemble cerrado) |
-| **value** | ask < 0.97 | Monotónica obligatoria |
-| **anomaly** | maker bid [0.001, 0.70) con outcome sellado | Monotónica + dislocación CLOB |
+## 9. Ingesta y deduplicación meteorológica
 
-### 16.2 First-mover (dentro de monotonic)
+Cada observación contiene al menos:
 
-| Tier | Requisito |
-|---|---|
-| **contractual** | Lectura contractual fresca (<20 s arrival) confirma umbral |
-| **two_source** | ≥2 fuentes en `paper_first_mover_confirmation_sources` |
-| **single_source** | 1 fuente en `paper_first_mover_single_sources` |
+```text
+station_id
+observed_at
+received_at
+provider_received_at
+temperature_original
+original_unit
+temperature_celsius
+source
+raw_report
+quality_flags
+corrected
+```
 
-Fuentes de confirmación (prod): `noaa_aviation_weather`, `checkwx_metar`, `twc_currents_on_demand`, `nws_tgftp_metar`, `synoptic_data`.
+El sistema diferencia cuidadosamente:
 
-Single-source max notional: $5 en prod. Two-source probability mínima: 0.999.
+- Momento real de observación.
+- Momento de publicación o recepción del proveedor.
+- Momento en que el bot recibió el reporte.
 
-### 16.3 Gate global: monotonic confirmation
+Esto evita look-ahead y permite medir latencia real.
 
-`paper_require_monotonic_confirmation=true` → **cierra el carril ensemble/forecast** para autorizar entradas. Toda entrada exige que el extremo del día ya esté registrado e irreversible.
+Las observaciones se deduplican por:
 
-### 16.4 Gates de corroboración simétricos (prod: 20 s cada uno)
+```text
+station_id + observed_at
+```
 
-Motivación: los dos loss reales (NYC por fuente primaria, Austin por fuente secundaria) fueron lecturas de fuente única sin corroborar.
+Si NOAA y CheckWX entregan exactamente el mismo METAR, la segunda copia no reinicia artificialmente el reloj de first mover.
 
-- `paper_first_mover_single_source_confirmation_seconds=20`: lectura secundaria/rápida sola espera segunda fuente independiente
-- `paper_first_mover_primary_confirmation_seconds=20`: lectura primaria/contractual sola espera corroboración secundaria
+Para cada estación y fecha local se mantienen:
 
-Comportamiento:
-- Si la lectura se revierte antes de la ventana → **nunca dispara**
-- Si la ventana expira sin corroboración → **dispara igual** (nunca bloquea indefinidamente)
-- Si llega corroboración → promueve a tier two_source
+- Máxima observada.
+- Mínima observada.
+- Última lectura.
+- Hora de la lectura.
+- Fuente.
+- Retraso del proveedor.
+- Retraso de detección.
 
-### 16.5 Otros gates de entrada
+## 10. Cálculo de probabilidades
 
-- `paper_require_primary_source_confirmation=true`
-- Ensemble sanity veto (outcome <15% en ensemble fresco → retiene lectura single-source)
-- `paper_max_entry_price=0.985` (por matemática de fees round-trip a 99¢)
-- Spread ≤ 0.02, libro fresco ≤ 4 s
-- `paper_require_rapid_exit_book=true` en prod (salvo first-mover/monotonic que anticipan demanda)
-- Exposición por ciudad/fecha ($60), capital deployable ($150 base)
-- Quarantine: `paper_quarantined_station_ids=ZGSZ`
+El bot tiene dos tipos principales de evidencia.
 
-## 17. Filtros financieros
+### Evidencia monotónica
+
+Una máxima diaria nunca puede disminuir y una mínima diaria nunca puede aumentar.
+
+Ejemplo:
+
+```text
+Mercado:
+¿La máxima será 22°C?
+
+Observación oficial:
+La estación ya reportó 25°C.
+```
+
+El resultado `Yes` para 22°C ya es imposible. La selección `No` puede tratarse como irreversible, sujeto a fuente, reglas, correcciones, libro y riesgo.
+
+La misma lógica se aplica a intervalos y contratos `or below` u `or higher`.
+
+### Evidencia de ensemble
+
+Cada miembro del ensemble genera una máxima o mínima prevista. El motor cuenta cuántos miembros caen dentro del rango representado.
+
+Si 181 de 182 miembros indican que el contrato `Yes` no ocurrirá:
+
+```text
+P(Yes) ≈ 1 / 182
+P(No) ≈ 181 / 182
+```
+
+Después aplica:
+
+- Ajuste por observación reciente.
+- Corrección de sesgo de estación.
+- Reglas de redondeo.
+- Unidad Celsius o Fahrenheit.
+- Calibración histórica.
+- Límites de probabilidad.
+
+## 11. Significado de confianza `0.997`
+
+Una confianza de `0.997` significa que el modelo estima aproximadamente 99.7% de probabilidad para el outcome comprado.
+
+No significa:
+
+- Que la apuesta esté garantizada.
+- Que exista comprador a 99¢.
+- Que cerrará en segundos.
+- Que la fuente de resolución no pueda diferir.
+- Que el mercado no pueda moverse en contra.
+
+Una predicción meteorológica puede ser correcta y aun así quedar abierta por falta de liquidez.
+
+También puede estar mal calibrada si la estación, unidad, redondeo o fuente contractual no representan lo que el modelo asumió.
+
+## 12. Calibración histórica
+
+Archivo: `backend/src/weather_trader/paper/analytics.py`.
+
+La calibración se actualiza únicamente con resoluciones oficiales.
+
+Un cierre a 99¢ no se considera prueba de que el pronóstico meteorológico fue correcto.
+
+La calibración agrupa resultados por:
+
+- Estación.
+- Ciudad.
+- Global.
+
+Los grupos más específicos reciben prioridad, mientras ciudad y global funcionan como respaldo.
+
+La corrección máxima aplicada a una probabilidad es de aproximadamente cinco puntos porcentuales. El resultado final permanece acotado entre `0.0005` y `0.9995`.
+
+Esto evita que pocas muestras conviertan una estimación en certeza absoluta.
+
+## 13. Modelo pasivo de llegada a 99¢
+
+El bot observa libros aunque no compre.
+
+Para cada candidato registra si apareció un comprador ejecutable a 99¢ en:
+
+```text
+5 segundos
+15 segundos
+60 segundos
+300 segundos
+```
+
+Las observaciones pasivas no utilizan capital y reducen el sesgo de entrenar únicamente con posiciones seleccionadas.
+
+El contexto incluye:
+
+- Clima reciente.
+- Ask temporalmente barato.
+- Aceleración de compras en 99¢.
+- Reducción de la cola de salida.
+- Movimientos simultáneos de otros grados.
+- Ciudad.
+- Estación.
+- Banda de precio de entrada.
+
+Sus priors conservadores sin suficientes datos son aproximadamente:
+
+```text
+P(99¢ en 5s)   = 5%
+P(99¢ en 15s)  = 10%
+P(99¢ en 60s)  = 20%
+P(99¢ en 300s) = 35%
+```
+
+Las probabilidades se actualizan con resultados observados y se mantienen acumulativas: la probabilidad a 60 segundos nunca puede ser menor que la de 15 segundos.
+
+### Proyección basada en flujo
+
+La estimación simplificada es:
+
+```text
+tiempo_proyectado =
+    (cola_delante_en_99 + acciones_propias)
+    × ventana_de_flujo
+    / compras_reales_en_99
+```
+
+Si no existe flujo comprador real a 99¢, utiliza un valor conservador de 900 segundos.
+
+Una cola pequeña ya no autoriza una compra por sí sola. Esto corrige el problema donde un mercado podía entrar porque tenía pocas acciones delante, aunque no existiera flujo comprador y la proyección real fuera 900 segundos.
+
+## 14. Tres vías actuales para una entrada rápida
+
+### Vía 1: first mover irreversible
+
+Puede anticiparse al flujo si:
+
+- Llegó una observación nueva.
+- La observación cruzó irreversiblemente el contrato.
+- La recepción es suficientemente reciente.
+- El retraso del reporte está dentro del límite.
+- La estación coincide.
+- No existe desacuerdo contractual bloqueante.
+- El libro es fresco.
+- El spread es válido.
+- Hay edge neto.
+- Existe capital.
+
+Una sola fuente secundaria permitida está limitada aproximadamente a $5 en paper. Dos fuentes independientes pueden usar el tamaño normal.
+
+### Vía 2: flujo confirmado
+
+Requiere:
+
+- Compras reales acelerándose a 99¢.
+- Reducción comprobada de la cola a 99¢.
+- Tiempo proyectado dentro de 60 segundos.
+- Cola visible total dentro del límite.
+- Libro fresco y sincronizado.
+- Spread máximo de 2¢.
+
+### Vía 3: modelo pasivo calibrado
+
+Puede entrar cuando el contexto histórico tenga:
+
+- Mínimo de muestras.
+- Probabilidad suficiente de llegar a 99¢ en 5 y 15 segundos.
+- Clima reciente.
+- Microestructura compatible.
+- Confianza meteorológica.
+- Edge y liquidez.
+
+No abre posiciones artificiales para entrenarse. Aprende observando los libros públicos.
+
+## 15. Filtros financieros
+
+Para una probabilidad `p`, precio de compra `a` y costes `c`:
 
 ```text
 fair_price = p
 net_edge = p - a - c
+```
+
+El valor esperado se calcula considerando la ganancia si acierta y el coste si falla:
+
+```text
 EV = p × (1 - a) - (1 - p) × a - c
 ```
 
-Rechaza si: probabilidad insuficiente, edge < mínimo, EV ≤ 0, datos obsoletos, spread ancho, libro desincronizado, estación no coincide, reglas cambiaron, desacuerdo de fuentes, sin ruta creíble de salida.
+La operación se rechaza si:
 
-Producción (cuando aplica):
+- La probabilidad es insuficiente.
+- El edge es inferior al mínimo.
+- El EV no es positivo.
+- El pronóstico está obsoleto.
+- La observación está obsoleta.
+- El spread es demasiado ancho.
+- El libro está desincronizado.
+- La estación no coincide.
+- Las reglas cambiaron.
+- Existe desacuerdo de fuentes.
+- No queda ganancia neta después de comisiones.
+- No existe ruta creíble de salida rápida.
+
+La producción exige aproximadamente:
 
 ```text
 Confianza rápida mínima: 0.997
@@ -507,148 +638,486 @@ Spread máximo: 0.02
 Libro de entrada: máximo 4 segundos
 Cola visible máxima en 99¢: 1,000 acciones
 Proyección de flujo: máximo 60 segundos
-Precio máximo de entrada: 0.985
 ```
 
-## 18. Selección y ranking
+No existe una banda artificial de entrada de 70–98¢. El rango técnico admite precios entre `0.001` y `0.999`, pero los filtros de beneficio neto, profundidad y confianza bloquean precios absurdos.
 
-Candidatos permitidos se ordenan por: cercanía a ~96¢, edge neto, probabilidad de salida (5/15/60/300 s), tiempo esperado, burst features, prioridad horaria local, si ya es irreversible, si es first-mover. Bonus monotonic (+0.25), first-mover (+0.20).
+## 16. Selección y ranking
 
-Ranking ≠ autorización. Puede evaluar varios grados del mismo evento (exposición correlacionada por ciudad/fecha).
+Los candidatos permitidos se ordenan considerando:
 
-## 19. Capital y exposición
+- Cercanía al precio típico de referencia, aproximadamente 96¢.
+- Edge neto.
+- Probabilidad de salida a 5, 15, 60 y 300 segundos.
+- Tiempo esperado de salida.
+- Características de burst.
+- Prioridad horaria local.
+- Si la observación ya hizo el resultado irreversible.
+- Si es first mover.
+
+Esto es ranking, no autorización. Una puntuación alta nunca puede saltarse los filtros obligatorios.
+
+El bot puede evaluar varios grados del mismo evento. Por ejemplo:
+
+```text
+Taipei 34°C — No
+Taipei 35°C — No
+```
+
+son mercados distintos. Sin embargo, ambos cuentan para la exposición correlacionada de Taipei.
+
+## 17. Capital y exposición
+
+La banca paper inicial es:
 
 ```text
 Banca total: $300
 Capital operable inicial: $150
 Reserva: $0
+```
+
+El límite operativo cambia con el P&L realizado:
+
+```text
 límite_operable = 150 + PnL_realizado
+```
+
+Si gana, aumenta. Si pierde, disminuye.
+
+El tamaño máximo de una orden en producción parte de aproximadamente $20 y crece gradualmente usando 10% de las ganancias realizadas positivas:
+
+```text
 máximo_por_orden = 20 + max(PnL_realizado, 0) × 0.10
+```
+
+Otros límites:
+
+```text
 Máximo por ciudad: $60
 Máximo por ciudad y fecha: $60
-Posiciones simultáneas: sin cuota artificial (0 = ilimitado)
+Máximo de posiciones simultáneas: sin cuota artificial
 Entradas diarias: sin cuota artificial
 ```
 
-## 20. Entrada simulada
+“No limitado” no significa capital infinito. Siguen aplicándose:
 
-Motor: `paper/engine.py`.
+- Capital disponible.
+- Órdenes pendientes.
+- Exposición por ciudad.
+- Exposición por ciudad y fecha.
+- Precio.
+- Profundidad.
+- Edge.
+- Riesgo.
+- Comisiones.
 
-**Taker inmediata:** cruza mejor ask cuando hay oportunidad válida, profundidad, libro fresco, beneficio neto hacia 99¢.
+## 18. Entrada simulada
 
-**Orden maker:** publica por debajo del ask. TTL ~30 s, agresividad tras ~5 s. No se llena solo por coincidencia visual de precio.
+El motor se encuentra en `backend/src/weather_trader/paper/engine.py`.
 
-## 21. Comisiones
+Puede utilizar:
+
+### Entrada taker inmediata
+
+Cruza el mejor ask simulado cuando:
+
+- Existe una oportunidad rápida válida.
+- La profundidad disponible cubre el tamaño.
+- El libro está fresco.
+- La compra mantiene beneficio neto hacia 99¢.
+
+### Orden maker
+
+Publica una orden por debajo del ask cuando no corresponde cruzar inmediatamente.
+
+La orden:
+
+- Conserva cola delante.
+- Tiene TTL.
+- Puede expirar.
+- Puede cancelarse por clima obsoleto.
+- Puede cambiar a agresiva después del tiempo configurado si continúa siendo válida.
+
+Configuración típica:
+
+```text
+TTL: 30 segundos
+Ventana antes de agresividad: 5 segundos
+```
+
+Una orden no se considera llena solamente porque el precio visual coincida. El simulador exige profundidad o flujo compatible.
+
+## 19. Comisiones
+
+La comisión taker simulada por acción utiliza:
 
 ```text
 fee_per_share = 0.05 × precio × (1 - precio)
 ```
 
-Ejemplo a 97¢: `0.05 × 0.97 × 0.03 = 0.001455` por acción.
+Ejemplo aproximado en 97¢:
 
-## 22. Salida a 99¢
+```text
+0.05 × 0.97 × 0.03 = 0.001455 por acción
+```
 
-Tras llenar compra, arma salida del **100%** a `0.99`.
+El coste de entrada es:
+
+```text
+acciones × precio + comisión_entrada
+```
+
+El P&L de salida es:
+
+```text
+acciones × precio_salida
+- comisión_salida
+- costo_total_entrada
+```
+
+El precio medio mostrado incluye el coste de entrada cuando corresponde.
+
+## 20. Salida a 99¢
+
+Después de llenar una compra, el bot arma inmediatamente una salida por el 100% de las acciones a `0.99`.
+
+No vende la mitad.
+
+Existen dos caminos realistas.
 
 ### Salida GTC maker
 
-Orden resting en 99¢. Cierra cuando el flujo comprador consume cola delante + todas las acciones del bot.
+Simula una orden de venta descansando en 99¢.
+
+Registra:
+
+- Hora de publicación.
+- Acciones.
+- Cola inicial delante.
+- Reducción de cola.
+- Compras que consumen la cola.
+
+Solo cierra cuando el flujo comprador posterior consume:
+
+1. La cola que estaba delante.
+2. Todas las acciones del bot.
 
 ### Salida taker/FOK
 
-Si aparece comprador real a 99¢ con profundidad completa: confirmación mínima ~3 s, libro posterior a entrada, máximo 4 s de antigüedad, FOK completa.
+Si después de la entrada aparece un comprador real a 99¢ con profundidad suficiente para comprar toda la posición:
 
-### Stop-loss protector (prod)
+- Espera la confirmación mínima de entrada.
+- Exige un libro nuevo posterior a la entrada.
+- Verifica que el libro tenga máximo cuatro segundos.
+- Verifica profundidad completa.
+- Simula una venta FOK completa a 99¢.
 
-```text
-paper_stop_loss_enabled=true
-paper_stop_loss_price=0.50
-paper_stop_loss_confirmation_seconds=45
-```
+La confirmación mínima es aproximadamente tres segundos. Esto evita usar la misma instantánea para inventar simultáneamente una compra y una venta.
 
-Dispara cuando el mejor bid real se sostiene ≤50¢ durante 45 s en libro fresco. La venta ejecuta al **bid real del momento**, no al precio de disparo.
+Si solo existe profundidad para una fracción, no inventa un cierre completo.
 
-**Bypass por estación:** antes del conteo por precio, verifica si la fuente de la posición (primaria o propia) todavía confirma monotónicamente la entrada. Si sí, **omite** el stop-loss ese ciclo. Una caída de precio por iliquidez no es evidencia de dato malo; solo una reversión real en la lectura debe forzar salida.
+## 21. Por qué una posición puede tardar horas
 
-## 23. Por qué una posición puede tardar horas
+La predicción meteorológica y la liquidez son problemas diferentes.
 
-Predicción meteorológica ≠ liquidez. El bot no puede fabricar compradores, profundidad ni cola consumida. Si el bid se queda en 95¢, la posición permanece abierta porque la estrategia exige 99¢.
+Una posición puede tener 99.7% de probabilidad meteorológica y aun así no encontrar comprador a 99¢.
 
-## 24. Resolución final
+El bot no puede fabricar:
 
-Consulta Gamma incluso cuando el mercado desaparece del discovery activo. Resuelto inequívocamente cuando: Gamma marca cerrado, un outcome ≥0.999, todos los demás ≤0.001. Ganador → $1, perdedor → $0.
+- Seguidores.
+- Compradores.
+- Volumen.
+- Profundidad.
+- Una cola consumida.
+- Una salida retroactiva.
 
-## 25. Estado paper
+Si el bid se queda en 95¢, la posición permanece abierta porque la estrategia exige 99¢.
 
-Modelos en `paper/models.py`:
+Esto hace el paper más realista, pero también significa que no todas las operaciones se cerrarán en segundos.
 
-- **PaperSignal** — mercado, token, outcome, probabilidad, edge, EV, motivos, modelo, tier first-mover, fuentes
-- **PaperOrder** — BUY/SELL, precio, acciones, cola, TTL, estado
-- **PaperPosition** — acciones, cost basis, P&L, bid/ask, profundidad 99¢, estado de salida
-- **PaperClosedTrade** — entrada, salida, comisiones, P&L, duración, motivo
-- **PaperAccount** — cash, equity, capital, P&L, wins/losses
+## 22. Resolución final
 
-## 26. Persistencia
+El runtime consulta Gamma incluso cuando un mercado desaparece del descubrimiento activo.
+
+Un mercado se considera inequívocamente resuelto únicamente cuando:
+
+- Gamma lo marca cerrado.
+- Un outcome tiene precio mínimo `0.999`.
+- Todos los demás tienen precio máximo `0.001`.
+
+Entonces:
+
+- Ganador se liquida exactamente a `$1`.
+- Perdedor se liquida exactamente a `$0`.
+
+Una interfaz que muestre `Comprar No 99¢` no significa que el contrato ya esté resuelto.
+
+Esto evita confundir un precio indicativo con una resolución oficial.
+
+## 23. Estado paper
+
+Los modelos principales están en `backend/src/weather_trader/paper/models.py`.
+
+### `PaperSignal`
+
+Registra:
+
+- Mercado y token.
+- Outcome.
+- Probabilidad.
+- Precio.
+- Edge.
+- EV.
+- Observación.
+- Motivos de aprobación o rechazo.
+- Modelo utilizado.
+- Probabilidades de salida rápida.
+- Cola en 99¢.
+- Flujo comprador.
+- Proyección de salida.
+- Tier first mover.
+- Fuentes confirmantes.
+
+### `PaperOrder`
+
+Registra:
+
+- BUY o SELL.
+- Precio límite.
+- Acciones originales y restantes.
+- Cola delante.
+- TTL.
+- Estado.
+- Motivo de cancelación.
+- Hash del libro.
+- Modelo y fuentes.
+
+### `PaperPosition`
+
+Registra:
+
+- Acciones.
+- Precio medio.
+- Cost basis.
+- P&L no realizado.
+- Bid y ask actuales.
+- Profundidad a 99¢.
+- Cola delante.
+- Estado de salida.
+- Hora de entrada.
+- Probabilidad original.
+- Fuente y estación.
+
+### `PaperClosedTrade`
+
+Registra:
+
+- Entrada.
+- Salida.
+- Acciones.
+- Comisiones.
+- P&L.
+- Duración.
+- Motivo del cierre.
+- Resultado meteorológico si fue liquidación.
+
+### `PaperAccount`
+
+Registra:
+
+- Cash.
+- Equity.
+- Capital operable.
+- Capital desplegado.
+- Capital reservado.
+- P&L realizado.
+- P&L abierto.
+- Ganadas y perdidas.
+- Posiciones y órdenes.
+- Último ciclo.
+- Último clima.
+- Errores.
+
+## 24. Persistencia
 
 ### Checkpoint local
+
+Archivo en el VPS:
 
 ```text
 /var/lib/weather-trader/paper-state.json
 ```
 
-Escritura atómica (temp → permisos 0600 → rename). Fuente principal de recuperación tras reinicio.
+Se escribe atómicamente:
+
+1. Escribe un archivo temporal.
+2. Aplica permisos `0600`.
+3. Reemplaza el checkpoint anterior mediante operación atómica.
+
+Conserva:
+
+- Cuenta.
+- Posiciones.
+- Órdenes.
+- Historial.
+- Métricas.
+- Calibración.
+- Uso de Open-Meteo.
+
+Es la fuente principal para restaurar rápidamente el estado paper después de un reinicio.
 
 ### PostgreSQL
 
-Auditoría asíncrona. Cola de 16 lotes, coalesce ~500 ms. Si PostgreSQL tarda, el ciclo continúa.
+PostgreSQL es auditoría asíncrona, no dependencia del hot path.
 
-Tablas: `markets`, `outcomes`, `resolution_specs`, `rule_versions`, `weather_observations`, `signals`, `orders`, `fills`, `positions`, `risk_snapshots`, `resolutions`, `incidents`, `model_predictions`, `orderbook_snapshots`, `orderbook_deltas`.
+Utiliza:
 
-Retención auditoría: ~72 h (base 1 GB).
+- SQLAlchemy 2.
+- asyncpg.
+- Sesiones asíncronas.
+- Cola de persistencia.
+- Coalescencia de actualizaciones.
+- Retención limitada.
 
-## 27. Telegram
+La cola tiene capacidad para 16 lotes y agrupa cambios durante aproximadamente 500 ms.
 
-`notifications/telegram.py`. Cola async, no bloquea hot path.
+Si PostgreSQL tarda varios segundos:
 
-Notificaciones: entrada, venta, pérdida, liquidación, resumen diario.
+- El ciclo de trading continúa.
+- El checkpoint local continúa.
+- La escritura queda en cola.
+- `/healthz` muestra profundidad, errores y lotes descartados.
 
-Comandos (solo lectura): `/start`, `/estado`, `/hoy`, `/posiciones`, `/ordenes`, `/ayuda`.
+Tablas importantes:
 
-## 28. Frontend
+```text
+markets
+outcomes
+resolution_specs
+rule_versions
+weather_observations
+signals
+orders
+fills
+positions
+risk_snapshots
+resolutions
+incidents
+model_predictions
+orderbook_snapshots
+orderbook_deltas
+```
 
-Panel React en `frontend/`. Consume FastAPI vía túnel SSH.
+El estado agregado paper se sobrescribe en `risk_snapshots` usando un ID fijo. Los eventos antiguos se podan.
 
-Componentes principales:
+La retención actual de auditoría es aproximadamente 72 horas para proteger una base pequeña de 1 GB.
 
-- `App.tsx` — layout del desk
-- `StationHeader.tsx` — salud y tema
-- `BotControls.tsx` — refresco manual
-- `PnlStrip.tsx` — banca, P&L, capital
-- `WeatherMarketsPanel.tsx` — mercados del día
-- `PositionsPanel.tsx` — posiciones abiertas
-- `ClosedTradesTable.tsx` — historial
-- `PnlChart.tsx` + `PerformanceCalendar.tsx` — rendimiento
-- `SkyBackdrop.tsx` — fondo temático
+## 25. Telegram
 
-Hooks: `useBotState.ts` (polling), `useTheme.ts`, `useCountUp.ts`.
+Archivo: `backend/src/weather_trader/notifications/telegram.py`.
 
-Frecuencias: catálogo ~60 s, salud ~5 s, cuenta/posiciones/trades ~3 s.
+Telegram funciona fuera del hot path:
 
-Las posiciones abiertas no se filtran solo por fecha del navegador (pueden ser del día siguiente en Asia).
+- Los mensajes entran en una cola.
+- Una tarea asíncrona los envía.
+- Un error de Telegram no detiene el bot.
+- Si la cola se llena, se registra el descarte.
+- Los valores dinámicos se escapan antes de enviarse como HTML.
 
-## 29. Shadow-live y live
+Notificaciones:
+
+- Entrada ejecutada.
+- Venta.
+- Pérdida.
+- Liquidación.
+- Resumen diario.
+- Estado operativo.
+
+Comandos:
+
+```text
+/start
+/estado
+/hoy
+/posiciones
+/ordenes
+/ayuda
+```
+
+Los comandos son de solo lectura. Telegram no puede activar live ni colocar órdenes.
+
+## 26. Frontend
+
+El frontend consume la API FastAPI.
+
+Archivos principales:
+
+- `frontend/src/App.tsx`.
+- `frontend/src/hooks/useBotState.ts`.
+- `frontend/src/lib/api.ts`.
+- `frontend/src/lib/types.ts`.
+
+Frecuencias:
+
+- Catálogo completo: cada 60 segundos.
+- Salud: cada cinco segundos.
+- Cuenta, posiciones y operaciones: cada tres segundos.
+
+El panel muestra:
+
+- Banca.
+- Dinero en juego.
+- P&L realizado y abierto.
+- Posiciones.
+- Historial.
+- Mercados diarios.
+- Gráfica.
+- Calendario de rendimiento.
+- Estado de la API.
+
+El navegador puede estar en México mientras las posiciones corresponden al día siguiente en Asia. Por eso las posiciones abiertas no se filtran usando solamente la fecha del navegador.
+
+## 27. Shadow-live y live
+
+Existen tres conceptos diferentes.
 
 ### Paper
 
-Simula compra, venta, cola, profundidad, comisiones, P&L, liquidación.
+Simula compra, venta, cola, profundidad, comisiones, P&L y liquidación.
 
-### Shadow-live (`paper_shadow_live_enabled=true`)
+### Shadow-live
 
-`DryRunExecutionRouter` valida cada fill paper como intent real: token, tick size, neg-risk, precio, acciones, profundidad, frescura, notional, WebSocket, idempotencia. **No transmite.**
+Convierte las decisiones paper en intenciones con forma de orden real y las valida contra:
+
+- Token.
+- Tick size.
+- Neg-risk.
+- Precio.
+- Acciones.
+- Profundidad.
+- Frescura.
+- Notional.
+- WebSocket.
+- Idempotencia.
+
+No transmite la orden.
 
 ### Live router
 
-`execution/live.py` — adaptador autenticado CLOB. Producción:
+Existe un adaptador autenticado en `backend/src/weather_trader/execution/live.py`.
+
+Está preparado para:
+
+- Firmar órdenes.
+- Usar credenciales CLOB.
+- Crear órdenes con el SDK.
+- FOK y GTC.
+- Reconciliar órdenes abiertas.
+- Reconciliar trades.
+- Detectar IDs duplicados.
+- Aplicar límites canary.
+
+Sin embargo, producción mantiene:
 
 ```text
 LIVE_EXECUTION_ENABLED=false
@@ -657,114 +1126,283 @@ Máximo live total: $10
 Máximo live por orden: $1
 ```
 
-## 30. Readiness y observabilidad
+Por tanto, no mueve dinero.
 
-`/healthz`: estado, modo ejecución, discovery, ciclo, latencia reacción, WebSockets, tokens, libros frescos/desincronizados, proveedores meteorológicos, cola PostgreSQL, posiciones huérfanas, blockers shadow-live.
+Activar live requiere una petición explícita, credenciales externas, revisión de seguridad, geoblock, reconciliación y evidencia de preparación.
 
-`/metrics`: Prometheus.
+## 28. Readiness y observabilidad
 
-## 31. Despliegue y seguridad del VPS
+`/healthz` informa:
 
-Servicio: `backend/deploy/weather-trader.service`.
+- Estado del servicio.
+- Modo de ejecución.
+- Último descubrimiento.
+- Duración del ciclo.
+- Latencia de reacción.
+- WebSockets conectados.
+- Tokens suscritos.
+- Libros frescos.
+- Libros desincronizados.
+- Estado de NOAA.
+- Estado de CheckWX.
+- Estado de TWC.
+- Estado de Weather Underground.
+- Estado de Open-Meteo.
+- Presupuesto meteorológico.
+- Cola PostgreSQL.
+- Lotes descartados.
+- Errores de persistencia.
+- Posiciones huérfanas.
+- Resoluciones.
+- Blockers de shadow-live.
 
-- Usuario `weathertrader`, reinicio automático
-- Hardening: `NoNewPrivileges`, `PrivateTmp`, filesystem protegido
-- Escritura solo en `/var/lib/weather-trader`
-- API en `127.0.0.1:8080`
-- Secretos en `/etc/weather-trader.env` (fuera del repo)
-- SSH dedicado: `~/.ssh/claude_weathertrader`
-- Release: `/opt/weather-trader/releases/<timestamp>` → symlink `current`
-- Código corre desde venv de la release activa
-
-Despliegue manual de un archivo:
+Prometheus está disponible en:
 
 ```text
-scp → install -m 0644 en <release>/backend/src/
-<release>/venv/bin/pip install --force-reinstall --no-deps .
-systemctl restart weather-trader.service
+/metrics
 ```
 
-Validación:
+La preparación formal para live exige, entre otros:
+
+- Mínimo 500 mercados simulados.
+- Mínimo 90 días de validación.
+- Resultado positivo fuera de muestra.
+- Calibración aceptable.
+- Sensibilidad de latencia aceptable.
+- Revisión de seguridad.
+- Aprobación humana.
+
+## 29. Despliegue y seguridad del VPS
+
+El servicio systemd está definido en `backend/deploy/weather-trader.service`.
+
+Características:
+
+- Usuario dedicado `weathertrader`.
+- Reinicio automático.
+- `UMask=0077`.
+- `NoNewPrivileges=true`.
+- `PrivateTmp=true`.
+- Sistema de archivos protegido.
+- Home protegido.
+- Módulos y parámetros de kernel protegidos.
+- Escritura permitida únicamente en `/var/lib/weather-trader`.
+- API enlazada a localhost.
+
+Los secretos se encuentran fuera del repositorio en el EnvironmentFile del VPS. El código, logs y `/healthz` no deben exponerlos.
+
+El despliegue se realiza con `backend/deploy/deploy-shadow-live.ps1`.
+
+Después se valida:
 
 ```text
 systemctl is-active weather-trader.service
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-Panel local:
+## 30. Ejemplo completo de operación
+
+Supongamos este mercado:
 
 ```text
-ssh -N -L 8080:127.0.0.1:8080 root@185.99.255.238
-corepack pnpm exec vite --host 127.0.0.1
+Will the highest temperature in Paris be 30°C on August 21?
+Outcome analizado: No
 ```
 
-## 32. Configuración de producción destacada
+### Paso 1: descubrimiento
 
-Archivo: `backend/deploy/weather-trader-checkpoint.conf`.
+Gamma entrega:
+
+- Market ID.
+- Token ID de `No`.
+- Pregunta.
+- Reglas.
+- Fuente.
+- Liquidez.
+- Fecha de cierre.
+
+### Paso 2: reglas
+
+El parser determina:
 
 ```text
-PAPER_CYCLE_SECONDS=3
-PAPER_WEATHER_REFRESH_SECONDS=30
-PAPER_HOT_WEATHER_REFRESH_SECONDS=3 / 8 estaciones
-PAPER_FAST_WEATHER_REFRESH_SECONDS=15 / 25 estaciones
-PAPER_MARKET_STREAM_MAX_TOKENS=400 × 8 conexiones
-PAPER_CURRENT_DATE_ONLY=true
-PAPER_MAX_ENTRY_PRICE=0.985
-PAPER_REQUIRE_MONOTONIC_CONFIRMATION=true
-PAPER_FIRST_MOVER_*_CONFIRMATION_SECONDS=20
-PAPER_STOP_LOSS_PRICE=0.50 / 45s
-PAPER_FORECAST_SANITY_VETO_MIN_OUTCOME_PROBABILITY=0.15
-PAPER_REQUIRE_RAPID_EXIT_BOOK=true
-PAPER_SHADOW_LIVE_ENABLED=true
-CHECKWX_DAILY_REQUEST_BUDGET=250000
-OPEN_METEO_DAILY_WEIGHTED_CALL_BUDGET=140000
-LIVE_EXECUTION_ENABLED=false
+Ciudad: Paris
+Zona: Europe/Paris
+Fecha: 2026-08-21
+Unidad: Celsius
+Estación: LFPB
+Tipo: temperatura máxima
+Rango Yes: exactamente 30°C
 ```
 
-## 33. Ejemplo completo de operación
+### Paso 3: clima
 
-Mercado: *Will the highest temperature in Paris be 30°C on August 21?* — outcome `No`.
+El bot recibe:
 
-1. **Discovery:** Gamma entrega market ID, token No, reglas, fuente, liquidez.
-2. **Reglas:** Paris, Europe/Paris, 2026-08-21, Celsius, LFPB, máxima exacta 30°C.
-3. **Clima:** máxima observada 28°C → aún no irreversible para `No` a 30°C.
-4. **Probabilidad:** P(No) ≈ 0.9945 → rechazado si mínimo es 0.997.
-5. **Libro:** bid 0.96, ask 0.97, sin flujo a 99¢ → sin ruta rápida.
-6. **Observación:** máxima sube a 31°C (irreversible para `No` a 30°C) → P(No) → 0.998+.
-7. **Burst:** compras a 99¢ aceleran, cola baja, tiempo proyectado 20 s → pasa gate de flujo.
-8. **Riesgo:** capital, exposición París, edge neto, comisiones → OK.
-9. **Compra:** ~20 acciones a 0.97.
-10. **Salida:** SELL completo a 0.99; FOK cuando aparece bid real con profundidad.
-11. **P&L:** proceeds − cost_basis → actualiza cash, checkpoint, PostgreSQL, Telegram, frontend.
+```text
+Máxima observada: 28°C
+Última lectura: 28°C
+Ensemble: 182 miembros
+181 miembros fuera de 30°C
+```
 
-## 34. Invariantes que otra IA debe respetar
+Todavía no es monotónicamente imposible porque la máxima podría subir a 30°C.
 
-- No implementar copytrading ni usar el referente como señal
-- No prometer ganancias o cierres en segundos
-- No leer ni imprimir `.env` ni secretos
-- No activar live sin autorización explícita del usuario en el turno actual
-- No inventar fills ni confundir ask 99¢ con bid ejecutable
-- No cerrar sin profundidad completa o resolución inequívoca
-- No usar `float` para dinero
-- No ignorar fecha local, estación, unidad, redondeo ni `hourly_data_only`
-- No mezclar duplicados NOAA/CheckWX como fuentes independientes
-- No tratar salida a 99¢ como prueba meteorológica
-- No usar PostgreSQL en el hot path
-- No eliminar métricas/posiciones sin autorización
-- No relajar filtros solo para igualar volumen del referente
-- No reactivar `paper_require_monotonic_confirmation=false` sin pedido explícito
-- Mantener paper/shadow mientras live no esté autorizado
+### Paso 4: probabilidad
 
-## 35. Limitaciones conocidas
+Calcula:
 
-El sistema no puede garantizar imitar al referente: fuente exacta, latencia, infraestructura, datos privados, seguidores, posición en cola, órdenes no llenadas, pérdidas no observadas.
+```text
+P(No) ≈ 0.9945
+```
 
-Cuellos de botella estructurales: retraso de estación, latencia de proveedor, falta de comprador a 99¢, cola, profundidad, resolución contractual ≠ METAR auxiliar, correcciones oficiales.
+Si el mínimo rápido es `0.997`, se rechaza.
 
-La arquitectura separa tres preguntas:
+Más tarde el ensemble cambia:
+
+```text
+P(No) = 0.998
+```
+
+### Paso 5: libro
+
+El libro muestra:
+
+```text
+Bid No: 0.96
+Ask No: 0.97
+Spread: 0.01
+Ask 99¢: 300 acciones
+Compras recientes a 99¢: 0
+```
+
+Aunque el clima sea bueno, no entra por falta de ruta rápida.
+
+### Paso 6: burst
+
+Segundos después:
+
+```text
+Compras nuevas a 99¢: 500 acciones
+Cola a 99¢: baja de 300 a 120
+Otros grados de París suben
+Tiempo proyectado: 20 segundos
+```
+
+Ahora puede superar la ruta de flujo confirmado.
+
+### Paso 7: riesgo
+
+Verifica:
+
+```text
+Capital disponible
+Exposición de París
+Exposición París/21-agosto
+Tamaño mínimo
+Tamaño máximo
+Beneficio neto tras comisiones
+```
+
+### Paso 8: compra
+
+Compra, por ejemplo:
+
+```text
+20.4 acciones a 0.97
+```
+
+Registra comisión y cost basis.
+
+### Paso 9: salida
+
+Publica inmediatamente:
+
+```text
+SELL 20.4 acciones a 0.99
+```
+
+Después de la confirmación mínima, aparece:
+
+```text
+Bid real a 0.99 con 30 acciones
+Libro posterior a la entrada
+Libro fresco
+```
+
+Simula una venta FOK completa.
+
+### Paso 10: P&L
+
+Calcula:
+
+```text
+proceeds = acciones × 0.99 - comisión_salida
+pnl = proceeds - cost_basis
+```
+
+Actualiza:
+
+- Cash.
+- P&L realizado.
+- Límite operable.
+- Historial.
+- Métricas.
+- Checkpoint.
+- PostgreSQL.
+- Telegram.
+- Frontend.
+
+## 31. Invariantes que otra IA debe respetar
+
+Cualquier IA que modifique este proyecto debe conservar estas reglas:
+
+- No implementar copytrading.
+- No usar las operaciones del referente como señales.
+- No prometer ganancias o cierres en segundos.
+- No leer ni imprimir `.env`.
+- No transmitir secretos.
+- No activar live sin autorización explícita.
+- No inventar fills.
+- No confundir ask de 99¢ con bid ejecutable de 99¢.
+- No cerrar una posición sin profundidad completa o resolución inequívoca.
+- No usar `float` para dinero.
+- No ignorar fecha local, estación, unidad o redondeo.
+- No mezclar duplicados NOAA y CheckWX como fuentes independientes.
+- No tratar una salida a 99¢ como prueba meteorológica.
+- No usar PostgreSQL dentro del camino crítico.
+- No eliminar métricas o posiciones sin autorización.
+- No relajar filtros solamente para alcanzar cierta cantidad de apuestas.
+- Mantener el modo paper/shadow mientras live no esté autorizado.
+
+## 32. Limitaciones conocidas
+
+El sistema está bien estructurado, pero no puede garantizar imitar el comportamiento del referente porque desconoce:
+
+- Su fuente meteorológica exacta.
+- Su latencia de recepción.
+- Su infraestructura.
+- Si tiene acceso a datos privados.
+- Si sus seguidores impulsan el precio.
+- Su posición real en la cola.
+- Sus órdenes no llenadas.
+- Sus pérdidas fuera de las capturas observadas.
+
+Los cuellos de botella que ningún cambio de código puede eliminar totalmente son:
+
+- Retraso de publicación de la estación.
+- Latencia del proveedor meteorológico.
+- Falta de comprador a 99¢.
+- Cola de otras órdenes.
+- Profundidad insuficiente.
+- Resolución contractual diferente al METAR.
+- Cambios bruscos de temperatura.
+- Errores o correcciones del reporte oficial.
+
+La arquitectura intenta separar correctamente tres preguntas:
 
 1. ¿La predicción meteorológica es buena?
 2. ¿La operación tiene valor económico?
-3. ¿Existe ruta realista para venderla a 99¢?
+3. ¿Existe una ruta realista para venderla?
 
-Una operación solo se autoriza cuando las tres respuestas son suficientemente favorables — y con los gates de 2026-08-31, la primera exige certeza física (extremo irreversible), no probabilidad de pronóstico.
+Una operación solamente se autoriza cuando las tres respuestas son suficientemente favorables.
