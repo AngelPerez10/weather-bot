@@ -92,8 +92,14 @@ class Settings(BaseSettings):
     # a live international market confirms on its contractual feed in ~15s
     # instead of up to a full sweep. One Synoptic request per station and only a
     # handful qualify at once, so the added traffic is minor.
+    # 10s, not the 5s floor: this feed rides weather.gov's shared *public*
+    # Synoptic token, so a sustained burst risks that token (or our IP) being
+    # blocked and losing the international contractual feed outright. Most non-US
+    # stations report every 30-60min anyway, so faster polling mostly re-pulls
+    # the same rolling window; only ~10min European AWS sites see the new obs
+    # meaningfully sooner. 5s stays as headroom.
     weather_gov_timeseries_priority_refresh_seconds: int = Field(
-        default=15, ge=5, le=120
+        default=10, ge=5, le=120
     )
     weather_gov_timeseries_max_stations: int = Field(default=48, ge=1, le=200)
     # A spec cannot drop primary_source_unverified until the exact resolution
