@@ -1491,7 +1491,26 @@ class PaperTradingEngine:
         )
         if candidate.forecast is not None and candidate.forecast.bias_capped:
             reasons.append("ensemble_bias_capped")
-        confirmation_satisfied = monotonic_confirmation or (
+        # The reference trader keeps trading through this exact monotonic
+        # requirement: their real fills run 93-99c on a forecast that has not
+        # physically sealed yet, not only on already-recorded extremes. This
+        # narrow, opt-in lane lets a *small* position through on that same
+        # shape -- unanimous fresh ensemble, ask >= 0.70 (the reference
+        # trader's own real floor; below it the market is disagreeing with
+        # the model, not just discounting it) -- without reopening the full
+        # forecast-only lane closed on 2026-08-31. Sized separately and far
+        # smaller in _entry_order (paper_probabilistic_entry_max_order_notional)
+        # precisely because it is not a physical fact yet. Off by default.
+        probabilistic_entry_ready = bool(
+            self._settings.paper_probabilistic_entry_enabled
+            and forecast_confirmation
+            and candidate.forecast is not None
+            and not candidate.forecast.bias_capped
+            and not monotonic_confirmation
+            and ask is not None
+            and ask >= self._settings.paper_probabilistic_entry_min_ask_price
+        )
+        confirmation_satisfied = monotonic_confirmation or probabilistic_entry_ready or (
             not self._settings.paper_require_monotonic_confirmation
             and self._settings.paper_allow_ensemble_confirmation
             and forecast_confirmation
@@ -1717,15 +1736,9 @@ class PaperTradingEngine:
         # case that set this floor); below that, a gap this wide between the
         # market and the model is evidence the model is the one that is
         # wrong, not a bigger discount to capture.
-        market_agrees_with_model = bool(
-            ask is not None and ask >= self._settings.paper_probabilistic_entry_min_ask_price
-        )
-        probabilistic_flow_bypass = bool(
-            self._settings.paper_probabilistic_entry_enabled
-            and fast_forecast_confirmation
-            and not monotonic_confirmation
-            and market_agrees_with_model
-        )
+        # Computed once, above, alongside confirmation_satisfied -- reused
+        # here rather than recomputed so the two can never drift apart.
+        probabilistic_flow_bypass = probabilistic_entry_ready
         projected_flow_ready = bool(
             first_mover_observation
             or monotonic_confirmation

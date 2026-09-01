@@ -2615,6 +2615,61 @@ def test_probabilistic_entry_lane_enters_capped_when_enabled() -> None:
     assert engine.signals[-1].probabilistic_entry is True
 
 
+def test_probabilistic_entry_lane_fires_despite_the_mandatory_monotonic_gate() -> None:
+    """The 2026-09-01 case: paper_require_monotonic_confirmation defaults to
+    True (closing the general forecast-only lane), but the reference trader
+    keeps entering on an unsealed-but-unanimous forecast at 93-99c. Enabling
+    this narrow, separately-capped lane must still admit that shape even
+    with the mandatory gate on -- it is not the same lane being reopened.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".95", ".97", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 182,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=True,
+            paper_require_rapid_exit_book=True,
+            paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_entry_max_order_notional=Decimal(10),
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    assert engine.account(now).open_positions == 1
+    position = engine.positions["market-1"]
+    notional = position.shares * position.average_entry
+    assert notional <= Decimal(10) + Decimal("0.01")
+    assert engine.signals[-1].probabilistic_entry is True
+
+
 def test_maximum_forecast_entry_stays_closed_before_local_midmorning() -> None:
     """A pre-dawn "highest temperature" forecast is a guess, not yet a fact.
 
