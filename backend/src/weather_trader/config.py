@@ -175,7 +175,13 @@ class Settings(BaseSettings):
     # METAR loop.  The remaining universe continues on the normal grouped
     # refresh, so first-mover latency improves without multiplying all traffic.
     paper_hot_weather_refresh_seconds: int = Field(default=3, ge=2, le=30)
-    paper_hot_weather_station_count: int = Field(default=8, ge=1, le=25)
+    # Widened from 8: whenever more than eight books were actionable at once the
+    # ninth-ranked station dropped to the 15s fast loop and lost the first-mover
+    # race on a freshly published METAR. tgftp requests are conditional (304 for
+    # an unchanged station file) so covering 14 on the 3s loop is still cheap on
+    # a static NWS text server; the ranking in _priority_observation_station_ids
+    # keeps the most executable books in the slots.
+    paper_hot_weather_station_count: int = Field(default=14, ge=1, le=25)
     paper_actionable_station_promotion_seconds: int = Field(
         default=180, ge=30, le=900
     )

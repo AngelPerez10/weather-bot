@@ -662,6 +662,62 @@ def test_intl_timeseries_specs_selects_non_us_stations_only() -> None:
     assert stations == {"LEMD", "RJTT"}
 
 
+async def test_synoptic_refresh_requests_only_us_stations() -> None:
+    """The free tier serves US stations only; polling the international ones
+    booked a per-station "failure" on every cycle and made the health metric
+    read like an outage."""
+
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+
+    def _spec(market_id: str, station_id: str) -> ResolutionSpec:
+        return ResolutionSpec(
+            market_id=market_id,
+            station_id=station_id,
+            timezone="UTC",
+            local_date=now.date(),
+            resolution_source="rules",
+            original_rules="rules",
+            rules_hash="hash",
+        )
+
+    class _SynopticStub:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        async def latest_observations_for_stations(
+            self, station_ids: list[str]
+        ) -> list[Observation]:
+            self.calls.append(tuple(station_ids))
+            return []
+
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._synoptic_weather = _SynopticStub()
+    runtime._paper_synoptic_station_count = 0
+    runtime._paper_synoptic_covered_station_count = 0
+    runtime._paper_synoptic_refresh_error = "stale"
+    runtime._ingest_weather_observations = lambda observations, now: (False, set())
+    runtime._read_model = type(
+        "ReadModelStub",
+        (),
+        {
+            "specs": {
+                "chicago": _spec("chicago", "KORD"),
+                "denver": _spec("denver", "KDEN"),
+                "madrid": _spec("madrid", "LEMD"),
+                "tokyo": _spec("tokyo", "RJTT"),
+            }
+        },
+    )()
+    runtime._is_market_local_today = lambda spec, now: True
+
+    await runtime._refresh_synoptic_weather(now)
+
+    assert runtime._synoptic_weather.calls == [("KDEN", "KORD")]
+    assert runtime._paper_synoptic_station_count == 2
+    assert runtime._paper_synoptic_refresh_error is None
+
+
 def test_wunderground_market_still_requires_the_wunderground_table() -> None:
     now = datetime(2026, 8, 25, 6, tzinfo=UTC)
     spec = ResolutionSpec(

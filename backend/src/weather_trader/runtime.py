@@ -971,27 +971,12 @@ class DiscoveryRuntime:
         """Poll Synoptic as a second, independent US-station feed.
 
         One request covers every station -- unlike TWC's per-ICAO calls --
-        so there is no per-request budget to spread over the day. Free-tier
-        accounts silently omit stations they do not cover; that shows up as
-        a smaller ingested count, not an error, so international stations
-        cost nothing to include in the request.
+        so there is no per-request budget to spread over the day.
         """
 
         while True:
             try:
-                if self._synoptic_weather is not None:
-                    now = datetime.now(UTC)
-                    station_ids = self._active_observation_station_ids(now)
-                    self._paper_synoptic_station_count = len(station_ids)
-                    if station_ids:
-                        observations = (
-                            await self._synoptic_weather.latest_observations_for_stations(
-                                station_ids
-                            )
-                        )
-                        self._ingest_weather_observations(observations, now)
-                        self._paper_synoptic_covered_station_count = len(observations)
-                        self._paper_synoptic_refresh_error = None
+                await self._refresh_synoptic_weather(datetime.now(UTC))
             except Exception as exc:  # noqa: BLE001 - keep comparison task alive
                 self._paper_synoptic_refresh_error = type(exc).__name__
                 logger.warning(
@@ -999,6 +984,29 @@ class DiscoveryRuntime:
                     type(exc).__name__,
                 )
             await asyncio.sleep(self._settings.synoptic_refresh_seconds)
+
+    async def _refresh_synoptic_weather(self, now: datetime) -> None:
+        if self._synoptic_weather is None:
+            return
+        # The free tier only serves US stations. Asking for the international
+        # ones every poll returned nothing for them and inflated the provider's
+        # failure counter on every cycle (37 of 48 "failing" was just non-US
+        # coverage, not an outage). Restrict the request to the stations it can
+        # actually answer so the health metric stays meaningful.
+        station_ids = [
+            station_id
+            for station_id in self._active_observation_station_ids(now)
+            if station_id.startswith("K")
+        ]
+        self._paper_synoptic_station_count = len(station_ids)
+        if not station_ids:
+            return
+        observations = await self._synoptic_weather.latest_observations_for_stations(
+            station_ids
+        )
+        self._ingest_weather_observations(observations, now)
+        self._paper_synoptic_covered_station_count = len(observations)
+        self._paper_synoptic_refresh_error = None
 
     async def _run_checkwx_corroboration(self) -> None:
         """Poll CheckWX as a second, independent *global* station feed.
