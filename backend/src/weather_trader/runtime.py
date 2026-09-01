@@ -352,7 +352,9 @@ class DiscoveryRuntime:
         self._intl_timeseries_extrema_cache: dict[tuple[str, date], StationExtrema] = {}
         self._paper_intl_timeseries_refresh_error: str | None = None
         self._paper_intl_timeseries_station_count = 0
+        self._paper_intl_timeseries_priority_station_count = 0
         self._paper_intl_timeseries_last_refresh_at: datetime | None = None
+        self._intl_timeseries_full_refreshed_at: datetime | None = None
         open_meteo_api_key = (
             settings.open_meteo_api_key.get_secret_value()
             if settings.open_meteo_api_key is not None
@@ -1945,19 +1947,46 @@ class DiscoveryRuntime:
             )
         return keys[: self._settings.weather_gov_timeseries_max_stations]
 
-    async def _refresh_intl_timeseries(self, now: datetime) -> None:
-        """Refresh contractual extrema for international timeseries markets."""
+    def _priority_intl_timeseries_stations(self, now: datetime) -> set[str]:
+        """International timeseries stations currently in the hot set.
+
+        These are the ones with an actionable book near their daily extreme, so
+        their contractual feed is worth re-reading between full sweeps.
+        """
+
+        priority = set(self._priority_observation_station_ids(now))
+        return {
+            station_id
+            for station_id, _, _, _ in self._intl_timeseries_specs(now)
+            if station_id in priority
+        }
+
+    async def _refresh_intl_timeseries(
+        self, now: datetime, *, only_stations: set[str] | None = None
+    ) -> None:
+        """Refresh contractual extrema for international timeseries markets.
+
+        A full sweep (``only_stations is None``) re-reads every station and
+        prunes the cache to the active market set. A priority pass restricts the
+        read to the hot stations passed in and leaves the rest of the cache
+        untouched, so a live international book confirms on its own contractual
+        feed without waiting for the next full sweep.
+        """
 
         if self._weather_gov_timeseries is None:
             return
         keys = self._intl_timeseries_specs(now)
-        self._paper_intl_timeseries_station_count = len(
-            {station for station, _, _, _ in keys}
-        )
+        if only_stations is None:
+            self._paper_intl_timeseries_station_count = len(
+                {station for station, _, _, _ in keys}
+            )
+        else:
+            keys = [key for key in keys if key[0] in only_stations]
         if not keys:
-            self._intl_timeseries_extrema_cache = {}
-            self._paper_intl_timeseries_refresh_error = None
-            self._paper_intl_timeseries_last_refresh_at = now
+            if only_stations is None:
+                self._intl_timeseries_extrema_cache = {}
+                self._paper_intl_timeseries_refresh_error = None
+                self._paper_intl_timeseries_last_refresh_at = now
             return
         results = await asyncio.gather(
             *(
@@ -1988,23 +2017,53 @@ class DiscoveryRuntime:
                     latest_source=self._weather_gov_timeseries.name,
                 )
             )
-        active = {(station_id, local_date) for station_id, local_date, _, _ in keys}
-        self._intl_timeseries_extrema_cache = {
-            key: value
-            for key, value in self._intl_timeseries_extrema_cache.items()
-            if key in active
-        }
-        self._paper_intl_timeseries_refresh_error = (
-            ",".join(sorted(failures)[:10]) or None
-        )
+        if only_stations is None:
+            # Only the full sweep owns cache pruning and the health string; a
+            # priority pass touches just its own stations and a transient miss
+            # there simply ages out through latest_received_at.
+            active = {
+                (station_id, local_date)
+                for station_id, local_date, _, _ in keys
+            }
+            self._intl_timeseries_extrema_cache = {
+                key: value
+                for key, value in self._intl_timeseries_extrema_cache.items()
+                if key in active
+            }
+            self._paper_intl_timeseries_refresh_error = (
+                ",".join(sorted(failures)[:10]) or None
+            )
         self._paper_intl_timeseries_last_refresh_at = now
 
     async def _run_intl_timeseries(self) -> None:
-        """Poll the international contractual feed apart from the trading cycle."""
+        """Poll the international contractual feed apart from the trading cycle.
+
+        A full sweep every ``weather_gov_timeseries_refresh_seconds`` keeps the
+        whole universe current; between sweeps a short tick re-reads only the
+        hot international stations so a live book there confirms in ~15s rather
+        than waiting up to a full sweep.
+        """
 
         while True:
+            now = datetime.now(UTC)
             try:
-                await self._refresh_intl_timeseries(datetime.now(UTC))
+                full_due = (
+                    self._intl_timeseries_full_refreshed_at is None
+                    or (
+                        now - self._intl_timeseries_full_refreshed_at
+                    ).total_seconds()
+                    >= self._settings.weather_gov_timeseries_refresh_seconds
+                )
+                if full_due:
+                    await self._refresh_intl_timeseries(now)
+                    self._intl_timeseries_full_refreshed_at = now
+                else:
+                    priority = self._priority_intl_timeseries_stations(now)
+                    self._paper_intl_timeseries_priority_station_count = len(priority)
+                    if priority:
+                        await self._refresh_intl_timeseries(
+                            now, only_stations=priority
+                        )
             except Exception as exc:  # noqa: BLE001 - keep the feed task alive
                 self._paper_intl_timeseries_refresh_error = type(exc).__name__
                 logger.warning(
@@ -2013,7 +2072,9 @@ class DiscoveryRuntime:
                     exc,
                 )
             await asyncio.sleep(
-                float(self._settings.weather_gov_timeseries_refresh_seconds)
+                float(
+                    self._settings.weather_gov_timeseries_priority_refresh_seconds
+                )
             )
 
     async def _refresh_twc_weather(
@@ -4074,6 +4135,9 @@ class DiscoveryRuntime:
             ),
             "paper_intl_timeseries_station_count": (
                 self._paper_intl_timeseries_station_count
+            ),
+            "paper_intl_timeseries_priority_station_count": (
+                self._paper_intl_timeseries_priority_station_count
             ),
             "paper_intl_timeseries_extrema_cache_count": len(
                 self._intl_timeseries_extrema_cache

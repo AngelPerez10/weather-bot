@@ -82,7 +82,19 @@ class Settings(BaseSettings):
     weather_gov_timeseries_enabled: bool = True
     weather_gov_timeseries_base_url: str = "https://api.synopticdata.com/v2"
     weather_gov_timeseries_token: str = "7c76618b66c74aee913bdbae4b448bdd"
-    weather_gov_timeseries_refresh_seconds: int = Field(default=120, ge=15, le=1800)
+    # Full sweep of every international timeseries station. Lowered from 120s:
+    # this is the contractual confirmation feed for non-US markets, and 120s of
+    # staleness sat in front of every safety wait, so an international entry that
+    # was otherwise sealed still waited up to two minutes for its own feed.
+    weather_gov_timeseries_refresh_seconds: int = Field(default=60, ge=15, le=1800)
+    # Priority sub-sweep: only the international stations currently in the hot
+    # set (an actionable book near its daily extreme) are re-read this often, so
+    # a live international market confirms on its contractual feed in ~15s
+    # instead of up to a full sweep. One Synoptic request per station and only a
+    # handful qualify at once, so the added traffic is minor.
+    weather_gov_timeseries_priority_refresh_seconds: int = Field(
+        default=15, ge=5, le=120
+    )
     weather_gov_timeseries_max_stations: int = Field(default=48, ge=1, le=200)
     # A spec cannot drop primary_source_unverified until the exact resolution
     # URL has been proven reachable. Discovery stays offline, so this health

@@ -662,6 +662,92 @@ def test_intl_timeseries_specs_selects_non_us_stations_only() -> None:
     assert stations == {"LEMD", "RJTT"}
 
 
+async def test_intl_timeseries_priority_pass_reads_only_hot_stations() -> None:
+    """A hot international book must confirm on its contractual feed without
+    waiting for the next full sweep, and the priority pass must not prune the
+    rest of the cache."""
+
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+
+    def _spec(market_id: str, station_id: str) -> ResolutionSpec:
+        return ResolutionSpec(
+            market_id=market_id,
+            station_id=station_id,
+            timezone="UTC",
+            local_date=now.date(),
+            resolution_source=(
+                f"https://www.weather.gov/wrh/timeseries?site={station_id.lower()}"
+            ),
+            original_rules="rules",
+            rules_hash="hash",
+        )
+
+    class _TimeseriesStub:
+        name = "weather_gov_wrh_timeseries"
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def daily_extrema(
+            self, *, station_id: str, timezone: str, local_date: date, hourly_only: bool
+        ) -> Any:
+            self.calls.append(station_id)
+            return type(
+                "Extrema",
+                (),
+                {
+                    "maximum_celsius": Decimal(30),
+                    "minimum_celsius": Decimal(20),
+                    "latest_observed_at": now,
+                    "fetched_at": now,
+                },
+            )()
+
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._weather_gov_timeseries = _TimeseriesStub()
+    runtime._paper_intl_timeseries_station_count = 0
+    runtime._paper_intl_timeseries_priority_station_count = 0
+    runtime._paper_intl_timeseries_refresh_error = "prior-sweep-error"
+    runtime._paper_intl_timeseries_last_refresh_at = None
+    stale = StationExtrema(
+        station_id="RJTT",
+        local_date=now.date(),
+        maximum_celsius=Decimal(25),
+        minimum_celsius=Decimal(18),
+        latest_received_at=now,
+        latest_observed_at=now,
+        latest_source="weather_gov_wrh_timeseries",
+    )
+    runtime._intl_timeseries_extrema_cache = {("RJTT", now.date()): stale}
+    runtime._read_model = type(
+        "ReadModelStub",
+        (),
+        {
+            "specs": {
+                "madrid": _spec("madrid", "LEMD"),
+                "tokyo": _spec("tokyo", "RJTT"),
+                "chicago": _spec("chicago", "KORD"),
+            }
+        },
+    )()
+    runtime._is_market_local_today = lambda spec, now: True
+    runtime._priority_observation_station_ids = lambda now: ["LEMD"]
+
+    priority = runtime._priority_intl_timeseries_stations(now)
+    assert priority == {"LEMD"}
+
+    await runtime._refresh_intl_timeseries(now, only_stations=priority)
+
+    # Only the hot station was fetched; the other cache entry was left intact
+    # (a priority pass never prunes) and the full-sweep health string was not
+    # overwritten.
+    assert runtime._weather_gov_timeseries.calls == ["LEMD"]
+    assert ("LEMD", now.date()) in runtime._intl_timeseries_extrema_cache
+    assert runtime._intl_timeseries_extrema_cache[("RJTT", now.date())] is stale
+    assert runtime._paper_intl_timeseries_refresh_error == "prior-sweep-error"
+
+
 async def test_synoptic_refresh_requests_only_us_stations() -> None:
     """The free tier serves US stations only; polling the international ones
     booked a per-station "failure" on every cycle and made the health metric
