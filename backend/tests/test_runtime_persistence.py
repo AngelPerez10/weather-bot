@@ -484,6 +484,69 @@ def _contractual_runtime(now: datetime) -> DiscoveryRuntime:
     return runtime
 
 
+def test_blind_stations_name_the_market_that_cannot_seal() -> None:
+    """A station with a live market but no contractual extrema must be named.
+
+    Cache sizes only report how many stations succeeded, so a station whose feed
+    failed is indistinguishable from one that simply has no market today. KMIA
+    sat in exactly that state for a whole day without /healthz naming it.
+    """
+
+    now = datetime(2026, 8, 25, 6, tzinfo=UTC)
+    covered = ResolutionSpec(
+        market_id="ord-noaa",
+        station_id="KORD",
+        timezone="UTC",
+        local_date=now.date(),
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=kord",
+        original_rules="rules",
+        rules_hash="hash",
+    )
+    # Hourly-only and no NWS rows: _contractual_extrema withholds rather than
+    # falling back to the unfiltered METAR cache, so this station is blind.
+    blind = ResolutionSpec(
+        market_id="mia-noaa",
+        station_id="KMIA",
+        timezone="UTC",
+        local_date=now.date(),
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=kmia",
+        original_rules="rules",
+        rules_hash="hash",
+        hourly_data_only=True,
+    )
+    # Yesterday's market must not count: it is not live today.
+    stale = ResolutionSpec(
+        market_id="sea-noaa",
+        station_id="KSEA",
+        timezone="UTC",
+        local_date=now.date() - timedelta(days=1),
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=ksea",
+        original_rules="rules",
+        rules_hash="hash",
+        hourly_data_only=True,
+    )
+
+    runtime = _contractual_runtime(now)
+    runtime._read_model = type(
+        "ReadModelStub",
+        (),
+        {"specs": {spec.market_id: spec for spec in (covered, blind, stale)}},
+    )()
+    runtime._nws_extrema_cache = {
+        ("KORD", now.date()): StationExtrema(
+            station_id="KORD",
+            local_date=now.date(),
+            maximum_celsius=Decimal(33),
+            minimum_celsius=Decimal(21),
+            latest_received_at=now,
+            latest_observed_at=now,
+            latest_source="noaa_nws",
+        )
+    }
+
+    assert runtime._stations_without_contractual_extrema(now) == ["KMIA"]
+
+
 def test_noaa_timeseries_market_uses_noaa_as_its_contractual_source() -> None:
     now = datetime(2026, 8, 25, 6, tzinfo=UTC)
     spec = ResolutionSpec(

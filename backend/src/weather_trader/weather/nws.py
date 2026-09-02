@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
@@ -15,6 +16,11 @@ class NationalWeatherServiceProvider:
     """Official NWS observation adapter for US stations; secondary unless rules name NWS."""
 
     name = "noaa_nws"
+    # api.weather.gov answers a burst of per-station day queries with occasional
+    # 5xx and 429s. Without a retry one transient answer left the station with no
+    # contractual extrema until the next poll, and for an hourly-only market that
+    # is the difference between being able to seal and not.
+    _max_attempts = 3
 
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
         self._client = client or httpx.AsyncClient(
@@ -42,10 +48,19 @@ class NationalWeatherServiceProvider:
         payload = await self._get(
             f"/stations/{station_id.upper()}/observations", {"start": start, "end": end}
         )
-        return [
-            self._observation(feature, station_id)
-            for feature in payload.get("features", [])
-        ]
+        observations: list[Observation] = []
+        for feature in payload.get("features", []):
+            try:
+                observations.append(self._observation(feature, station_id))
+            except WeatherProviderError:
+                # One unusable row must not discard the day. ASOS publishes
+                # rows whose temperature fails QC during severe weather -- the
+                # KMIA 2026-09-01T22:44Z +TSRA special was one of them -- and
+                # raising here threw away the other 280 valid readings, so the
+                # station held no contractual extrema for the rest of the day
+                # and its markets could never seal. Drop the row, keep the day.
+                continue
+        return observations
 
     async def station_metadata(self, station_id: str) -> StationMetadata:
         payload = await self._get(f"/stations/{station_id.upper()}")
@@ -71,17 +86,32 @@ class NationalWeatherServiceProvider:
     async def _get(
         self, path: str, params: dict[str, str] | None = None
     ) -> dict[str, Any]:
-        response = await self._client.get(path, params=params)
-        try:
-            response.raise_for_status()
-        except httpx.HTTPStatusError as error:
-            raise WeatherProviderError(
-                f"NWS request failed: {error.response.status_code}"
-            ) from error
-        payload: Any = response.json()
-        if not isinstance(payload, dict):
-            raise WeatherProviderError("NWS returned an unexpected payload")
-        return payload
+        last_error: Exception | None = None
+        for attempt in range(self._max_attempts):
+            try:
+                response = await self._client.get(path, params=params)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                # A 404 or a malformed range will answer the same way next time;
+                # only throttling and server faults are worth another attempt.
+                if status != 429 and status < 500:
+                    raise WeatherProviderError(
+                        f"NWS request failed: {status}"
+                    ) from error
+                last_error = error
+            except httpx.RequestError as error:
+                last_error = error
+            else:
+                payload: Any = response.json()
+                if not isinstance(payload, dict):
+                    raise WeatherProviderError("NWS returned an unexpected payload")
+                return payload
+            if attempt + 1 < self._max_attempts:
+                await asyncio.sleep(0.5 * (2**attempt))
+        raise WeatherProviderError(
+            f"NWS request failed after {self._max_attempts} attempts"
+        ) from last_error
 
     def _observation(self, payload: dict[str, Any], station_id: str) -> Observation:
         properties = payload.get("properties", {})

@@ -2685,6 +2685,34 @@ class DiscoveryRuntime:
             None,
         )
 
+    def _stations_without_contractual_extrema(self, now: datetime) -> list[str]:
+        """Stations with a market live today that still resolve to no extrema.
+
+        Such a station can never seal monotonically, so all of its markets are
+        ranked and refused for missing confirmation on every cycle. The per-feed
+        counters hide this: a station whose fetch raised looks exactly like one
+        that has no market today, and a cache size only says how many succeeded,
+        never which ones did not. KMIA spent 2026-09-01 in this state behind a
+        single QC-rejected row and nothing in /healthz named it.
+        """
+
+        secondary_by_station: dict[tuple[str, date], tuple[StationExtrema, ...]] = {}
+        blind: set[str] = set()
+        for spec in self._read_model.specs.values():
+            station_id = (spec.station_id or "").upper()
+            if not station_id or spec.local_date is None:
+                continue
+            if not self._is_market_local_today(spec, now):
+                continue
+            key = (station_id, spec.local_date)
+            if key not in secondary_by_station:
+                secondary_by_station[key] = self._secondary_extrema_by_source(
+                    station_id, spec.timezone or "UTC", spec.local_date
+                )
+            if self._contractual_extrema(spec, secondary_by_station[key]) is None:
+                blind.add(station_id)
+        return sorted(blind)
+
     def _extrema_from_observations(
         self,
         observations: Sequence[Observation],
@@ -3796,6 +3824,7 @@ class DiscoveryRuntime:
             max(0.0, (observation.received_at - observation.observed_at).total_seconds())
             for observation in self._twc_weather_cache.values()
         ]
+        blind_stations = self._stations_without_contractual_extrema(datetime.now(UTC))
         return {
             "status": state,
             "last_success_at": (self.last_success_at.isoformat() if self.last_success_at else None),
@@ -4121,6 +4150,8 @@ class DiscoveryRuntime:
             ),
             "paper_verified_source_count": self._paper_verified_source_count,
             "paper_unverified_source_count": self._paper_unverified_source_count,
+            "paper_blind_station_ids": ",".join(blind_stations),
+            "paper_blind_station_count": len(blind_stations),
             "paper_nws_enabled": int(self._nws_weather is not None),
             "paper_nws_station_count": self._paper_nws_station_count,
             "paper_nws_extrema_cache_count": len(self._nws_extrema_cache),
