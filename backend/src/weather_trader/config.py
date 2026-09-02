@@ -183,7 +183,12 @@ class Settings(BaseSettings):
     # The local aggregate checkpoint keeps the portfolio recoverable while a
     # hosted database is suspended, and the bounded queue prevents an OOM.
     paper_checkpoint_path: str = "/var/lib/weather-trader/paper-state.json"
-    paper_persistence_queue_max_batches: int = Field(default=16, ge=1, le=256)
+    # 16 slots overflowed against a ~1.5s hosted-database round trip: bursts of
+    # book updates filled the queue faster than it drained and the oldest
+    # batches were dropped, leaving gaps in the signal audit trail the
+    # diagnostics read. Batches are small and the drain now empties the whole
+    # queue per write, so the deeper buffer costs little and drops nothing.
+    paper_persistence_queue_max_batches: int = Field(default=64, ge=1, le=256)
     # PostgreSQL is an audit sink. Briefly coalescing latest-state updates
     # avoids one network round trip for every order-book micro-update.
     paper_persistence_coalesce_ms: int = Field(default=500, ge=0, le=5000)

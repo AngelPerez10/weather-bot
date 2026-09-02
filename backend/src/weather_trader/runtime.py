@@ -3053,7 +3053,15 @@ class DiscoveryRuntime:
             batches = [await self._paper_persistence_queue.get()]
             if self._settings.paper_persistence_coalesce_ms > 0:
                 await asyncio.sleep(self._settings.paper_persistence_coalesce_ms / 1000)
-            while len(batches) < 32:
+            # Drain everything waiting, not an arbitrary slice of it. The merge
+            # below keys records by id, so a longer drain collapses repeated
+            # updates of the same signal or position into one row instead of
+            # writing them across several round trips -- and a round trip to
+            # the hosted audit database costs ~1.5s, long enough that a 32-batch
+            # cap left the rest of a burst queued until the queue overflowed
+            # and _enqueue_persistence dropped the oldest batches outright.
+            # The queue is bounded, so this drain is bounded with it.
+            while len(batches) < self._settings.paper_persistence_queue_max_batches:
                 try:
                     batches.append(self._paper_persistence_queue.get_nowait())
                 except asyncio.QueueEmpty:

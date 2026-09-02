@@ -98,6 +98,48 @@ async def test_persistence_worker_merges_queued_batches_and_keeps_latest_state()
     assert runtime._paper_last_persistence_ms is not None
 
 
+async def test_persistence_worker_drains_a_backlog_larger_than_the_old_cap() -> None:
+    """A burst deeper than the former 32-batch slice must still land in one write.
+
+    Each round trip to the hosted audit database costs over a second, so a
+    drain that stopped at 32 left the rest of a burst queued behind it long
+    enough for _enqueue_persistence to overflow and drop the oldest batches.
+    """
+
+    backlog = 40
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper", paper_persistence_coalesce_ms=0)
+    runtime._paper_persistence_queue = asyncio.Queue()
+    repository = _RepositoryStub()
+    runtime._paper_repository = repository
+    runtime._paper_persistence_error = None
+    runtime._paper_last_persisted_at = None
+    runtime._paper_last_persistence_ms = None
+    runtime._paper_last_persisted_signals = 0
+    for index in range(backlog):
+        runtime._paper_persistence_queue.put_nowait(
+            _PaperPersistenceBatch(
+                state={"cash": str(index)},
+                signals=({"id": f"signal-{index}", "payload": {"allowed": False}},),
+                orders=(),
+                positions=(),
+                fills=(),
+            )
+        )
+
+    worker = asyncio.create_task(runtime._run_paper_persistence())
+    await asyncio.wait_for(runtime._paper_persistence_queue.join(), timeout=1)
+    worker.cancel()
+    try:
+        await worker
+    except asyncio.CancelledError:
+        pass
+
+    assert len(repository.calls) == 1
+    assert len(repository.calls[0]["signals"]) == backlog
+    assert repository.calls[0]["state"] == {"cash": str(backlog - 1)}
+
+
 def test_market_day_is_evaluated_in_each_city_timezone() -> None:
     now = datetime(2026, 8, 16, 2, 31, tzinfo=UTC)
     taipei = ResolutionSpec(
