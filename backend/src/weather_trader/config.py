@@ -249,26 +249,22 @@ class Settings(BaseSettings):
     # Shadow-live validates live-shaped order intents against current public
     # books while the execution router remains physically unable to transmit.
     paper_shadow_live_enabled: bool = True
-    # Paper (simulation) capital. Sized so a clean entry can win a meaningful
-    # ticket instead of ~$1 -- this only scales the simulation's dollar figures,
-    # every win-probability gate is unchanged. Per-ticket size still grows from
-    # locked-in profit on top of the floor below.
-    paper_bankroll: Decimal = Field(default=Decimal(1500), gt=0)
-    # Paper capital starts with this available to deploy and grows with every
+    paper_bankroll: Decimal = Field(default=Decimal(300), gt=0)
+    # Paper capital starts with $150 available to deploy and grows with every
     # realized profit. The reserve remains as a backwards-compatible state
     # field, but is disabled by default and in the VPS deployment.
-    paper_deploy_limit: Decimal = Field(default=Decimal(750), gt=0)
+    paper_deploy_limit: Decimal = Field(default=Decimal(150), gt=0)
     paper_reserve: Decimal = Field(default=Decimal(0), ge=0)
     paper_profit_deploy_share: Decimal = Field(default=Decimal("1.00"), ge=0, le=1)
     paper_profit_reserve_share: Decimal = Field(default=Decimal("0.00"), ge=0, le=1)
     paper_profit_order_share: Decimal = Field(default=Decimal("0.10"), ge=0, le=1)
-    paper_max_order_notional: Decimal = Field(default=Decimal(50), gt=0)
+    paper_max_order_notional: Decimal = Field(default=Decimal(12), gt=0)
     paper_min_order_notional: Decimal = Field(default=Decimal(10), gt=0)
     # Different temperature strikes in the same city are separate contracts;
     # this remains a per-city concentration guard, independent of the global
     # simultaneous-position setting.
-    paper_max_city_notional: Decimal = Field(default=Decimal(200), gt=0)
-    paper_max_city_date_notional: Decimal = Field(default=Decimal(200), gt=0)
+    paper_max_city_notional: Decimal = Field(default=Decimal(60), gt=0)
+    paper_max_city_date_notional: Decimal = Field(default=Decimal(60), gt=0)
     # Zero means unlimited simultaneous paper markets. Capital, order size,
     # edge, book quality, liquidity and correlated exposure remain in force.
     paper_max_open_markets: int = Field(default=0, ge=0, le=1000)
@@ -317,7 +313,7 @@ class Settings(BaseSettings):
         default=Decimal("0.02"), ge=0, le=1
     )
     paper_hold_to_resolution_max_order_notional: Decimal = Field(
-        default=Decimal("50"), gt=0
+        default=Decimal("25"), gt=0
     )
     # A unanimous, fresh multi-model ensemble may cross an economically valid
     # visible ask and then rest the full exit at 99c. This does not
