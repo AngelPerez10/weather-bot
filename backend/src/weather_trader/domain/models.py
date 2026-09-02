@@ -85,6 +85,13 @@ class ResolutionSpec(BaseModel):
     # degree above/below the official hourly report -- so treating them as the
     # day's extreme claims a certainty the contract never offered.
     hourly_data_only: bool = False
+    # Set when the same rules text demands BOTH an official daily report and the
+    # "Show Hourly Data" view -- two clauses that pick different rows and can
+    # settle opposite sides of a rounding boundary. The engine then refuses to
+    # let a non-contractual feed seal the market and widens the monotonic
+    # clearance it needs, rather than trusting a p=0.999 label the rules do not
+    # actually support.
+    resolution_basis_conflict: bool = False
     confidence: Decimal = Field(default=Decimal(0), ge=0, le=1)
     ambiguities: tuple[str, ...] = ()
     trade_allowed: bool = False

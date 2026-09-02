@@ -37,9 +37,9 @@ export function PnlStrip({ account }: { account: PaperAccount | null }) {
 
   const pnlTone =
     account && net > 0
-      ? "text-edge dark:text-edge-dark"
+      ? "text-edge dark:text-edge-dark drop-shadow-[0_0_18px_rgba(31,138,90,0.35)] dark:drop-shadow-[0_0_18px_rgba(74,214,154,0.3)]"
       : account && net < 0
-        ? "text-warm dark:text-warm-dark"
+        ? "text-warm dark:text-warm-dark drop-shadow-[0_0_18px_rgba(214,106,46,0.3)] dark:drop-shadow-[0_0_18px_rgba(240,160,106,0.28)]"
         : "";
 
   const PnlIcon: LucideIcon = account && net < 0 ? TrendingDown : TrendingUp;
@@ -106,7 +106,8 @@ export function PnlStrip({ account }: { account: PaperAccount | null }) {
       {cells.map((c, i) => (
         <div
           key={c.label}
-          className={`min-w-0 px-4 py-4 sm:px-5 sm:py-5 ${
+          style={{ animationDelay: `${120 + i * 70}ms` }}
+          className={`min-w-0 px-4 py-4 motion-safe:animate-rise sm:px-5 sm:py-5 ${
             i % 2 === 0
               ? "min-[390px]:border-r min-[390px]:border-ink/8 min-[390px]:dark:border-white/8"
               : ""

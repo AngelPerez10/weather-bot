@@ -130,7 +130,7 @@ export function WeatherMarketsPanel({
 
   return (
     <section
-      className="station-panel flex min-w-0 flex-col motion-safe:animate-rise"
+      className="station-panel flex h-[min(34rem,70dvh)] min-w-0 flex-col overflow-hidden motion-safe:animate-rise sm:h-[min(40rem,70vh)]"
       style={{ animationDelay: "160ms" }}
       aria-labelledby="watched-bets-title"
     >
@@ -157,7 +157,7 @@ export function WeatherMarketsPanel({
           </div>
 
           <div
-            className="flex shrink-0 border-2 border-ink/15 dark:border-white/15"
+            className="flex shrink-0 rounded-full border border-ink/12 p-0.5 dark:border-white/12"
             role="group"
             aria-label="Filtrar por tipo de contrato"
           >
@@ -169,9 +169,9 @@ export function WeatherMarketsPanel({
                   type="button"
                   onClick={() => setLane(item.id)}
                   aria-pressed={on}
-                  className={`chip cursor-pointer border-0 px-3 py-2 transition-colors ${
+                  className={`chip cursor-pointer border-0 px-3 py-1.5 transition-all duration-200 active:scale-95 ${
                     on
-                      ? "bg-edge text-frost dark:bg-edge-dark dark:text-frost-dark"
+                      ? "bg-edge text-frost shadow-[0_2px_10px_-2px_rgba(31,138,90,0.5)] dark:bg-edge-dark dark:text-frost-dark dark:shadow-[0_2px_10px_-2px_rgba(74,214,154,0.4)]"
                       : "bg-transparent text-muted hover:bg-cold/12 dark:text-muted-inv dark:hover:bg-cold-dark/12"
                   }`}
                 >
@@ -182,27 +182,28 @@ export function WeatherMarketsPanel({
           </div>
         </div>
 
-        <label className="mt-3 flex min-w-0 items-center gap-2 border-2 border-ink/12 bg-white/50 px-3 py-2.5 dark:border-white/12 dark:bg-white/[0.04]">
+        <label className="mt-3 flex min-w-0 items-center gap-2 rounded-xl border border-ink/10 bg-white/50 px-3 py-2.5 transition-all duration-200 focus-within:border-cold/40 focus-within:shadow-[0_0_0_3px_rgba(47,111,159,0.12)] dark:border-white/10 dark:bg-white/[0.04] dark:focus-within:border-cold-dark/40 dark:focus-within:shadow-[0_0_0_3px_rgba(109,179,232,0.14)]">
           <Search size={15} className="icon-muted shrink-0" aria-hidden />
           <span className="sr-only">Buscar mercado</span>
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Ciudad, estación o pregunta"
-            className="min-w-0 flex-1 border-0 bg-transparent text-base outline-none placeholder:text-muted/70 dark:placeholder:text-muted-inv/70"
+            className="min-w-0 flex-1 border-0 bg-transparent text-sm outline-none placeholder:text-muted/70 dark:placeholder:text-muted-inv/70"
           />
         </label>
       </div>
 
-      {visible.length === 0 ? (
-        <p className="plain m-0 px-5 py-12 text-center">
-          {markets.length === 0
-            ? `No hay mercados de temperatura para ${targetDate}.`
-            : "Ningún mercado coincide con ese filtro."}
-        </p>
-      ) : (
-        <ul className="m-0 max-h-[30rem] list-none overflow-auto p-0">
-          {visible.map((market) => {
+      <div className="min-h-0 flex-1 overflow-auto">
+        {visible.length === 0 ? (
+          <p className="plain m-0 px-5 py-12 text-center">
+            {markets.length === 0
+              ? `No hay mercados de temperatura para ${targetDate}.`
+              : "Ningún mercado coincide con ese filtro."}
+          </p>
+        ) : (
+          <ul className="m-0 list-none p-0">
+            {visible.map((market) => {
             const spec = market.resolution_spec;
             const signal = signalByMarket.get(market.market_id);
             const verdict = verdictOf(signal);
@@ -257,18 +258,19 @@ export function WeatherMarketsPanel({
                 </div>
 
                 <span
-                  className={`chip inline-flex items-center justify-center border-2 px-2 py-1 text-center ${chipClass}`}
+                  className={`chip inline-flex items-center justify-center border px-2.5 py-1 text-center ${chipClass}`}
                 >
                   {verdict.label}
                 </span>
               </li>
             );
           })}
-        </ul>
-      )}
+          </ul>
+        )}
+      </div>
 
       {filtered.length > visible.length ? (
-        <p className="meta m-0 border-t border-ink/8 px-5 py-3 text-center dark:border-white/8">
+        <p className="meta m-0 shrink-0 border-t border-ink/8 px-5 py-3 text-center dark:border-white/8">
           Mostrando 80 de {filtered.length.toLocaleString("es-MX")} mercados.
         </p>
       ) : null}

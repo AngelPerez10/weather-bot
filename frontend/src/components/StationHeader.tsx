@@ -79,18 +79,15 @@ export function StationHeader({
   const StatusIcon = offline ? WifiOff : Activity;
 
   return (
-    <header className="relative z-10 min-w-0 border-b border-ink/15 pb-5 motion-safe:animate-rise sm:pb-6 dark:border-white/12">
+    <header className="relative z-10 min-w-0 border-b border-ink/8 pb-5 motion-safe:animate-rise sm:pb-6 dark:border-white/8">
       <div className="flex min-w-0 flex-col gap-5 sm:gap-6 lg:flex-row lg:items-end lg:justify-between lg:gap-10">
         <div className="min-w-0">
           <p className="label-mono mb-2 flex min-w-0 flex-wrap items-center gap-2 icon-accent">
             <CloudSun size={14} strokeWidth={1.5} className="shrink-0" aria-hidden />
             <span className="min-w-0">Mercados de temperatura · paper/shadow</span>
           </p>
-          <h1
-            className="font-display text-[clamp(1.4rem,6vw,2.75rem)] text-edge dark:text-edge-dark"
-            style={{ textShadow: "4px 4px 0 rgba(0,0,0,0.28)" }}
-          >
-            WEATHER
+          <h1 className="text-gradient-edge font-display text-[clamp(1.6rem,6vw,2.75rem)] tracking-tight">
+            Weather
           </h1>
           <p className="plain mt-3 m-0 max-w-xl text-pretty">
             Simulación auditable con clima y libro reales, órdenes maker, banca y P&amp;L.
@@ -110,11 +107,7 @@ export function StationHeader({
           <MetaItem icon={StatusIcon} label="Estado">
             <p className="m-0 flex items-center gap-2 text-base font-semibold">
               <span
-                className={`inline-block h-2 w-2 rounded-full ${
-                  live
-                    ? "bg-edge motion-safe:animate-live dark:bg-edge-dark"
-                    : "bg-warm dark:bg-warm-dark"
-                }`}
+                className={live ? "live-dot" : "inline-block h-2 w-2 rounded-full bg-warm dark:bg-warm-dark"}
                 aria-hidden
               />
               {statusTitle}
@@ -137,24 +130,16 @@ export function StationHeader({
             <button
               type="button"
               onClick={onToggleTheme}
-              className="group flex w-full cursor-pointer items-start gap-2.5 rounded-lg border-0 bg-transparent p-0 text-left transition motion-safe:hover:opacity-80"
+              className="group flex w-full cursor-pointer items-start gap-2.5 rounded-lg border-0 bg-transparent p-0 text-left transition active:scale-95 motion-safe:hover:opacity-80"
               aria-label={theme === "dark" ? "Cambiar a modo día" : "Cambiar a modo noche"}
             >
-              {theme === "dark" ? (
-                <Moon
-                  size={16}
-                  strokeWidth={1.5}
-                  className="icon-accent mt-0.5 shrink-0"
-                  aria-hidden
-                />
-              ) : (
-                <Sun
-                  size={16}
-                  strokeWidth={1.5}
-                  className="icon-accent mt-0.5 shrink-0"
-                  aria-hidden
-                />
-              )}
+              <span key={theme} className="icon-accent mt-0.5 inline-flex shrink-0 motion-safe:animate-icon-pop">
+                {theme === "dark" ? (
+                  <Moon size={16} strokeWidth={1.5} aria-hidden />
+                ) : (
+                  <Sun size={16} strokeWidth={1.5} aria-hidden />
+                )}
+              </span>
               <div>
                 <p className="label-mono m-0">Cielo</p>
                 <p className="m-0 mt-1 text-base font-semibold underline-offset-4 group-hover:underline">

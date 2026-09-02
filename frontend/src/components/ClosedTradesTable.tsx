@@ -51,7 +51,7 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
             </tr>
           </thead>
           <tbody>
-            {recent.map((trade) => {
+            {recent.map((trade, i) => {
               const pnl = Number(trade.pnl);
               const win = pnl >= 0;
               const shares = Number(trade.shares);
@@ -60,11 +60,15 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
               return (
                 <tr
                   key={trade.trade_id}
-                  className="station-row border-b border-ink/6 dark:border-white/6"
+                  style={{
+                    animationDelay: `${320 + i * 45}ms`,
+                    boxShadow: `inset 3px 0 0 0 ${win ? "var(--color-edge)" : "var(--color-warm)"}`,
+                  }}
+                  className="station-row motion-safe:animate-rise border-b border-ink/6 dark:border-white/6"
                 >
                   <td
                     className={`px-4 py-3 font-semibold sm:px-5 ${
-                      win ? "text-edge dark:text-edge-dark" : "text-[#f0a06a]"
+                      win ? "text-edge dark:text-edge-dark" : "text-warm dark:text-warm-dark"
                     }`}
                   >
                     {win ? "Ganada" : "Perdida"}
@@ -77,7 +81,7 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
                   <td className="px-4 py-3 tabular-nums">{formatCents(entry)}</td>
                   <td
                     className={`px-4 py-3 font-semibold tabular-nums ${
-                      win ? "text-edge dark:text-edge-dark" : "text-[#f0a06a]"
+                      win ? "text-edge dark:text-edge-dark" : "text-warm dark:text-warm-dark"
                     }`}
                   >
                     {win ? "+" : ""}${pnl.toFixed(2)}

@@ -4,13 +4,14 @@ import { PerformanceCalendar } from "@/components/PerformanceCalendar";
 import { PnlChart } from "@/components/PnlChart";
 import { PnlStrip } from "@/components/PnlStrip";
 import { PositionsPanel } from "@/components/PositionsPanel";
+import { SectionHeading } from "@/components/SectionHeading";
 import { SkyBackdrop } from "@/components/SkyBackdrop";
 import { StationHeader } from "@/components/StationHeader";
 import { WeatherMarketsPanel } from "@/components/WeatherMarketsPanel";
 import { useBotState } from "@/hooks/useBotState";
 import { useTheme } from "@/hooks/useTheme";
 import { buildPnlFromTrades } from "@/lib/pnlHistory";
-import { CloudSun, RefreshCw } from "lucide-react";
+import { CloudSun, History, RefreshCw, Signal, SlidersHorizontal } from "lucide-react";
 import { useMemo } from "react";
 
 export default function App() {
@@ -31,7 +32,7 @@ export default function App() {
 
         {bot.error && (
           <div
-            className="motion-safe:animate-rise mt-4 border-2 border-warm/40 bg-warm/10 px-3 py-3 text-sm sm:px-4 dark:border-warm-dark/50 dark:bg-warm-dark/15"
+            className="motion-safe:animate-rise mt-4 rounded-xl border border-warm/30 bg-warm/10 px-4 py-3 text-sm backdrop-blur-sm dark:border-warm-dark/35 dark:bg-warm-dark/12"
             role="alert"
           >
             <strong className="font-semibold">No hay conexión con Weather Trader.</strong>{" "}
@@ -39,19 +40,30 @@ export default function App() {
           </div>
         )}
 
-        <BotControls
-          health={bot.health}
-          offline={Boolean(bot.error)}
-          loading={bot.refreshing}
-          updatedAt={bot.updatedAt}
-          onRefresh={() => void bot.refresh()}
-        />
+        {/* 1 — Control del bot: estado del servicio y el dinero que gobierna. */}
+        <section className="mt-6 sm:mt-8" aria-labelledby="section-control">
+          <SectionHeading
+            id="section-control"
+            icon={SlidersHorizontal}
+            step="01"
+            title="Control del bot"
+          />
+          <div className="space-y-3 sm:space-y-5">
+            <BotControls
+              health={bot.health}
+              offline={Boolean(bot.error)}
+              loading={bot.refreshing}
+              updatedAt={bot.updatedAt}
+              onRefresh={() => void bot.refresh()}
+            />
+            <PnlStrip account={bot.account} />
+          </div>
+        </section>
 
-        <div className="mt-4 space-y-3 sm:mt-6 sm:space-y-5">
-          <PnlStrip account={bot.account} />
-          {/* Markets and open bets read together: what the desk is watching
-              beside what it actually holds. */}
-          <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:items-start">
+        {/* 2 — Mercados en vivo: lo que el desk vigila junto a lo que ya sostiene. */}
+        <section className="mt-8 sm:mt-10" aria-labelledby="section-markets">
+          <SectionHeading id="section-markets" icon={Signal} step="02" title="Mercados en vivo" />
+          <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:items-stretch">
             <WeatherMarketsPanel
               markets={bot.markets}
               signals={bot.signals}
@@ -59,19 +71,26 @@ export default function App() {
             />
             <PositionsPanel positions={bot.positions} account={bot.account} />
           </div>
-          <ClosedTradesTable trades={bot.trades} />
-          <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.35fr)] lg:items-stretch lg:min-h-[24rem]">
-            <PerformanceCalendar history={pnl.daily} />
-            <PnlChart
-              history={pnl.daily}
-              curve={pnl.curve}
-              dayTimes={pnl.at}
-              lastTs={pnl.lastTs}
-              wins={bot.account?.wins ?? 0}
-              losses={bot.account?.losses ?? 0}
-            />
+        </section>
+
+        {/* 3 — Historial: cierres, calendario y curva de banca. */}
+        <section className="mt-8 sm:mt-10" aria-labelledby="section-history">
+          <SectionHeading id="section-history" icon={History} step="03" title="Historial" />
+          <div className="space-y-3 sm:space-y-5">
+            <ClosedTradesTable trades={bot.trades} />
+            <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.35fr)] lg:items-stretch lg:min-h-[24rem]">
+              <PerformanceCalendar history={pnl.daily} />
+              <PnlChart
+                history={pnl.daily}
+                curve={pnl.curve}
+                dayTimes={pnl.at}
+                lastTs={pnl.lastTs}
+                wins={bot.account?.wins ?? 0}
+                losses={bot.account?.losses ?? 0}
+              />
+            </div>
           </div>
-        </div>
+        </section>
 
         <footer className="mt-6 flex min-w-0 flex-col gap-2 border-t-2 border-ink/12 pt-4 text-[0.95rem] uppercase tracking-[0.08em] text-muted sm:mt-8 sm:flex-row sm:flex-wrap sm:justify-between dark:border-white/10 dark:text-muted-inv">
           <span className="inline-flex min-w-0 items-start gap-1.5">

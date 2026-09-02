@@ -3,10 +3,13 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  /* Pixel CRT: Press Start for brand, VT323 for tape */
-  --font-mono: "VT323", "Courier New", monospace;
-  --font-display: "Press Start 2P", "VT323", monospace;
-  --font-sans: "VT323", "Courier New", monospace;
+  /* Modern desk: Calistoga (warm serif display) for brand/headings — a real
+     departure from the grotesque-sans headline everyone ships — Hanken
+     Grotesk for body copy, Fira Code for tabular figures (built for dense
+     dashboards, per the fintech/analytics pairing this desk actually is). */
+  --font-mono: "Fira Code", "SFMono-Regular", Menlo, monospace;
+  --font-display: "Calistoga", "Hanken Grotesk", serif;
+  --font-sans: "Hanken Grotesk", "Helvetica Neue", Arial, sans-serif;
 
   /* Day / night sky (meteorological station) — fonts unchanged */
   --color-sky-day-top: #cfe6f7;
@@ -33,15 +36,14 @@
 
   --animate-twinkle: twinkle 2.8s ease-in-out infinite;
   --animate-drift: drift 28s linear infinite;
-  --animate-rise: rise 0.55s steps(6, end) both;
-  --animate-live: live-pulse 1.8s steps(2, end) infinite;
+  --animate-rise: rise 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-live: live-pulse 1.8s ease-in-out infinite;
   --animate-aurora: aurora 12s ease-in-out infinite;
   --animate-float: float-y 6s ease-in-out infinite;
-  --animate-scan: crt-scan 7s linear infinite;
-  --animate-flicker: crt-flicker 5s steps(1, end) infinite;
-  --animate-goal-burst: goal-burst 1.15s steps(8, end) forwards;
-  --animate-draw: spark-draw 1.9s steps(30, end) 0.4s both;
-  --animate-barup: bar-up 0.6s steps(5, end) both;
+  --animate-goal-burst: goal-burst 1.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  --animate-draw: spark-draw 1.4s cubic-bezier(0.16, 1, 0.3, 1) 0.2s both;
+  --animate-barup: bar-up 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-icon-pop: icon-pop 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
 
   @keyframes twinkle {
     0%,
@@ -107,26 +109,26 @@
     }
   }
 
-  @keyframes crt-scan {
+  @keyframes icon-pop {
     from {
-      transform: translateY(-35%);
+      opacity: 0;
+      transform: scale(0.4) rotate(-45deg);
     }
     to {
-      transform: translateY(135%);
+      opacity: 1;
+      transform: scale(1) rotate(0deg);
     }
   }
 
-  @keyframes crt-flicker {
-    0%,
-    94%,
+  @keyframes live-ping {
+    0% {
+      transform: scale(0.6);
+      opacity: 0.55;
+    }
+    75%,
     100% {
-      opacity: 1;
-    }
-    95% {
-      opacity: 0.94;
-    }
-    97% {
-      opacity: 1;
+      transform: scale(2.2);
+      opacity: 0;
     }
   }
 
@@ -178,9 +180,10 @@
     min-height: 100dvh;
     min-width: 0;
     overflow-x: hidden;
-    font-family: var(--font-mono);
-    font-size: clamp(1.1rem, 1.02rem + 0.45vw, 1.3rem);
-    line-height: 1.4;
+    font-family: var(--font-sans);
+    font-size: clamp(1rem, 0.97rem + 0.15vw, 1.0625rem);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
     color: var(--color-ink);
     background-color: var(--color-sky-day-mid);
     background-image: linear-gradient(
@@ -225,53 +228,86 @@
   .font-display {
     font-family: var(--font-display);
     font-weight: 400;
-    letter-spacing: 0.04em;
-    line-height: 1.45;
+    letter-spacing: -0.005em;
+    line-height: 1.15;
     word-break: break-word;
   }
   .font-tape {
     font-family: var(--font-mono);
-    font-weight: 400;
-    letter-spacing: 0.02em;
-    line-height: 1;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    line-height: 1.15;
+    font-variant-numeric: tabular-nums;
   }
+  /* Frosted glass card: sits over the sky, readable in both themes, soft elevation. */
   .station-panel {
-    @apply min-w-0 max-w-full overflow-hidden rounded-none border-2 border-ink/20 bg-frost/90 shadow-[3px_3px_0_rgba(20,50,74,0.18)] dark:border-white/12 dark:bg-frost-dark/92 dark:shadow-[3px_3px_0_rgba(0,0,0,0.65)];
+    @apply relative min-w-0 max-w-full overflow-hidden rounded-2xl border border-ink/10 bg-frost/80 shadow-[0_1px_2px_rgba(20,50,74,0.06),0_10px_28px_-12px_rgba(20,50,74,0.22)] backdrop-blur-xl dark:border-white/10 dark:bg-frost-dark/70 dark:shadow-[0_1px_2px_rgba(0,0,0,0.3),0_16px_32px_-14px_rgba(0,0,0,0.55)];
     transition:
-      transform 140ms steps(3, end),
-      box-shadow 140ms steps(3, end);
+      transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
+      box-shadow 220ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 220ms ease;
   }
-  /* Panels lift on hover in the same hard-shadow language as the borders. */
+  /* A hairline gradient accent that blooms in on hover — the "alive" cue every card shares. */
+  .station-panel::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 2px;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      var(--color-cold) 20%,
+      var(--color-edge) 50%,
+      var(--color-warm) 80%,
+      transparent
+    );
+    opacity: 0;
+    transform: scaleX(0.6);
+    transform-origin: center;
+    transition:
+      opacity 320ms ease,
+      transform 320ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  html.dark .station-panel::before {
+    background: linear-gradient(
+      90deg,
+      transparent,
+      var(--color-cold-dark) 20%,
+      var(--color-edge-dark) 50%,
+      var(--color-warm-dark) 80%,
+      transparent
+    );
+  }
+  @media (hover: hover) {
+    .station-panel:hover::before {
+      opacity: 0.9;
+      transform: scaleX(1);
+    }
+  }
+  /* Panels lift softly on hover instead of the old hard pixel offset. */
   @media (hover: hover) {
     .station-panel:hover {
-      transform: translate(-2px, -2px);
-      box-shadow: 6px 6px 0 rgba(20, 50, 74, 0.22);
+      transform: translateY(-3px) scale(1.004);
+      box-shadow:
+        0 1px 2px rgba(20, 50, 74, 0.08),
+        0 20px 40px -16px rgba(20, 50, 74, 0.3);
+      border-color: rgba(20, 50, 74, 0.16);
     }
     html.dark .station-panel:hover {
-      box-shadow: 6px 6px 0 rgba(0, 0, 0, 0.55);
+      box-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.35),
+        0 24px 44px -16px rgba(0, 0, 0, 0.65);
+      border-color: rgba(255, 255, 255, 0.18);
     }
   }
   /* Rows highlight in the cold accent rather than a flat grey. */
   .station-row {
-    transition: background-color 120ms steps(2, end);
+    transition: background-color 160ms ease;
   }
   @media (hover: hover) {
     .station-row:hover {
-      @apply bg-cold/10 dark:bg-cold-dark/10;
+      @apply bg-cold/8 dark:bg-cold-dark/10;
     }
-  }
-  /* CRT glass over the whole desk: fixed scanlines plus one slow sweep. */
-  .crt-glass {
-    @apply pointer-events-none fixed inset-0 z-30;
-    /* Kept light: this sits over live numbers the desk is read for. */
-    opacity: 0.35;
-    background-image: repeating-linear-gradient(
-      180deg,
-      rgba(0, 0, 0, 0.14) 0px,
-      rgba(0, 0, 0, 0.14) 1px,
-      transparent 1px,
-      transparent 4px
-    );
   }
   /* Icons: accent on sky / panels; muted for chrome; always flips with theme */
   .icon-accent {
@@ -281,7 +317,39 @@
     @apply text-muted dark:text-muted-inv;
   }
   .icon-badge {
-    @apply inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-none border-2 border-cold/30 bg-cold/10 text-cold dark:border-cold-dark/40 dark:bg-cold-dark/12 dark:text-cold-dark;
+    @apply inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-cold/20 bg-cold/10 text-cold shadow-[0_0_0_1px_rgba(47,111,159,0.05),0_4px_10px_-4px_rgba(47,111,159,0.35)] transition-transform duration-300 dark:border-cold-dark/25 dark:bg-cold-dark/12 dark:text-cold-dark dark:shadow-[0_0_0_1px_rgba(109,179,232,0.06),0_4px_10px_-4px_rgba(109,179,232,0.3)];
+  }
+  @media (hover: hover) {
+    .station-panel:hover .icon-badge {
+      transform: scale(1.08) rotate(-4deg);
+    }
+  }
+  /* Live status dot: a soft radar ping instead of a flat blink. */
+  .live-dot {
+    @apply relative inline-flex h-2 w-2 rounded-full bg-edge dark:bg-edge-dark;
+  }
+  .live-dot::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 9999px;
+    background: var(--color-edge);
+    animation: live-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+  html.dark .live-dot::after {
+    background: var(--color-edge-dark);
+  }
+  /* Gradient figures for the headline wordmark and standout positive numbers. */
+  .text-gradient-edge {
+    background: linear-gradient(120deg, var(--color-edge), var(--color-cold) 130%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  html.dark .text-gradient-edge {
+    background: linear-gradient(120deg, var(--color-edge-dark), var(--color-cold-dark) 130%);
+    -webkit-background-clip: text;
+    background-clip: text;
   }
   .desk-shell {
     width: 100%;
@@ -308,26 +376,26 @@
     }
   }
   .label-mono {
-    @apply text-[0.95rem] font-normal uppercase tracking-[0.1em] text-muted sm:text-[1.05rem] sm:tracking-[0.12em] dark:text-muted-inv;
+    @apply text-[0.75rem] font-semibold uppercase tracking-[0.08em] text-muted sm:text-[0.8rem] dark:text-muted-inv;
   }
   .plain {
-    @apply text-[1.05rem] leading-snug text-muted sm:text-[1.15rem] dark:text-muted-inv;
+    @apply text-[0.95rem] leading-relaxed text-muted sm:text-[1rem] dark:text-muted-inv;
   }
   /* Secondary copy floor — never smaller than ~14px */
   .meta {
-    @apply text-[0.9rem] leading-snug text-muted sm:text-[1rem] dark:text-muted-inv;
+    @apply text-[0.85rem] leading-snug text-muted sm:text-[0.9rem] dark:text-muted-inv;
   }
   .section-title {
-    font-family: var(--font-mono);
+    font-family: var(--font-display);
     font-weight: 400;
-    letter-spacing: 0.02em;
-    @apply m-0 text-xl leading-tight sm:text-2xl;
+    letter-spacing: -0.005em;
+    @apply m-0 text-lg leading-tight sm:text-xl;
   }
   .chip {
-    @apply text-[0.85rem] font-semibold uppercase tracking-[0.08em] sm:text-[0.9rem];
+    @apply rounded-full text-[0.75rem] font-semibold uppercase tracking-[0.06em] sm:text-[0.8rem];
   }
   .pixel-btn-rail {
-    @apply grid grid-cols-1 gap-px overflow-hidden border-2 border-ink/15 bg-ink/15 min-[360px]:grid-cols-2 dark:border-white/15 dark:bg-white/10;
+    @apply grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-ink/12 bg-ink/12 min-[360px]:grid-cols-2 dark:border-white/12 dark:bg-white/10;
   }
   .goal-confetti {
     @apply pointer-events-none absolute inset-0 z-10 overflow-hidden;
@@ -349,8 +417,6 @@
   html {
     scroll-behavior: auto;
   }
-  .motion-safe\:animate-scan,
-  .motion-safe\:animate-flicker,
   .motion-safe\:animate-live,
   .motion-safe\:animate-float,
   .motion-safe\:animate-rise,
@@ -363,5 +429,9 @@
   }
   .station-panel:hover {
     transform: none !important;
+  }
+  .live-dot::after {
+    animation: none !important;
+    opacity: 0 !important;
   }
 }

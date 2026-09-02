@@ -889,6 +889,7 @@ class PaperTradingEngine:
             observed_maximum_celsius=extrema.maximum_celsius,
             observed_minimum_celsius=extrema.minimum_celsius,
             correction_buffer=self._settings.paper_monotonic_correction_buffer,
+            bounded_correction_buffer=self._settings.paper_bounded_monotonic_buffer,
         )
         certain = yes_is_monotonically_certain(
             candidate.represented,
@@ -1018,6 +1019,7 @@ class PaperTradingEngine:
                 observed_maximum_celsius=primary.maximum_celsius,
                 observed_minimum_celsius=primary.minimum_celsius,
                 correction_buffer=self._settings.paper_monotonic_correction_buffer,
+                bounded_correction_buffer=self._settings.paper_bounded_monotonic_buffer,
             )
         )
         primary_certain = bool(
@@ -1111,6 +1113,32 @@ class PaperTradingEngine:
         else:
             self._single_source_pending_since.pop(candidate.token_id, None)
         secondary_first_mover = secondary_first_mover_tier != "none"
+
+        # A market that settles on the resolution page's hourly view (or whose
+        # rules name two conflicting row sets) can only be sealed by the
+        # contractual, hourly-filtered feed. Continuous secondary feeds --
+        # synoptic_data, twc_currents_on_demand, the raw METAR cache -- have no
+        # notion of "the scheduled hourly report", so a five-minute reading of
+        # theirs that clears a band edge says nothing about what the hourly row
+        # will show. Seattle 2026-09-02: synoptic + twc sealed "No" on 69.8F
+        # while the hourly METAR read 69 and the market resolved YES. Withhold
+        # the secondary seal entirely for these markets; primary_monotonic_
+        # confirmation (NWS/Wunderground, already hourly-filtered upstream) is
+        # unaffected and remains the only way in.
+        hourly_only_market = bool(
+            candidate.spec.hourly_data_only
+            or candidate.spec.resolution_basis_conflict
+        )
+        hourly_seal_withheld = bool(
+            hourly_only_market
+            and not primary_monotonic_confirmation
+            and (secondary_first_mover or secondary_monotonic_confirmation)
+        )
+        if hourly_seal_withheld:
+            secondary_first_mover = False
+            secondary_first_mover_tier = "none"
+            secondary_monotonic_confirmation = False
+
         selected_secondary = (
             max(fresh_supporting_extrema, key=lambda item: item.latest_received_at)
             if secondary_first_mover
@@ -1154,6 +1182,8 @@ class PaperTradingEngine:
             self._primary_pending_since.pop(candidate.token_id, None)
 
         source_reasons: list[str] = []
+        if hourly_seal_withheld:
+            source_reasons.append("hourly_only_market_requires_contractual_seal")
         if single_source_awaiting_corroboration:
             source_reasons.append("first_mover_single_source_awaiting_corroboration")
         if primary_awaiting_corroboration:
@@ -1187,6 +1217,7 @@ class PaperTradingEngine:
                 observed_maximum_celsius=authoritative_extrema.maximum_celsius,
                 observed_minimum_celsius=authoritative_extrema.minimum_celsius,
                 correction_buffer=self._settings.paper_monotonic_correction_buffer,
+                bounded_correction_buffer=self._settings.paper_bounded_monotonic_buffer,
             )
         )
         secondary_certain = bool(
@@ -1206,6 +1237,7 @@ class PaperTradingEngine:
             observed_maximum_celsius=authoritative_extrema.maximum_celsius,
             observed_minimum_celsius=authoritative_extrema.minimum_celsius,
             correction_buffer=self._settings.paper_monotonic_correction_buffer,
+            bounded_correction_buffer=self._settings.paper_bounded_monotonic_buffer,
             )
             certain = yes_is_monotonically_certain(
                 candidate.represented,
@@ -1350,6 +1382,21 @@ class PaperTradingEngine:
             if anomaly_maker_quote and maker_quote is not None
             else (ask if ask is not None else Decimal(1))
         )
+        # A price this low on the side we would buy means the market is ~90%+
+        # sure our seal is wrong. A contractual, hourly-filtered seal may still
+        # be genuinely first and enter that cheap; a seal resting only on
+        # continuous secondary feeds may not -- it has to wait for the
+        # contractual source to agree (Seattle 2026-09-02: a two-source
+        # synoptic/twc seal bought "No" at 0.04 against a market that was right).
+        monotonic_market_divergence = bool(
+            self._settings.paper_monotonic_min_market_agreement_price > 0
+            and monotonic_confirmation
+            and not primary_monotonic_confirmation
+            and reference_price
+            < self._settings.paper_monotonic_min_market_agreement_price
+        )
+        if monotonic_market_divergence:
+            source_reasons.append("monotonic_entry_contradicts_market_consensus")
         weather_timestamp = (
             authoritative_extrema.latest_observed_at or authoritative_extrema.latest_received_at
         )
@@ -1578,9 +1625,16 @@ class PaperTradingEngine:
         # book-speed gates, but only when it is cheap enough to still profit if
         # flipped at 0.99 and the book is fresh and synchronized. Size is capped
         # separately so a thin book can absorb the fill.
+        #
+        # This lane commits capital until settlement with no fast way out, so
+        # for a market that settles on the hourly view (or whose rules name two
+        # conflicting row sets) it demands the contractual, hourly-filtered seal
+        # rather than a secondary-feed one: a wrong secondary seal here is not
+        # an exit-speed problem, it is a held loss to settlement.
         hold_to_resolution_entry = bool(
             self._settings.paper_hold_to_resolution_enabled
             and monotonic_confirmation
+            and (primary_monotonic_confirmation or not hourly_only_market)
             and reference_price <= self._settings.paper_hold_to_resolution_max_ask
             and round_trip_net >= self._settings.paper_hold_to_resolution_min_net_edge
             and decision.expected_value > 0

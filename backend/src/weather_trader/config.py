@@ -298,6 +298,21 @@ class Settings(BaseSettings):
     # entries may therefore treat a direct threshold breach as final without
     # waiting for an additional whole-degree cushion.
     paper_monotonic_correction_buffer: Decimal = Field(default=Decimal("0.5"), ge=0, le=5)
+    # A two-sided "between X-Y" band resolves YES on a window only 1-2 degrees
+    # wide, so one interim reading that rounds just past an edge must not be
+    # trusted as an irreversible seal. Require a full extra degree of clearance
+    # past the band before "No" counts as monotonically sealed (Seattle
+    # 2026-09-02: the five-minute stream hit 69.8F on a 68-69 band while the
+    # official hourly report never left 69).
+    paper_bounded_monotonic_buffer: Decimal = Field(default=Decimal("1"), ge=0, le=5)
+    # Below this executable price, the side we would buy is telling us the
+    # market is ~90%+ sure our seal is wrong. A genuine contractual,
+    # hourly-filtered seal may still enter that cheap (we are simply first);
+    # a seal resting only on continuous secondary feeds may not -- it waits for
+    # the contractual source to agree. Set to 0 to disable the gate.
+    paper_monotonic_min_market_agreement_price: Decimal = Field(
+        default=Decimal("0.10"), ge=0, lt=1
+    )
     paper_monotonic_flash_entry: bool = False
     # Hold-to-resolution lane. When the daily extreme is already sealed
     # (monotonic_confirmation) the outcome is a physical fact, so a live but

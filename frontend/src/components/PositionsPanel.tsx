@@ -26,25 +26,35 @@ function formatDuration(openedAt: string): string {
   return `${hours}h ${Math.floor((seconds % 3600) / 60)}m`;
 }
 
+/**
+ * A plain-language read on where the exit order stands. The old copy
+ * ("profundidad", "cola delante 65.00") assumed the reader already knew
+ * order-book mechanics; this assumes nothing beyond "the bot is trying to
+ * cash out at the best price it can get".
+ */
 function exitStatusLabel(status?: string): string {
   switch (status) {
     case "confirming_entry":
-      return "Confirmando la entrada";
+      return "Confirmando la apuesta";
     case "waiting_fresh_book":
-      return "Esperando un libro fresco";
+      return "Actualizando precios";
     case "waiting_full_depth_0.99":
-      return "Falta profundidad compradora a 99¢";
+      return "Buscando compradores";
     case "executable_0.99":
-      return "Venta ejecutable a 99¢";
+      return "Lista para cobrar";
     case "waiting_buyer_0.99":
-      return "Esperando comprador real a 99¢";
+      return "Esperando comprador";
     default:
-      return "Salida publicada a 99¢";
+      return "Buscando el mejor precio";
   }
 }
 
 /**
- * Open paper bets — classic station tickets with Pagaste / Si aciertas.
+ * Open paper bets — written for someone who has never used Polymarket and
+ * doesn't know what the bot does. Every card leads with a plain sentence
+ * ("el bot apuesta a que SÍ/NO"), the money in and the money possible, and
+ * the order-book jargon (comprador/vendedor/profundidad/cola) is folded
+ * into an opt-in "detalles técnicos" disclosure instead of always on screen.
  * Sorted by soonest market day.
  */
 export function PositionsPanel({
@@ -68,7 +78,7 @@ export function PositionsPanel({
 
   return (
     <section
-      className="station-panel flex max-h-[min(32rem,70dvh)] min-h-[14rem] w-full min-w-0 flex-col overflow-hidden motion-safe:animate-rise sm:max-h-[min(40rem,70vh)] sm:min-h-[18rem]"
+      className="station-panel flex h-[min(34rem,70dvh)] w-full min-w-0 flex-col overflow-hidden motion-safe:animate-rise sm:h-[min(40rem,70vh)]"
       style={{ animationDelay: "240ms" }}
       aria-label="Posiciones abiertas"
     >
@@ -78,10 +88,7 @@ export function PositionsPanel({
           <div>
             <p className="label-mono m-0 mb-1">Posiciones paper</p>
             <h2 className="section-title">Todas las apuestas abiertas</h2>
-            <p className="plain mt-2 m-0">
-              Cada posición de temperatura aparece aquí con outcome, entrada, acciones y pago
-              posible.
-            </p>
+            <p className="plain mt-2 m-0">Apuestas de prueba abiertas ahora mismo.</p>
           </div>
         </div>
       </div>
@@ -99,7 +106,7 @@ export function PositionsPanel({
             Ninguna posición abierta. El motor espera evidencia meteorológica y edge suficiente.
           </p>
         ) : (
-          <ul className="m-0 grid list-none grid-cols-1 gap-px bg-ink/8 p-0 md:grid-cols-2 dark:bg-white/8">
+          <ul className="m-0 list-none divide-y divide-ink/8 p-0 dark:divide-white/8">
             {ordered.map((position, i) => {
               const paid = Number(position.cost_basis);
               const shares = Number(position.shares);
@@ -113,106 +120,101 @@ export function PositionsPanel({
               const exitPrice = Number(position.exit_order_price ?? 0.99);
               const exitDepth = Number(position.exit_bid_depth ?? 0);
               const queueAhead = Number(position.exit_queue_ahead_shares ?? 0);
+              const readyPct =
+                bestBid == null ? null : Math.round(Math.max(0, Math.min(100, (bestBid / exitPrice) * 100)));
+              const pnl = Number(position.unrealized_pnl);
 
               return (
                 <li
                   key={position.position_id}
-                  className="station-row bg-frost/80 px-4 py-3.5 motion-safe:animate-rise sm:px-5 dark:bg-frost-dark/80"
+                  className="station-row bg-frost/80 px-4 py-3 motion-safe:animate-rise sm:px-5 dark:bg-frost-dark/80"
                   style={{ animationDelay: `${200 + i * 35}ms` }}
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`inline-flex items-center rounded px-1.5 py-0.5 text-sm font-semibold tracking-wide ${
-                            yes
-                              ? "bg-edge/15 text-edge dark:bg-edge-dark/20 dark:text-edge-dark"
-                              : "bg-warm/15 text-warm dark:bg-warm-dark/20 dark:text-warm-dark"
-                          }`}
-                        >
-                          {yes ? "Sí" : "No"}
+                  {/* One scan line: what it is, how it's doing right now. */}
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-xs font-semibold tracking-wide ${
+                          yes
+                            ? "bg-edge/15 text-edge dark:bg-edge-dark/20 dark:text-edge-dark"
+                            : "bg-warm/15 text-warm dark:bg-warm-dark/20 dark:text-warm-dark"
+                        }`}
+                      >
+                        {yes ? "SÍ" : "NO"}
+                      </span>
+                      <span className="truncate font-tape text-lg leading-tight">
+                        {position.city || "Ciudad"}
+                      </span>
+                      {position.target_date ? (
+                        <span className="shrink-0 text-xs tabular-nums text-muted dark:text-muted-inv">
+                          {formatDay(position.target_date)}
                         </span>
-                        <span className="break-words font-tape text-xl leading-tight">
-                          {position.city || "Ciudad"}
-                        </span>
-                        {position.target_date ? (
-                          <span className="text-sm tabular-nums text-muted dark:text-muted-inv">
-                            {formatDay(position.target_date)}
-                          </span>
-                        ) : null}
-                      </div>
-                      <p className="m-0 mt-1.5 break-words text-sm leading-snug text-muted dark:text-muted-inv">
-                        {position.title}
-                      </p>
+                      ) : null}
                     </div>
                     <p
-                      className={`m-0 shrink-0 font-tape text-xl tabular-nums ${
-                        Number(position.unrealized_pnl) > 0
+                      className={`m-0 shrink-0 font-tape text-2xl tabular-nums ${
+                        pnl > 0
                           ? "text-edge dark:text-edge-dark"
-                          : Number(position.unrealized_pnl) < 0
+                          : pnl < 0
                             ? "text-warm dark:text-warm-dark"
                             : "text-muted dark:text-muted-inv"
                       }`}
-                      title="PnL no realizado"
+                      title="Cuánto va ganando o perdiendo ahora mismo"
                     >
-                      {formatUsd(Number(position.unrealized_pnl), true)}
+                      {formatUsd(pnl, true)}
                     </p>
                   </div>
 
-                  <div className="mt-3 grid grid-cols-1 gap-3 min-[340px]:grid-cols-2">
-                    <div>
-                      <p className="label-mono m-0">Pagaste</p>
-                      <p className="m-0 mt-1 font-tape text-2xl tabular-nums">
-                        {formatUsd(paid)}
-                      </p>
-                      <p className="m-0 mt-1 text-sm text-muted dark:text-muted-inv">
-                        a {cents}¢ · {shares.toFixed(2)} acciones · compra {entry.toFixed(3)}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="label-mono m-0">Si aciertas</p>
-                      <p className="m-0 mt-1 font-tape text-2xl tabular-nums text-edge dark:text-edge-dark">
+                  {/* Second line: the two numbers that matter, plus how close
+                      to cashing out — all inline, nothing stacked. */}
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted dark:text-muted-inv">
+                    <span>
+                      Arriesgó{" "}
+                      <strong className="font-tape text-ink dark:text-ink-inv">{formatUsd(paid)}</strong>
+                    </span>
+                    <span>
+                      Si acierta{" "}
+                      <strong className="font-tape text-edge dark:text-edge-dark">
                         {formatUsd(profit, true)}
-                      </p>
-                      <p className="m-0 mt-1 text-sm text-muted dark:text-muted-inv">
-                        cobras {formatUsd(payout)} · marca {Number(position.mark_price).toFixed(3)}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Distance from the live bid to the 0.99 exit, as a bar.
-                      Empty when there is no book yet — never a guessed width. */}
-                  <div className="mt-3 flex items-center gap-3">
-                    <div className="h-2.5 min-w-0 flex-1 border border-ink/15 dark:border-white/15">
-                      {bestBid == null ? null : (
-                        <div
-                          className="h-full origin-left bg-edge motion-safe:animate-barup dark:bg-edge-dark"
-                          style={{
-                            width: `${Math.max(0, Math.min(100, (bestBid / exitPrice) * 100))}%`,
-                          }}
-                        />
-                      )}
-                    </div>
-                    <span className="label-mono m-0 shrink-0">
-                      {bestBid == null
-                        ? "sin libro"
-                        : `${Math.round(bestBid * 100)}¢ → ${Math.round(exitPrice * 100)}¢`}
+                      </strong>
+                    </span>
+                    <span className="ml-auto inline-flex shrink-0 items-center gap-1.5">
+                      <span className="h-1.5 w-14 overflow-hidden rounded-full bg-ink/10 dark:bg-white/10">
+                        {readyPct == null ? null : (
+                          <span
+                            className="block h-full rounded-full bg-edge motion-safe:animate-barup dark:bg-edge-dark"
+                            style={{ width: `${readyPct}%` }}
+                          />
+                        )}
+                      </span>
+                      {readyPct == null ? "sin libro" : `${readyPct}% listo`}
                     </span>
                   </div>
 
-                  <div className="mt-3 border-t border-ink/8 pt-3 text-sm dark:border-white/8">
-                    <div className="grid grid-cols-2 gap-x-3 gap-y-1 tabular-nums text-muted dark:text-muted-inv">
+                  {/* Question truncated to one line — full text on hover/expand. */}
+                  <p
+                    className="m-0 mt-1 truncate text-sm text-muted dark:text-muted-inv"
+                    title={position.title}
+                  >
+                    {position.title}
+                  </p>
+
+                  <details className="mt-1.5 text-sm">
+                    <summary className="label-mono m-0 inline cursor-pointer select-none [&::-webkit-details-marker]:hidden">
+                      Detalles técnicos
+                    </summary>
+                    <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 border-t border-ink/8 pt-2 tabular-nums text-muted dark:border-white/8 dark:text-muted-inv">
+                      <span>Estado {exitStatusLabel(position.exit_status)}</span>
+                      <span>Abierta hace {formatDuration(position.opened_at)}</span>
                       <span>Comprador {bestBid == null ? "—" : `${Math.round(bestBid * 100)}¢`}</span>
                       <span>Vendedor {bestAsk == null ? "—" : `${Math.round(bestAsk * 100)}¢`}</span>
-                      <span>Salida {Math.round(exitPrice * 100)}¢</span>
-                      <span>Profundidad {exitDepth.toFixed(2)}</span>
+                      <span>Precio de compra {cents}¢</span>
+                      <span>Acciones compradas {shares.toFixed(2)}</span>
+                      <span>Precio de salida {Math.round(exitPrice * 100)}¢</span>
+                      <span>Profundidad de compra {exitDepth.toFixed(2)}</span>
                       <span>Cola delante {queueAhead.toFixed(2)}</span>
-                      <span>Abierta {formatDuration(position.opened_at)}</span>
                     </div>
-                    <p className="m-0 mt-2 font-medium text-ink dark:text-ink-inv">
-                      {exitStatusLabel(position.exit_status)}
-                    </p>
-                  </div>
+                  </details>
                 </li>
               );
             })}

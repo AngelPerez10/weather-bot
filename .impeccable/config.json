@@ -1,3 +1,18 @@
 {
-  "buildPath": "code"
+  "buildPath": "code",
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "gradient-text",
+        "value": "*",
+        "files": [
+          "frontend/src/index.css"
+        ],
+        "createdAt": "2026-09-02T03:46:33.769Z",
+        "reason": "self: gradient limited to a single utility class (.text-gradient-edge) applied only to the brand wordmark, never to metrics/data figures which stay solid per the hook's own concern"
+      }
+    ]
+  }
 }

@@ -39,9 +39,9 @@ export function BotControls({
       : `Último ciclo: ${formatTimestamp(health?.discovery.last_success_at)}`;
 
   return (
-    <section className="station-panel motion-safe:animate-rise mt-4 overflow-hidden" aria-label="Estado del servicio">
+    <section className="station-panel motion-safe:animate-rise overflow-hidden" aria-label="Estado del servicio">
       <div className="flex flex-col gap-0 lg:flex-row lg:items-stretch">
-        <div className="flex min-w-0 flex-1 items-start gap-3 border-b border-ink/8 px-4 py-4 sm:px-5 lg:border-b-0 lg:border-r dark:border-white/8">
+        <div className="flex min-w-0 flex-1 items-start gap-3 border-b border-ink/6 px-4 py-4 sm:px-5 lg:border-b-0 lg:border-r dark:border-white/6">
           <IconBadge icon={Radio} className="mt-0.5" />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -54,11 +54,7 @@ export function BotControls({
                 }`}
               >
                 <span
-                  className={`inline-block h-1.5 w-1.5 rounded-full ${
-                    healthy
-                      ? "bg-edge motion-safe:animate-live dark:bg-edge-dark"
-                      : "bg-warm dark:bg-warm-dark"
-                  }`}
+                  className={healthy ? "live-dot" : "inline-block h-1.5 w-1.5 rounded-full bg-warm dark:bg-warm-dark"}
                   aria-hidden
                 />
                 {phaseLabel}
@@ -73,12 +69,12 @@ export function BotControls({
 
         <div className="flex min-w-0 shrink-0 flex-col justify-center gap-2 px-4 py-4 sm:px-5 lg:w-[22rem]">
           <p className="label-mono m-0 hidden lg:block">Acción</p>
-          <div className="grid grid-cols-1 gap-px overflow-hidden border-2 border-ink/15 bg-ink/15 min-[360px]:grid-cols-2 dark:border-white/15 dark:bg-white/10">
+          <div className="pixel-btn-rail">
             <button
               type="button"
               onClick={onRefresh}
               disabled={loading}
-              className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-2 border-0 bg-frost/95 px-3 text-base font-semibold text-ink transition hover:bg-edge hover:text-white disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-14 dark:bg-frost-dark dark:text-ink-inv dark:hover:bg-edge-dark dark:hover:text-frost-dark"
+              className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-2 border-0 bg-frost/95 px-3 text-sm font-semibold text-ink transition-all duration-200 hover:bg-edge hover:text-white hover:shadow-[0_0_0_1px_rgba(31,138,90,0.3),0_8px_20px_-8px_rgba(31,138,90,0.55)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-35 disabled:active:scale-100 sm:min-h-14 dark:bg-frost-dark dark:text-ink-inv dark:hover:bg-edge-dark dark:hover:text-frost-dark dark:hover:shadow-[0_0_0_1px_rgba(74,214,154,0.3),0_8px_20px_-8px_rgba(74,214,154,0.4)]"
             >
               {loading ? (
                 <LoaderCircle size={16} className="motion-safe:animate-spin" aria-hidden />
@@ -90,7 +86,7 @@ export function BotControls({
             <button
               type="button"
               disabled
-              className="inline-flex min-h-12 items-center justify-center gap-2 border-0 bg-edge/15 px-3 text-base font-semibold text-edge opacity-70 sm:min-h-14 dark:bg-edge-dark/20 dark:text-edge-dark"
+              className="inline-flex min-h-12 items-center justify-center gap-2 border-0 bg-edge/12 px-3 text-sm font-semibold text-edge opacity-70 sm:min-h-14 dark:bg-edge-dark/15 dark:text-edge-dark"
             >
               <ShieldCheck size={16} aria-hidden />
               Dinero real bloqueado

@@ -110,8 +110,6 @@ export function SkyBackdrop({ theme }: { theme: "light" | "dark" }) {
         </>
       )}
     </div>
-      {/* CRT glass sits above the sky but below the desk content (z-10). */}
-      <div className="crt-glass" aria-hidden />
     </>
   );
 }

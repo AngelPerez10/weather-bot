@@ -140,6 +140,19 @@ class ResolutionRulesParser:
 
         start, end = self._observation_window(local_date, timezone)
         confidence = Decimal("1.00") if not ambiguities else Decimal("0.00")
+        official_daily_report_required = (
+            "daily extract" in normalized.lower()
+            or "daily observations" in normalized.lower()
+        )
+        hourly_data_only = bool(self._hourly_only.search(normalized))
+        # Both clauses present means the rules name two different row sets --
+        # the official daily extract and the hourly view -- which can round to
+        # opposite sides of a band edge. Keep trading the market (the hourly
+        # view governs per the Austin 2026-08-31 precedent) but flag it so the
+        # engine demands a contractual, hourly-filtered seal and extra clearance.
+        resolution_basis_conflict = (
+            official_daily_report_required and hourly_data_only
+        )
         rules_hash = hashlib.sha256(rules.encode("utf-8")).hexdigest()
         return ResolutionSpec(
             market_id=market_id,
@@ -154,9 +167,9 @@ class ResolutionRulesParser:
             rounding_method=rounding,
             observation_window_start=start,
             observation_window_end=end,
-            official_daily_report_required="daily extract" in normalized.lower()
-            or "daily observations" in normalized.lower(),
-            hourly_data_only=bool(self._hourly_only.search(normalized)),
+            official_daily_report_required=official_daily_report_required,
+            hourly_data_only=hourly_data_only,
+            resolution_basis_conflict=resolution_basis_conflict,
             confidence=confidence,
             ambiguities=tuple(ambiguities),
             trade_allowed=confidence >= Decimal("0.98"),

@@ -162,3 +162,29 @@ def test_hourly_data_clause_is_detected_and_absent_by_default() -> None:
 
     assert hourly.hourly_data_only is True
     assert plain.hourly_data_only is False
+    assert hourly.resolution_basis_conflict is False
+    assert plain.resolution_basis_conflict is False
+
+
+def test_rules_naming_both_a_daily_extract_and_the_hourly_view_conflict() -> None:
+    parser = ResolutionRulesParser({"www.weather.gov"})
+    conflicting_rules = (
+        "This market will resolve to the temperature range that contains the "
+        "highest temperature recorded by NOAA at the Seattle-Tacoma "
+        "International Airport Station in degrees Fahrenheit on 2 Sep '26, "
+        "using the official Daily Observations for the day.\n"
+        "This market will resolve off of the Hourly Data provided using the "
+        '"Show Hourly Data" button.\n'
+        "https://www.weather.gov/wrh/timeseries?site=ksea"
+    )
+
+    spec = parser.parse(
+        market_id="seattle",
+        question="Will the highest temperature in Seattle be between 68-69°F on September 2?",
+        rules=conflicting_rules,
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=ksea",
+    )
+
+    assert spec.official_daily_report_required is True
+    assert spec.hourly_data_only is True
+    assert spec.resolution_basis_conflict is True
