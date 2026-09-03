@@ -577,9 +577,17 @@ class Settings(BaseSettings):
     # trader's own ~99.5-99.9% band is still a probability, not a certainty --
     # so this lane is opt-in and capped separately from the general per-order
     # budget until it has its own settlement record.
-    paper_probabilistic_entry_enabled: bool = False
+    # Enabled to mirror the reference trader, whose real fills in the quiet
+    # overnight window run 86-98c on a forecast that has not physically
+    # sealed yet (current observation already clear of the band + a
+    # unanimous fresh ensemble), not only on already-recorded extremes.
+    # This lane is a forecast bet, not a physical certainty, so it keeps a
+    # separate (larger but still bounded) size cap, an ask floor that keeps
+    # it out of genuine market-disagreement territory, and a cooldown so one
+    # forecast refresh cannot open several positions at once.
+    paper_probabilistic_entry_enabled: bool = True
     paper_probabilistic_entry_max_order_notional: Decimal = Field(
-        default=Decimal(10), gt=0
+        default=Decimal(60), gt=0
     )
     # Below this ask, the market is not pricing "a bit uncertain" -- it is
     # pricing outright disagreement with the model's confidence claim. The
@@ -599,6 +607,14 @@ class Settings(BaseSettings):
     paper_probabilistic_entry_min_interval_seconds: int = Field(
         default=90, ge=0, le=3600
     )
+    # The reference trader holds thin, wide overnight books for up to an hour
+    # on this shape instead of demanding a fast 0.99 flip. When true the
+    # probabilistic lane waives the rapid-exit / fast-exit-path *book-speed*
+    # gates the same way the sealed hold-to-resolution lane does -- the
+    # data-integrity gates (source disagreement, stale/desynced book, station
+    # match, resolution confidence) are never waived. Set false to keep
+    # probabilistic entries behind the fast-exit book requirement.
+    paper_probabilistic_entry_waive_book_gates: bool = True
     paper_first_mover_confirmation_sources: str = (
         "noaa_aviation_weather,checkwx_metar,twc_currents_on_demand,"
         "nws_tgftp_metar,synoptic_data"
@@ -635,6 +651,15 @@ class Settings(BaseSettings):
     # call, so raising this past 0.985 only admits entries whose margin is a
     # fraction of what the bot has actually made money on.
     paper_max_entry_price: Decimal = Field(default=Decimal("0.985"), gt=0, lt=1)
+    # Above 0.98 the base gate reduces to probability > ask, so an explicit
+    # confidence floor stands in for the missing margin. The reference trader
+    # routinely fills this style at 97-99c on a ~99.7% model read, not a
+    # 99.9% one; lowering the floor to 0.997 lets that same shape through
+    # while a wrong-side settlement still costs ~99c, so it stays a floor,
+    # not a formality. Raise back to 0.999 to restore the strict behaviour.
+    paper_strict_price_min_probability: Decimal = Field(
+        default=Decimal("0.997"), ge=0, le=1
+    )
     paper_high_confidence_min_probability: Decimal = Field(default=Decimal("0.99"), ge=0, le=1)
     paper_high_confidence_min_net_edge: Decimal = Field(default=Decimal("0.01"), ge=0, le=1)
     # Some station feeds publish hourly. A fresh ensemble can be calibrated

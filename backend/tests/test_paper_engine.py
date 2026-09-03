@@ -1794,6 +1794,74 @@ def test_entry_above_98c_requires_a_probability_floor_above_the_price() -> None:
     assert engine.account(now).open_orders == 0
 
 
+def _strict_price_signal(now, prob_members, *, strict_floor):
+    """>98c candidate whose model probability is driven by the ensemble spread."""
+
+    candidate = _candidate(now, ".982", ".99", bid_size="20", ask_size="20")
+    hot = Decimal(24)
+    members = (hot,) * prob_members + (Decimal(26),) * (182 - prob_members)
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=members,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_require_fast_exit_liquidity=False,
+            paper_forecast_flash_entry=True,
+            paper_strict_price_min_probability=strict_floor,
+        )
+    )
+    engine.cycle([candidate], now)
+    return engine.signals[-1]
+
+
+def test_strict_price_floor_is_configurable_below_0999() -> None:
+    """The reference trader fills >98c on a ~99.7% ensemble read, not 99.9%.
+
+    With the floor at its new 0.997 default a unanimous-enough ensemble clears
+    the strict-price confidence gate; a genuinely less certain read still trips
+    it. (A separate round-trip-profit gate may still hold the trade at this
+    price -- this asserts only the confidence reason.)
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+
+    confident = _strict_price_signal(now, 182, strict_floor=Decimal("0.997"))
+    assert confident.model_probability >= Decimal("0.997")
+    assert "strict_price_requires_probability_0.999" not in confident.reasons
+
+    shakier = _strict_price_signal(now, 170, strict_floor=Decimal("0.997"))
+    assert shakier.model_probability < Decimal("0.997")
+    assert "strict_price_requires_probability_0.999" in shakier.reasons
+
+    restored = _strict_price_signal(now, 182, strict_floor=Decimal("0.999"))
+    assert "strict_price_requires_probability_0.999" in restored.reasons
+
+
 def test_monotonic_only_mode_rejects_ensemble_confirmation() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     candidate = _candidate(now, ".94", ".96")
@@ -2479,13 +2547,13 @@ def test_passive_history_expiry_matches_a_full_rescan() -> None:
     assert len(engine._burst_book_history["capped"]) == 200
 
 
-def test_probabilistic_entry_stays_blocked_without_flow_evidence_by_default() -> None:
-    """A forecast-confirmed, non-sealed candidate needs the opt-in lane.
+def test_probabilistic_entry_stays_blocked_without_flow_evidence_when_lane_off() -> None:
+    """A forecast-confirmed, non-sealed candidate needs the probabilistic lane.
 
-    Requiring rapid-exit book readiness (the production setting) without any
-    observed buy flow, first-mover report or passive-burst confirmation must
-    still reject this candidate when the probabilistic lane is off -- the
-    default -- exactly as it did before that lane existed.
+    Requiring rapid-exit book readiness without any observed buy flow,
+    first-mover report or passive-burst confirmation must still reject this
+    candidate when the probabilistic lane is explicitly disabled, exactly as
+    it did before that lane existed.
     """
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
@@ -2521,6 +2589,7 @@ def test_probabilistic_entry_stays_blocked_without_flow_evidence_by_default() ->
             execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=False,
             paper_require_rapid_exit_book=True,
+            paper_probabilistic_entry_enabled=False,
         )
     )
 
@@ -2638,6 +2707,77 @@ def test_probabilistic_entry_lane_fires_despite_the_mandatory_monotonic_gate() -
     notional = position.shares * position.average_entry
     assert notional <= Decimal(10) + Decimal("0.01")
     assert engine.signals[-1].probabilistic_entry is True
+
+
+def _wide_book_probabilistic_candidate(now):
+    """Forecast-confirmed, unsealed, on a tight-priced but thin overnight book.
+
+    Spread is inside the entry gate, but the fast-flip depth/queue checks fail
+    the way a quiet overnight book does -- exactly what the book-speed waiver
+    is for. (A spread wider than paper_max_entry_spread is a separate gate the
+    waiver deliberately does not touch.)
+    """
+
+    candidate = _candidate(now, ".955", ".965", bid_size="20", ask_size="20")
+    return replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 182,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+
+
+def test_probabilistic_lane_waives_book_speed_gates_like_the_reference_trader() -> None:
+    """The reference trader holds thin, wide overnight books for up to an hour.
+
+    With paper_require_rapid_exit_book on and a wide spread, the fast-flip book
+    gate would reject this forecast-confidence entry. The book-gate waiver
+    (default on) lets it through the same way the sealed hold-to-resolution
+    lane does; turning the waiver off restores the rejection.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    base = dict(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=True,
+        paper_require_rapid_exit_book=True,
+        paper_require_fast_exit_path=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_max_order_notional=Decimal(10),
+    )
+
+    waived = PaperTradingEngine(Settings(**base))
+    waived.cycle([_wide_book_probabilistic_candidate(now)], now)
+    assert waived.account(now).open_positions == 1
+    assert waived.signals[-1].probabilistic_entry is True
+
+    strict = PaperTradingEngine(
+        Settings(**base, paper_probabilistic_entry_waive_book_gates=False)
+    )
+    strict.cycle([_wide_book_probabilistic_candidate(now)], now)
+    assert strict.account(now).open_positions == 0
+    assert "fast_exit_path_not_ready" in strict.signals[-1].reasons
 
 
 def test_maximum_forecast_entry_stays_closed_before_local_midmorning() -> None:

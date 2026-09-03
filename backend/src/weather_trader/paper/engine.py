@@ -1650,10 +1650,24 @@ class PaperTradingEngine:
             and self._settings.paper_monotonic_flash_entry
             and reference_price <= Decimal("0.98")
         )
+        # The reference trader holds thin, wide overnight books for up to an
+        # hour on this same forecast-confidence shape rather than demanding a
+        # fast 0.99 flip. The probabilistic lane is opt-in, ask-floored,
+        # separately size-capped and cooldown-limited, and a wrong forecast is
+        # still caught by the active price stop-loss and the hold-to-resolution
+        # time cap. Waive the book-*speed* gates for it exactly as for a sealed
+        # hold -- but never the data-integrity gates (source disagreement,
+        # stale/desynced book, station match, resolution confidence), which
+        # stay in forced_reasons / the decision inputs.
+        probabilistic_book_waiver = bool(
+            probabilistic_entry_ready
+            and self._settings.paper_probabilistic_entry_waive_book_gates
+        )
         prefilled_exit_required = bool(
             self._settings.paper_require_fast_exit_liquidity
             and not irreversible_flash_entry
             and not hold_to_resolution_entry
+            and not probabilistic_book_waiver
         )
         if prefilled_exit_required and not fast_exit_ready:
             reasons.append("fast_exit_liquidity_insufficient")
@@ -1662,7 +1676,7 @@ class PaperTradingEngine:
         # to probability > ask: a razor-thin test with no room for model error,
         # while a wrong-side settlement costs ~99c against a ~1c win. Keep an
         # explicit confidence floor as that missing margin.
-        if strict_price_entry and probability < Decimal("0.999"):
+        if strict_price_entry and probability < self._settings.paper_strict_price_min_probability:
             reasons.append("strict_price_requires_probability_0.999")
             strict_price_criteria = False
         if strict_price_entry and round_trip_net <= 0:
@@ -1700,6 +1714,7 @@ class PaperTradingEngine:
             self._settings.paper_require_fast_exit_path
             and not fast_path_ready
             and not hold_to_resolution_entry
+            and not probabilistic_book_waiver
         ):
             reasons.append("fast_exit_path_not_ready")
         rapid_confirmation = bool(
@@ -1853,6 +1868,7 @@ class PaperTradingEngine:
             self._settings.paper_require_rapid_exit_book
             and not rapid_exit_gate_ready
             and not hold_to_resolution_entry
+            and not probabilistic_book_waiver
         ):
             reasons.append("rapid_exit_book_not_ready")
             if not projected_flow_ready:
@@ -1957,11 +1973,13 @@ class PaperTradingEngine:
                     not self._settings.paper_require_fast_exit_path
                     or fast_path_ready
                     or hold_to_resolution_entry
+                    or probabilistic_book_waiver
                 )
                 and (
                     not self._settings.paper_require_rapid_exit_book
                     or rapid_exit_gate_ready
                     or hold_to_resolution_entry
+                    or probabilistic_book_waiver
                 )
                 and (
                     not self._settings.paper_require_passive_burst
