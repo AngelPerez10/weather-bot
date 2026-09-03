@@ -615,6 +615,26 @@ class Settings(BaseSettings):
     # match, resolution confidence) are never waived. Set false to keep
     # probabilistic entries behind the fast-exit book requirement.
     paper_probabilistic_entry_waive_book_gates: bool = True
+    # A fast-flip entry needs a tight (<=paper_max_entry_spread) book so the
+    # round trip to 0.99 is clean. A probabilistic entry is held toward
+    # resolution instead, so a wider quote is slippage risk only if the
+    # forecast misses and it must be exited early -- which the tighter
+    # per-lane stop-loss below bounds. The reference trader's real overnight
+    # fills sit on 3-5c books; this raises the spread ceiling for this lane
+    # only. Set equal to paper_max_entry_spread to disable the widening.
+    paper_probabilistic_entry_max_spread: Decimal = Field(
+        default=Decimal("0.05"), ge=0, le=1
+    )
+    # A probabilistic position is a forecast bet, not a sealed fact. Rather
+    # than the monotonic entry's deep absolute floor (paper_stop_loss_price),
+    # bound a lane miss as a drawdown from the fill: exit once the best bid is
+    # this far below average entry, so a wrong forecast costs a bounded slice
+    # of the stake at any entry price and a winning position is never dumped.
+    # 0 disables (falls back to the absolute floor). Applied to any position
+    # that did not enter on a seal / first-mover confirmation.
+    paper_probabilistic_entry_max_drawdown: Decimal = Field(
+        default=Decimal("0.12"), ge=0, lt=1
+    )
     paper_first_mover_confirmation_sources: str = (
         "noaa_aviation_weather,checkwx_metar,twc_currents_on_demand,"
         "nws_tgftp_metar,synoptic_data"

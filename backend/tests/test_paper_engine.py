@@ -2709,16 +2709,16 @@ def test_probabilistic_entry_lane_fires_despite_the_mandatory_monotonic_gate() -
     assert engine.signals[-1].probabilistic_entry is True
 
 
-def _wide_book_probabilistic_candidate(now):
-    """Forecast-confirmed, unsealed, on a tight-priced but thin overnight book.
+def _wide_book_probabilistic_candidate(now, bid=".955", ask=".965"):
+    """Forecast-confirmed, unsealed, on a thin overnight book.
 
-    Spread is inside the entry gate, but the fast-flip depth/queue checks fail
-    the way a quiet overnight book does -- exactly what the book-speed waiver
-    is for. (A spread wider than paper_max_entry_spread is a separate gate the
-    waiver deliberately does not touch.)
+    At the default quote the spread is inside the entry gate but the fast-flip
+    depth/queue checks fail the way a quiet overnight book does -- what the
+    book-speed waiver is for. A wider bid/ask exercises the per-lane spread
+    ceiling instead.
     """
 
-    candidate = _candidate(now, ".955", ".965", bid_size="20", ask_size="20")
+    candidate = _candidate(now, bid, ask, bid_size="20", ask_size="20")
     return replace(
         candidate,
         represented=QuestionTemperatureRange(
@@ -2778,6 +2778,37 @@ def test_probabilistic_lane_waives_book_speed_gates_like_the_reference_trader() 
     strict.cycle([_wide_book_probabilistic_candidate(now)], now)
     assert strict.account(now).open_positions == 0
     assert "fast_exit_path_not_ready" in strict.signals[-1].reasons
+
+
+def test_probabilistic_lane_tolerates_a_wider_spread_than_a_fast_flip_entry() -> None:
+    """The reference trader's overnight fills sit on 3-5c books.
+
+    A 4c spread trips paper_max_entry_spread (2c) and would reject a fast-flip
+    entry, but the probabilistic lane -- held toward resolution, bounded by the
+    per-lane drawdown stop -- accepts it up to paper_probabilistic_entry_max_spread.
+    Setting that ceiling back to the fast-flip limit restores the rejection.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    base = dict(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_max_order_notional=Decimal(10),
+    )
+
+    wide = PaperTradingEngine(Settings(**base))
+    wide.cycle([_wide_book_probabilistic_candidate(now, ".925", ".965")], now)
+    assert wide.account(now).open_positions == 1
+    assert wide.signals[-1].probabilistic_entry is True
+
+    narrowed = PaperTradingEngine(
+        Settings(**base, paper_probabilistic_entry_max_spread=Decimal("0.02"))
+    )
+    narrowed.cycle([_wide_book_probabilistic_candidate(now, ".925", ".965")], now)
+    assert narrowed.account(now).open_positions == 0
+    assert "spread_too_wide" in narrowed.signals[-1].reasons
 
 
 def test_maximum_forecast_entry_stays_closed_before_local_midmorning() -> None:

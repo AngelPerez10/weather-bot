@@ -1475,6 +1475,29 @@ class PaperTradingEngine:
             candidate.spec.station_id
             and candidate.spec.station_id.upper() == candidate.extrema.station_id.upper()
         )
+        # The probabilistic (forecast-confidence) lane is held toward
+        # resolution rather than flipped fast, so it tolerates a wider spread
+        # than a fast-flip entry -- the reference trader's real overnight fills
+        # sit on 3-5c books. This is only a loose precondition to widen the
+        # spread input; the real lane gate (probabilistic_entry_ready) is
+        # enforced downstream, so a candidate that widens the tolerance here
+        # but is not actually a probabilistic entry is still rejected there.
+        probabilistic_spread_candidate = bool(
+            self._settings.paper_probabilistic_entry_enabled
+            and not monotonic_confirmation
+            and candidate.forecast is not None
+            and not candidate.forecast.bias_capped
+            and ask is not None
+            and ask >= self._settings.paper_probabilistic_entry_min_ask_price
+        )
+        effective_max_spread = (
+            max(
+                self._settings.paper_max_entry_spread,
+                self._settings.paper_probabilistic_entry_max_spread,
+            )
+            if probabilistic_spread_candidate
+            else self._settings.paper_max_entry_spread
+        )
         decision = gate.evaluate(
             SignalInput(
                 model_probability=probability,
@@ -1498,7 +1521,7 @@ class PaperTradingEngine:
                 ),
                 exit_liquidity_satisfied=bid_depth >= candidate.min_order_size,
                 maximum_spread_satisfied=(
-                    spread is not None and spread <= self._settings.paper_max_entry_spread
+                    spread is not None and spread <= effective_max_spread
                 )
                 or anomaly_maker_quote
                 or (ask is None and bid is not None),
@@ -2788,6 +2811,17 @@ class PaperTradingEngine:
                 )
                 closed += 1
                 continue
+            # A position that did not enter on a seal is a forecast bet: bound
+            # a miss as a drawdown from the fill rather than waiting for the
+            # monotonic entry's deep absolute floor. Never rises above a
+            # winning position's mark, so it only ever cuts a real loss.
+            effective_stop_loss_price = self._settings.paper_stop_loss_price
+            drawdown = self._settings.paper_probabilistic_entry_max_drawdown
+            if not entered_on_seal and drawdown > 0:
+                effective_stop_loss_price = max(
+                    effective_stop_loss_price,
+                    position.average_entry - drawdown,
+                )
             stop_loss_since = position.stop_loss_since
             stop_loss_ready = False
             if self._settings.paper_stop_loss_enabled and confirmation_elapsed:
@@ -2796,7 +2830,7 @@ class PaperTradingEngine:
                 elif (
                     fresh_post_entry_book
                     and best_bid is not None
-                    and best_bid <= self._settings.paper_stop_loss_price
+                    and best_bid <= effective_stop_loss_price
                 ):
                     if stop_loss_since is None:
                         stop_loss_since = now
