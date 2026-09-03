@@ -3901,6 +3901,7 @@ class DiscoveryRuntime:
             for observation in self._twc_weather_cache.values()
         ]
         blind_stations = self._stations_without_contractual_extrema(datetime.now(UTC))
+        _clob_latency = self._clob.latency_stats
         return {
             "status": state,
             "last_success_at": (self.last_success_at.isoformat() if self.last_success_at else None),
@@ -4115,6 +4116,15 @@ class DiscoveryRuntime:
             "paper_book_reconciled_at": (
                 self._book_reconciled_at.isoformat() if self._book_reconciled_at else None
             ),
+            # Polymarket throttles by queueing rather than returning 429, so a
+            # rate problem is invisible to error counters and only shows up as
+            # p95 drifting up while `clob_throttled_responses` stays at 0.
+            "paper_clob_request_count": _clob_latency["requests"],
+            "paper_clob_throttled_responses": _clob_latency["throttled"],
+            "paper_clob_latency_samples": _clob_latency["samples"],
+            "paper_clob_latency_p50_ms": _clob_latency["p50_ms"],
+            "paper_clob_latency_p95_ms": _clob_latency["p95_ms"],
+            "paper_clob_latency_max_ms": _clob_latency["max_ms"],
             "paper_weather_refresh_error": self._paper_weather_refresh_error,
             "paper_hot_weather_refresh_error": self._paper_hot_weather_refresh_error,
             "paper_hot_weather_refresh_seconds": (
@@ -4180,6 +4190,16 @@ class DiscoveryRuntime:
             ),
             "paper_primary_source_page_lag_max_seconds": (
                 max(self._primary_source_page_lags, default=None)
+            ),
+            # The average and the max both scale with the station's reporting
+            # cadence: fetching at an arbitrary moment finds the newest row
+            # about half a reporting interval old, so an hourly station averages
+            # ~30 min here with nothing wrong. The MINIMUM is the one that
+            # isolates real publication delay -- it is the case where we fetched
+            # right after a new row appeared, so whatever remains is the
+            # provider being late rather than us waiting out the cadence.
+            "paper_primary_source_page_lag_min_seconds": (
+                min(self._primary_source_page_lags, default=None)
             ),
             "paper_primary_source_pending_confirmations": len(
                 self._primary_source_marked_at
