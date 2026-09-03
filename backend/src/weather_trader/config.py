@@ -41,7 +41,20 @@ class Settings(BaseSettings):
     # it bills per request against the same account/budget above; turning it
     # on is a deliberate choice, not a side effect of having a key configured.
     checkwx_corroboration_enabled: bool = False
-    checkwx_corroboration_refresh_seconds: int = Field(default=90, ge=15, le=900)
+    # Full sweep of every booked station. Between sweeps a short priority tick
+    # (below) re-reads only the hot stations, so a live international book gets
+    # its independent second read refreshed in seconds without spending a
+    # full-universe request every few seconds. The metered budget above still
+    # raises the effective interval if it would otherwise be exhausted.
+    checkwx_corroboration_refresh_seconds: int = Field(default=90, ge=5, le=900)
+    # Between full sweeps, re-poll just the hot/priority stations at this
+    # cadence. CheckWX is the required second source for most international
+    # markets, so a live book there confirms ~10s faster than waiting out a
+    # full sweep. Bills per request against the same budget; set to 0 to run
+    # full sweeps only.
+    checkwx_corroboration_priority_refresh_seconds: int = Field(
+        default=3, ge=0, le=120
+    )
     # TWC Standard trial: use Currents On Demand as an independent, fast
     # comparison and trigger. It never replaces the contractual WU table.
     twc_enabled: bool = False
@@ -334,6 +347,16 @@ class Settings(BaseSettings):
     )
     paper_hold_to_resolution_max_order_notional: Decimal = Field(
         default=Decimal("25"), gt=0
+    )
+    # Safety cap for a sealed position that never found a 99c buyer. A held
+    # sealed outcome is a physical fact and normally rides to settlement at
+    # 1.00 -- but if a fresh cycle shows the station reading no longer supports
+    # the seal AND the position has been open past this many seconds, exit at
+    # the live bid now rather than waiting for the price to also collapse below
+    # the stop-loss threshold. Closes the gap where a broken seal that has not
+    # yet cratered the mark sits unbounded. 0 disables. Default 2.5h.
+    paper_hold_to_resolution_max_hold_seconds: int = Field(
+        default=9000, ge=0, le=86_400
     )
     # A unanimous, fresh multi-model ensemble may cross an economically valid
     # visible ask and then rest the full exit at 99c. This does not

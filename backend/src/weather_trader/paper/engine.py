@@ -2736,6 +2736,40 @@ class PaperTradingEngine:
                 candidate is not None
                 and self._position_data_still_supports_outcome(candidate)
             )
+            # Time-capped safety net for a sealed hold that never flipped to
+            # 0.99. Normally such a position rides to settlement at 1.00 and the
+            # price-based stop-loss stays disabled while the station reading
+            # still supports it. The gap: a seal that has quietly lapsed (a
+            # fresh cycle no longer confirms it) but whose bid has not yet
+            # fallen to the stop-loss threshold would otherwise sit unbounded.
+            # Past this age, with a fresh informative cycle showing the seal
+            # unsupported and no 0.99 buyer, take the live bid now. Only touches
+            # positions that entered on a seal/first-mover confirmation.
+            hold_cap_seconds = self._settings.paper_hold_to_resolution_max_hold_seconds
+            entered_on_seal = bool(
+                position.first_mover_tier != "none" or position.confirming_sources
+            )
+            if (
+                hold_cap_seconds > 0
+                and entered_on_seal
+                and confirmation_elapsed
+                and candidate is not None
+                and not data_still_supports_entry
+                and fresh_post_entry_book
+                and best_bid is not None
+                and best_bid < self._settings.paper_exit_final
+                and (now - position.opened_at).total_seconds() >= hold_cap_seconds
+            ):
+                self._close(
+                    market_id,
+                    updated,
+                    updated.shares,
+                    best_bid,
+                    now,
+                    "hold_to_resolution_seal_lapsed_exit",
+                )
+                closed += 1
+                continue
             stop_loss_since = position.stop_loss_since
             stop_loss_ready = False
             if self._settings.paper_stop_loss_enabled and confirmation_elapsed:

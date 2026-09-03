@@ -508,7 +508,9 @@ class DiscoveryRuntime:
         self._paper_checkwx_corroboration_station_count = 0
         self._paper_checkwx_corroboration_covered_station_count = 0
         self._paper_checkwx_corroboration_effective_interval_seconds: float | None = None
+        self._paper_checkwx_corroboration_priority_station_count = 0
         self._checkwx_corroboration_refreshed_at: datetime | None = None
+        self._checkwx_corroboration_full_refreshed_at: datetime | None = None
         self._paper_forecast_refresh_error: str | None = None
         self._paper_forecast_refresh_ms: float | None = None
         self._paper_resolution_last_checked_at: datetime | None = None
@@ -1022,12 +1024,23 @@ class DiscoveryRuntime:
         across the day against the same budget as the fast-lane fallback use.
         """
 
-        interval = self._settings.checkwx_corroboration_refresh_seconds
+        interval = float(self._settings.checkwx_corroboration_refresh_seconds)
         while True:
             try:
                 if self._checkwx_corroboration is not None:
                     now = datetime.now(UTC)
                     station_ids = self._active_observation_station_ids(now)
+                    self._paper_checkwx_corroboration_station_count = len(station_ids)
+                    priority_cfg = (
+                        self._settings.checkwx_corroboration_priority_refresh_seconds
+                    )
+                    # Between full sweeps the loop ticks at the priority cadence;
+                    # with no priority lane it ticks at the full-sweep cadence.
+                    base_interval = (
+                        float(priority_cfg)
+                        if priority_cfg > 0
+                        else float(self._settings.checkwx_corroboration_refresh_seconds)
+                    )
                     station_count = min(
                         len(station_ids), self._checkwx_corroboration.station_limit
                     )
@@ -1039,28 +1052,38 @@ class DiscoveryRuntime:
                         if budget
                         else 0.0
                     )
-                    interval = max(
-                        self._settings.checkwx_corroboration_refresh_seconds,
-                        budget_interval,
-                    )
+                    interval = max(base_interval, budget_interval)
                     self._paper_checkwx_corroboration_effective_interval_seconds = interval
-                    self._paper_checkwx_corroboration_station_count = len(station_ids)
-                    if (
-                        self._checkwx_corroboration_refreshed_at is None
-                        or (now - self._checkwx_corroboration_refreshed_at).total_seconds()
-                        >= interval
-                    ) and station_ids:
-                        observations = (
-                            await self._checkwx_corroboration.latest_observations_for_stations(
-                                station_ids
+                    if station_ids:
+                        full_due = (
+                            priority_cfg <= 0
+                            or self._checkwx_corroboration_full_refreshed_at is None
+                            or (
+                                now - self._checkwx_corroboration_full_refreshed_at
+                            ).total_seconds()
+                            >= self._settings.checkwx_corroboration_refresh_seconds
+                        )
+                        if full_due:
+                            targets = station_ids
+                        else:
+                            targets = self._priority_observation_station_ids(now)
+                            self._paper_checkwx_corroboration_priority_station_count = len(
+                                targets
                             )
-                        )
-                        self._ingest_weather_observations(observations, now)
-                        self._paper_checkwx_corroboration_covered_station_count = len(
-                            observations
-                        )
-                        self._paper_checkwx_corroboration_refresh_error = None
-                        self._checkwx_corroboration_refreshed_at = now
+                        if targets:
+                            observations = (
+                                await self._checkwx_corroboration.latest_observations_for_stations(
+                                    targets
+                                )
+                            )
+                            self._ingest_weather_observations(observations, now)
+                            self._paper_checkwx_corroboration_refresh_error = None
+                            self._checkwx_corroboration_refreshed_at = now
+                            if full_due:
+                                self._paper_checkwx_corroboration_covered_station_count = (
+                                    len(observations)
+                                )
+                                self._checkwx_corroboration_full_refreshed_at = now
             except Exception as exc:  # noqa: BLE001 - keep comparison task alive
                 self._paper_checkwx_corroboration_refresh_error = type(exc).__name__
                 logger.warning(
@@ -4252,6 +4275,9 @@ class DiscoveryRuntime:
             ),
             "paper_checkwx_corroboration_effective_interval_seconds": (
                 self._paper_checkwx_corroboration_effective_interval_seconds
+            ),
+            "paper_checkwx_corroboration_priority_station_count": (
+                self._paper_checkwx_corroboration_priority_station_count
             ),
             "paper_twc_fast_compared_station_count": len(twc_fast_pairs),
             "paper_twc_fast_temperature_match_count": sum(
