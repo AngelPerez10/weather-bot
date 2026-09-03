@@ -184,9 +184,9 @@ class TelegramNotifier:
     def _menu_markup() -> dict[str, object]:
         return {
             "keyboard": [
-                [{"text": "/estado"}, {"text": "/hoy"}],
+                [{"text": "/estado"}, {"text": "/diagnostico"}],
                 [{"text": "/posiciones"}, {"text": "/ordenes"}],
-                [{"text": "/ayuda"}],
+                [{"text": "/hoy"}, {"text": "/ayuda"}],
             ],
             "resize_keyboard": True,
             "is_persistent": True,

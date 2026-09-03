@@ -1,0 +1,255 @@
+"""The `/diagnostico` command and the enriched `/posiciones` view.
+
+`/diagnostico` exists to answer two operator questions that `/estado` cannot:
+"is the bot healthy" and "why is it not trading". Both answers are derived from
+the same `health()` payload that `/healthz` serves, so the chat view and the
+HTTP view can never disagree.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from weather_trader.config import Settings
+from weather_trader.domain.models import ResolutionSpec
+from weather_trader.paper.models import PaperPosition
+from weather_trader.runtime import DiscoveryRuntime
+
+
+class _StubReadModel:
+    specs: dict[str, ResolutionSpec] = {}
+
+
+class _StubPaperEngine:
+    def __init__(self, positions: dict[str, PaperPosition]) -> None:
+        self.positions = positions
+        self.orders: dict[str, object] = {}
+        self.closed_trades: tuple[object, ...] = ()
+
+
+_HEALTHY: dict[str, str | int | float | None] = {
+    "status": "ok",
+    "paper_last_error": None,
+    "paper_cycle_ms": 260.4,
+    "paper_reaction_latency_ms": 75.5,
+    "paper_cycle_stale": 0,
+    "paper_market_stream_connected_connections": 6,
+    "paper_market_stream_connections": 6,
+    "paper_market_stream_reconnects": 2,
+    "paper_market_stream_desync_repairs": 62,
+    "paper_fresh_book_count": 2112,
+    "paper_stale_or_desynchronized_book_count": 0,
+    "paper_clob_latency_p50_ms": 156.0,
+    "paper_clob_latency_p95_ms": 214.0,
+    "paper_clob_throttled_responses": 0,
+    "paper_clob_request_count": 32194,
+    "paper_hot_weather_station_count": 20,
+    "paper_weather_station_count": 48,
+    "paper_primary_source_trigger_delay_seconds": 2.4,
+    "paper_primary_source_page_lag_min_seconds": 728.9,
+    "paper_discovered_market_count": 1100,
+    "paper_candidate_count": 2112,
+    "paper_recent_signal_count": 500,
+    "paper_recent_authorized_signal_count": 0,
+    "paper_recent_top_rejection_reasons": "monotonic_confirmation_required:449,quantum_gate:7",
+    "paper_persistence_queue_depth": 0,
+    "paper_persistence_queue_capacity": 64,
+    "paper_persistence_dropped_batches": 0,
+    "paper_orphan_position_count": 0,
+    "paper_closed_trade_count": 5,
+    "paper_closed_trade_win_count": 5,
+    "paper_quarantined_station_ids": "ZGSZ",
+    "paper_blind_station_ids": "",
+}
+
+
+def _runtime_with_health(**overrides: object) -> DiscoveryRuntime:
+    runtime = object.__new__(DiscoveryRuntime)
+    payload = {**_HEALTHY, **overrides}
+    runtime.health = lambda: payload  # type: ignore[method-assign,assignment]
+    return runtime
+
+
+async def test_diagnostics_reports_all_clear_when_nothing_is_wrong() -> None:
+    reply = await _runtime_with_health()._handle_telegram_command("/diagnostico")
+
+    assert isinstance(reply, str)
+    assert "Todo en orden" in reply
+    assert "🔴" not in reply
+    # Every section the operator relies on is present.
+    for section in ("MOTOR", "MERCADO", "CLIMA", "POR QUÉ NO OPERA", "PERSISTENCIA"):
+        assert section in reply
+    assert "Sin throttling" in reply
+
+
+async def test_diagnostics_names_the_failing_component() -> None:
+    reply = await _runtime_with_health(
+        status="degraded",
+        paper_weather_refresh_error="connect timeout",
+        paper_market_stream_connected_connections=4,
+    )._handle_telegram_command("/diagnostico")
+
+    assert isinstance(reply, str)
+    assert "Con problemas" in reply
+    # Naming the component is the whole point -- a bare "degraded" is not
+    # actionable.
+    assert "clima: connect timeout" in reply
+    assert "WebSocket 4/6" in reply
+
+
+async def test_diagnostics_flags_silent_throttling() -> None:
+    """Polymarket queues instead of rejecting, so p95 is the only signal.
+
+    A rate problem never increments an error counter: it shows up as latency
+    with `throttled` still at zero, which is exactly what this warns about.
+    """
+
+    reply = await _runtime_with_health(
+        paper_clob_latency_p95_ms=1800.0,
+        paper_clob_throttled_responses=0,
+    )._handle_telegram_command("/diagnostico")
+
+    assert isinstance(reply, str)
+    assert "Atención" in reply
+    assert "posible encolado" in reply
+
+
+async def test_diagnostics_counts_a_real_429_as_a_problem_not_a_warning() -> None:
+    reply = await _runtime_with_health(
+        paper_clob_throttled_responses=12
+    )._handle_telegram_command("/diagnostico")
+
+    assert isinstance(reply, str)
+    assert "Con problemas" in reply
+    assert "CLOB throttled ×12" in reply
+
+
+async def test_diagnostics_translates_known_gates_and_passes_unknown_ones_through() -> None:
+    reply = await _runtime_with_health()._handle_telegram_command("/diagnostico")
+
+    assert isinstance(reply, str)
+    assert "falta confirmación monotónica" in reply
+    assert "×449" in reply
+    # An unrecognised gate must stay diagnosable rather than collapse into a
+    # vague label.
+    assert "quantum_gate" in reply
+
+
+async def test_salud_is_an_alias_for_diagnostico() -> None:
+    reply = await _runtime_with_health()._handle_telegram_command("/salud")
+
+    assert isinstance(reply, str)
+    assert "DIAGNÓSTICO" in reply
+
+
+def _position(
+    index: int,
+    now: datetime,
+    *,
+    unrealized: str = "-0.10",
+    tier: str = "none",
+    sources: tuple[str, ...] = (),
+    stop_since: datetime | None = None,
+) -> PaperPosition:
+    return PaperPosition(
+        position_id=f"pos-{index}",
+        market_id=f"market-{index}",
+        token_id=f"token-{index}",
+        title=f"Will the highest temperature in City{index} be 30°C on August 30?",
+        city=f"City{index}",
+        target_date=date(2026, 8, 30),
+        outcome="No",
+        opened_at=now - timedelta(minutes=10),
+        shares=Decimal("10.5"),
+        average_entry=Decimal("0.97"),
+        cost_basis=Decimal("10.19"),
+        mark_price=Decimal("0.96"),
+        unrealized_pnl=Decimal(unrealized),
+        best_bid=Decimal("0.96"),
+        best_ask=Decimal("0.98"),
+        first_mover_tier=tier,  # type: ignore[arg-type]
+        confirming_sources=sources,
+        stop_loss_since=stop_since,
+    )
+
+
+def _positions_runtime(positions: dict[str, PaperPosition]) -> DiscoveryRuntime:
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._read_model = _StubReadModel()  # type: ignore[assignment]
+    runtime._paper = _StubPaperEngine(positions)  # type: ignore[assignment]
+    return runtime
+
+
+async def test_positions_lead_with_a_portfolio_total() -> None:
+    """Exposure must be readable without adding up the blocks by hand."""
+
+    now = datetime(2026, 8, 30, 12, tzinfo=UTC)
+    runtime = _positions_runtime(
+        {f"pos-{i}": _position(i, now, unrealized="-0.10") for i in range(3)}
+    )
+
+    reply = await runtime._handle_telegram_command("/posiciones")
+    combined = reply if isinstance(reply, str) else "\n".join(reply)
+
+    assert "<b>3</b> abiertas" in combined
+    assert "$30.57" in combined  # 3 x 10.19 deployed
+    assert "-0.30" in combined  # 3 x -0.10 open P&L
+    # A percentage, because the same -$0.30 means different things at
+    # different position sizes.
+    assert "%" in combined
+
+
+async def test_positions_distinguish_a_sealed_position_from_a_forecast_one() -> None:
+    """The same red number is exit-speed risk on one and being wrong on the other."""
+
+    now = datetime(2026, 8, 30, 12, tzinfo=UTC)
+    runtime = _positions_runtime(
+        {
+            "sealed": _position(
+                1, now, tier="two_source", sources=("nws_tgftp_metar", "checkwx_metar")
+            ),
+            "forecast": _position(2, now),
+        }
+    )
+
+    reply = await runtime._handle_telegram_command("/posiciones")
+    combined = reply if isinstance(reply, str) else "\n".join(reply)
+
+    assert "Sellada" in combined
+    assert "dos fuentes" in combined
+    assert "nws_tgftp_metar" in combined
+    assert "Sin sellar" in combined
+    assert "Selladas</b>  1/2" in combined
+
+
+async def test_positions_surface_an_active_stop_loss_countdown() -> None:
+    now = datetime(2026, 8, 30, 12, tzinfo=UTC)
+    runtime = _positions_runtime(
+        {"stopping": _position(1, now, stop_since=now - timedelta(seconds=25))}
+    )
+
+    reply = await runtime._handle_telegram_command("/posiciones")
+    combined = reply if isinstance(reply, str) else "\n".join(reply)
+
+    assert "Stop-loss contando" in combined
+    assert "stop activo" in combined
+
+
+@pytest.mark.parametrize("command", ["/posiciones", "/diagnostico"])
+async def test_replies_stay_within_telegram_limits(command: str) -> None:
+    now = datetime(2026, 8, 30, 12, tzinfo=UTC)
+    if command == "/posiciones":
+        runtime = _positions_runtime(
+            {f"pos-{i}": _position(i, now) for i in range(14)}
+        )
+    else:
+        runtime = _runtime_with_health()
+
+    reply = await runtime._handle_telegram_command(command)
+
+    for page in reply if isinstance(reply, list) else [reply]:
+        assert len(page) <= 4096

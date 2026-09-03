@@ -147,6 +147,76 @@ def _position_exit_status(value: str) -> str:
     }.get(value, "Salida publicada a 99¢")
 
 
+def _diag_seconds(value: float | None) -> str:
+    """Render a lag/delay that can span seconds to hours, or be absent.
+
+    Sub-minute values keep a decimal: these are latency numbers where 2.4s and
+    3.4s are a meaningful difference that whole seconds would erase.
+    """
+
+    if value is None:
+        return "—"
+    return f"{value:.1f}s" if value < 60 else _short_duration(value)
+
+
+def _rejection_reason_text(reason: str) -> str:
+    """Translate the most common gate codes; unknown ones pass through raw.
+
+    Falling back to the code rather than to a vague label keeps a new gate
+    diagnosable the day it ships, instead of silently reading as "otro".
+    """
+
+    return {
+        "monotonic_confirmation_required": "falta confirmación monotónica",
+        "intraday_probability_not_monotonic_confirmation": "probabilidad intradía, no sello",
+        "high_confidence_confirmation_required": "falta confirmación de alta confianza",
+        "rapid_exit_book_not_ready": "libro de salida rápida no listo",
+        "rapid_exit_flow_too_slow": "flujo comprador demasiado lento",
+        "rapid_exit_structural_confirmation_missing": "estructura de salida sin confirmar",
+        "net_edge_below_threshold": "margen neto bajo el umbral",
+        "non_positive_expected_value": "valor esperado no positivo",
+        "entry_has_no_net_round_trip_profit": "sin ganancia neta ida y vuelta",
+        "spread_too_wide": "spread demasiado ancho",
+        "entry_book_stale": "libro de entrada rancio",
+        "orderbook_desynchronized": "libro desincronizado",
+        "primary_source_confirmation_unavailable": "fuente contractual no disponible",
+        "resolution_confidence_too_low": "confianza de resolución baja",
+        "station_disagreement": "desacuerdo entre estaciones",
+        "hourly_only_market_requires_contractual_seal": "mercado horario exige sello contractual",
+        "strict_price_requires_probability_0.999": "precio >98¢ exige probabilidad 0.999",
+        "monotonic_entry_contradicts_market_consensus": "contradice el consenso del mercado",
+    }.get(reason.strip(), reason.strip())
+
+
+def _position_is_sealed(position: PaperPosition) -> bool:
+    """Whether the entry rests on a physical fact rather than a forecast.
+
+    A sealed position's outcome is already recorded and irreversible, so a
+    falling bid is exit-speed risk. An unsealed one can still be wrong, which
+    is the distinction that decides how worried to be about the same red number.
+    """
+
+    return position.first_mover_tier != "none" or bool(position.confirming_sources)
+
+
+def _position_risk_line(position: PaperPosition, now: datetime) -> str:
+    """One line naming what actually protects (or threatens) the position."""
+
+    if position.stop_loss_since is not None:
+        held = _short_duration((now - position.stop_loss_since).total_seconds())
+        return f"⚠️ <b>Stop-loss contando</b> desde hace {held}"
+    if _position_is_sealed(position):
+        tier = {
+            "contractual": "fuente contractual",
+            "two_source": "dos fuentes",
+            "single_source": "una fuente",
+        }.get(position.first_mover_tier, position.first_mover_tier)
+        sources = ", ".join(position.confirming_sources[:3])
+        detail = f" · {_telegram_text(sources)}" if sources else ""
+        return f"🔒 <b>Sellada</b> ({_telegram_text(tier)}){detail}"
+    return "🔮 <b>Sin sellar</b> · entrada por pronóstico, stop-loss activo"
+
+
 def _short_duration(seconds: float) -> str:
     """Return a compact duration that stays readable at every scale."""
 
@@ -3662,6 +3732,165 @@ class DiscoveryRuntime:
         )
         self._telegram_summary_dates.add(summary_date)
 
+    def _telegram_diagnostics(self) -> str:
+        """Operator-facing health report: is the bot well, and if not, where.
+
+        Built from the same `health()` payload that `/healthz` serves, so the
+        chat view and the HTTP view can never disagree. The verdict at the top
+        is derived from concrete checks rather than restating `status`, and the
+        rejection breakdown is included because "why is it not trading" is the
+        question this command actually gets asked.
+        """
+
+        report = self.health()
+
+        def number(key: str) -> float | None:
+            value = report.get(key)
+            return float(value) if isinstance(value, int | float) else None
+
+        def milliseconds(key: str) -> str:
+            value = number(key)
+            return f"{value:.0f} ms" if value is not None else "—"
+
+        def integer(key: str) -> int:
+            value = number(key)
+            return int(value) if value is not None else 0
+
+        problems: list[str] = []
+        warnings: list[str] = []
+
+        error_keys = {
+            "paper_last_error": "ciclo",
+            "paper_weather_refresh_error": "clima",
+            "paper_hot_weather_refresh_error": "clima rápido",
+            "paper_fast_weather_refresh_error": "clima 3s",
+            "paper_primary_source_refresh_error": "fuente contractual",
+            "paper_forecast_refresh_error": "pronóstico",
+            "paper_market_stream_error": "WebSocket",
+            "paper_persistence_error": "persistencia",
+            "paper_resolution_error": "resolución",
+        }
+        for key, label in error_keys.items():
+            value = report.get(key)
+            if value:
+                problems.append(f"{label}: {_telegram_text(value)}")
+
+        connected = integer("paper_market_stream_connected_connections")
+        expected = integer("paper_market_stream_connections")
+        if expected and connected < expected:
+            problems.append(f"WebSocket {connected}/{expected}")
+        if integer("paper_cycle_stale"):
+            problems.append("ciclo estancado")
+
+        throttled = integer("paper_clob_throttled_responses")
+        if throttled:
+            problems.append(f"CLOB throttled ×{throttled}")
+        # Polymarket queues rather than rejecting, so throttling shows up as
+        # latency with the error counter still at zero.
+        p95 = number("paper_clob_latency_p95_ms")
+        if throttled == 0 and p95 is not None and p95 > 1000:
+            warnings.append(f"CLOB p95 alto ({p95:.0f} ms) sin 429 — posible encolado")
+        queue_depth = integer("paper_persistence_queue_depth")
+        queue_capacity = integer("paper_persistence_queue_capacity")
+        if queue_capacity and queue_depth > queue_capacity // 2:
+            warnings.append(f"cola de persistencia {queue_depth}/{queue_capacity}")
+        if integer("paper_persistence_dropped_batches"):
+            problems.append(
+                f"lotes de persistencia descartados ×{integer('paper_persistence_dropped_batches')}"
+            )
+        if integer("paper_orphan_position_count"):
+            problems.append(f"posiciones huérfanas ×{integer('paper_orphan_position_count')}")
+
+        if problems:
+            verdict = f"🔴 <b>Con problemas</b> · {len(problems)}"
+        elif warnings:
+            verdict = f"🟠 <b>Atención</b> · {len(warnings)}"
+        else:
+            verdict = "🟢 <b>Todo en orden</b>"
+
+        lines = [
+            "<b>🩺 DIAGNÓSTICO DEL BOT · PAPER</b>",
+            "<code>🧪 SHADOW MODE</code>",
+            "━━━━━━━━━━━━━━━━━━",
+            f"{verdict}  ·  estado <code>{_telegram_text(report.get('status'))}</code>",
+        ]
+        for problem in problems:
+            lines.append(f"  🔴 {problem}")
+        for warning in warnings:
+            lines.append(f"  🟠 {warning}")
+
+        lines.extend(
+            (
+                "",
+                "<b>⚙️ MOTOR</b>",
+                f"⏱ Ciclo <code>{milliseconds('paper_cycle_ms')}</code>"
+                f"  ·  reacción <code>{milliseconds('paper_reaction_latency_ms')}</code>",
+                f"🎛 Mercados <code>{integer('paper_discovered_market_count')}</code>"
+                f"  ·  candidatos <code>{integer('paper_candidate_count')}</code>",
+                "",
+                "<b>📡 MERCADO</b>",
+                f"🔌 WebSocket <code>{connected}/{expected}</code>"
+                f"  ·  reconexiones <code>{integer('paper_market_stream_reconnects')}</code>",
+                f"📚 Libros <code>{integer('paper_fresh_book_count')}</code> frescos"
+                f"  ·  <code>{integer('paper_stale_or_desynchronized_book_count')}</code> rancios",
+                f"🔧 Reparaciones desync <code>{integer('paper_market_stream_desync_repairs')}</code>",
+                f"🌐 CLOB p50 <code>{milliseconds('paper_clob_latency_p50_ms')}</code>"
+                f"  ·  p95 <code>{milliseconds('paper_clob_latency_p95_ms')}</code>",
+                (
+                    f"✅ Sin throttling ({integer('paper_clob_request_count')} peticiones)"
+                    if throttled == 0
+                    else f"🔴 Throttled ×{throttled}"
+                ),
+                "",
+                "<b>🌡 CLIMA</b>",
+                f"🔥 Carril caliente <code>{integer('paper_hot_weather_station_count')}</code>"
+                f"  ·  estaciones <code>{integer('paper_weather_station_count')}</code>",
+                f"⚡ Disparo contractual "
+                f"<code>{_diag_seconds(number('paper_primary_source_trigger_delay_seconds'))}</code>",
+                f"📄 Retraso mínimo de página "
+                f"<code>{_diag_seconds(number('paper_primary_source_page_lag_min_seconds'))}</code>",
+            )
+        )
+        blind = report.get("paper_blind_station_ids")
+        quarantined = report.get("paper_quarantined_station_ids")
+        if quarantined:
+            lines.append(f"🚫 En cuarentena  <code>{_telegram_text(quarantined)}</code>")
+        if blind:
+            lines.append(f"🙈 Sin dato contractual  <code>{_telegram_text(blind)}</code>")
+
+        lines.extend(
+            (
+                "",
+                "<b>🎯 POR QUÉ NO OPERA</b>",
+                f"🔔 Señales <code>{integer('paper_recent_signal_count')}</code>"
+                f"  ·  autorizadas <code>{integer('paper_recent_authorized_signal_count')}</code>",
+            )
+        )
+        raw_reasons = report.get("paper_recent_top_rejection_reasons")
+        if isinstance(raw_reasons, str) and raw_reasons:
+            for entry in raw_reasons.split(",")[:5]:
+                reason, _, count = entry.partition(":")
+                lines.append(
+                    f"  · {_telegram_text(_rejection_reason_text(reason))}"
+                    f"  <code>×{_telegram_text(count or '?')}</code>"
+                )
+        else:
+            lines.append("  · sin rechazos registrados")
+
+        lines.extend(
+            (
+                "",
+                "<b>💾 PERSISTENCIA</b>",
+                f"📥 Cola <code>{queue_depth}/{queue_capacity}</code>"
+                f"  ·  descartados <code>{integer('paper_persistence_dropped_batches')}</code>",
+                "",
+                f"🧾 <b>Historial</b>  {integer('paper_closed_trade_count')} cerradas"
+                f"  ·  ✅ {integer('paper_closed_trade_win_count')} ganadas",
+                "🔒 <i>El envío de órdenes reales continúa deshabilitado.</i>",
+            )
+        )
+        return "\n".join(lines)
+
     async def _handle_telegram_command(self, raw_command: str) -> str | list[str]:
         command = raw_command.strip().split(maxsplit=1)[0].casefold().split("@", 1)[0]
         if command in {"/ayuda", "/help", "/start"}:
@@ -3670,11 +3899,14 @@ class DiscoveryRuntime:
                 "━━━━━━━━━━━━━━━━━━\n"
                 "<b>Comandos disponibles</b>\n"
                 "<code>/estado</code> · banca y P&amp;L\n"
+                "<code>/diagnostico</code> · salud del bot y por qué no opera\n"
                 "<code>/hoy</code> · operaciones cerradas\n"
                 "<code>/posiciones</code> · posiciones abiertas\n"
                 "<code>/ordenes</code> · órdenes abiertas\n"
                 "<code>/ayuda</code> · esta ayuda"
             )
+        if command in {"/diagnostico", "/diagnóstico", "/salud"}:
+            return self._telegram_diagnostics()
         if command == "/estado":
             account = self._paper.account()
             readiness = self.execution_readiness()
@@ -3775,17 +4007,44 @@ class DiscoveryRuntime:
                             f"<code>{pnl_sign}${trade.pnl:.2f}</code>  · {trade.exit_price:.2f}"
                         )
                 return "\n".join(lines)
+            now = datetime.now(UTC)
+            positions = list(self._paper.positions.values())
+            # A portfolio total answers "how exposed am I right now" without
+            # making the reader add up the blocks below by hand.
+            deployed = sum((item.cost_basis for item in positions), Decimal(0))
+            open_pnl = sum((item.unrealized_pnl for item in positions), Decimal(0))
+            open_pct = (open_pnl / deployed * 100) if deployed > 0 else Decimal(0)
+            sealed_count = sum(1 for item in positions if _position_is_sealed(item))
+            stopping = sum(1 for item in positions if item.stop_loss_since is not None)
             header = [
                 "<b>📦 POSICIONES ABIERTAS · PAPER</b>",
                 "<code>🧪 SHADOW MODE · seguimiento en tiempo real</code>",
                 "━━━━━━━━━━━━━━━━━━",
+                f"📦 <b>{len(positions)}</b> abiertas"
+                f"  ·  🔥 <code>${deployed:.2f}</code> desplegado",
+                f"{'🟢' if open_pnl >= 0 else '🔴'} <b>P&amp;L abierto</b>"
+                f"  <code>{open_pnl:+.2f}</code>  (<code>{open_pct:+.1f}%</code>)",
+                f"🔒 <b>Selladas</b>  {sealed_count}/{len(positions)}"
+                + (f"  ·  ⚠️ <b>stop activo</b>  {stopping}" if stopping else ""),
+                "━━━━━━━━━━━━━━━━━━",
             ]
-            now = datetime.now(UTC)
             blocks: list[list[str]] = []
-            for index, position in enumerate(self._paper.positions.values(), start=1):
+            for index, position in enumerate(positions, start=1):
                 best_bid = f"{position.best_bid:.2f}" if position.best_bid is not None else "—"
                 best_ask = f"{position.best_ask:.2f}" if position.best_ask is not None else "—"
                 pnl_icon = "🟢" if position.unrealized_pnl >= 0 else "🔴"
+                # Dollars alone do not say whether a move is material: the same
+                # -$2 is noise on a $60 position and a rout on a $5 one.
+                pnl_pct = (
+                    position.unrealized_pnl / position.cost_basis * 100
+                    if position.cost_basis > 0
+                    else Decimal(0)
+                )
+                gap = (
+                    f"  ·  faltan {position.exit_order_price - position.best_bid:.2f}"
+                    if position.best_bid is not None
+                    else ""
+                )
                 # Grouped as one line per topic (dinero, clima, libro, estado)
                 # with a blank line to separate the question from the facts,
                 # rather than one emoji-labeled line per individual field --
@@ -3796,8 +4055,10 @@ class DiscoveryRuntime:
                         f"<i>{_telegram_text(position.title)}</i>",
                         "",
                         f"{pnl_icon} <b>{position.unrealized_pnl:+.2f}</b>"
+                        f" (<code>{pnl_pct:+.1f}%</code>)"
                         f"  ·  {position.shares:.2f} acciones @ {position.average_entry:.2f}"
-                        f" → objetivo {position.exit_order_price:.2f}",
+                        f" → objetivo {position.exit_order_price:.2f}{gap}",
+                        _position_risk_line(position, now),
                         *self._cached_position_observation_text(position, now),
                         f"📊 Compra {best_bid} / Venta {best_ask}"
                         f"  ·  cola delante {position.exit_queue_ahead_shares:.2f}",
