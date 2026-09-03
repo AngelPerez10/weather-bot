@@ -3397,3 +3397,51 @@ def test_probabilistic_entries_are_paced_not_bursted_from_one_forecast_batch() -
     engine.cycle(still_pending, later)
 
     assert engine.account(later).open_positions == 2
+
+
+def test_paused_market_update_blocks_entries_but_keeps_exit_management() -> None:
+    """The operator pause (/pausar) on the WebSocket reactor path.
+
+    The reactor is where most positions actually open, so gating `cycle` alone
+    would have left the kill switch leaking entries between REST cycles. The
+    exit half must keep running: walking away from open positions is more
+    dangerous than holding them.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+
+    paused = _candidate(now, ".94", ".95")
+    engine.market_update(
+        [paused],
+        {paused.token_id: paused.book},
+        now,
+        allow_new_entries=False,
+    )
+    assert engine.account(now).open_orders == 0
+    assert engine.account(now).open_positions == 0
+
+    # Unpaused, the very same book does open a position -- proving the block
+    # above came from the pause and not from the candidate being unattractive.
+    engine.cycle([_candidate(now, ".94", ".95")], now)
+    fill_time = now + timedelta(seconds=15)
+    engine.cycle(
+        [_candidate(fill_time, ".93", ".94")],
+        fill_time,
+        [MarketTrade("no", Decimal("0.94"), Decimal(20), "SELL", fill_time)],
+    )
+    assert engine.account(fill_time).open_positions == 1
+
+    exit_time = fill_time + timedelta(seconds=5)
+    exiting = _candidate(exit_time, ".99", "1.00", bid_size="20")
+    engine.market_update(
+        [exiting],
+        {exiting.token_id: exiting.book},
+        exit_time,
+        allow_new_entries=False,
+    )
+
+    assert engine.account(exit_time).open_positions == 0
+    assert engine.closed_trades[-1].exit_price == Decimal("0.99")

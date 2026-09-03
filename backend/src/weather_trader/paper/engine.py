@@ -233,6 +233,7 @@ class PaperTradingEngine:
         allow_new_entries: bool = True,
         evaluate_entries: bool = True,
         entry_candidates: list[PaperCandidate] | None = None,
+        entry_block_reason: str = "market_stream_disconnected",
     ) -> tuple[bool, tuple[PaperSignal, ...]]:
         decision_time = now or datetime.now(UTC)
         books = {item.token_id: item.book for item in candidates}
@@ -261,7 +262,7 @@ class PaperTradingEngine:
                 else set()
             )
         else:
-            self._cancel_open_entry_orders("market_stream_disconnected")
+            self._cancel_open_entry_orders(entry_block_reason)
             new_order_ids = set()
         self._process_new_orders_and_exit(
             books, decision_time, new_order_ids, candidates_by_token
@@ -289,8 +290,15 @@ class PaperTradingEngine:
         books: dict[str, LocalOrderBook],
         now: datetime | None = None,
         trades: list[MarketTrade] | None = None,
+        *,
+        allow_new_entries: bool = True,
     ) -> tuple[bool, tuple[PaperSignal, ...]]:
-        """React to one WebSocket update without waiting for the REST cycle."""
+        """React to one WebSocket update without waiting for the REST cycle.
+
+        `allow_new_entries=False` stops opening while every exit path below
+        keeps running, which is what an operator pause has to mean: walking
+        away from open positions is more dangerous than holding them.
+        """
 
         decision_time = now or datetime.now(UTC)
         candidates_by_token = {item.token_id: item for item in candidates}
@@ -313,7 +321,11 @@ class PaperTradingEngine:
             market_trades,
             cancel_missing_books=False,
         )
-        new_order_ids = self._evaluate_entries(candidates, decision_time)
+        new_order_ids = (
+            self._evaluate_entries(candidates, decision_time)
+            if allow_new_entries
+            else set()
+        )
         self._process_new_orders_and_exit(
             books, decision_time, new_order_ids, candidates_by_token
         )
