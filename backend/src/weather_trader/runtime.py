@@ -92,6 +92,9 @@ def _telegram_text(value: object) -> str:
 # below the hard cap covers multi-unit emoji and keeps the arithmetic simple.
 _TELEGRAM_MESSAGE_BUDGET = 3500
 
+# Sentinel for memo dictionaries whose stored value can legitimately be None.
+_MISSING: object = object()
+
 
 def _paginate_telegram_blocks(
     header: list[str], blocks: list[list[str]]
@@ -429,6 +432,18 @@ class DiscoveryRuntime:
         self._dry_run_mirrored_trade_ids: set[str] = set()
         self._telegram_summary_dates: set[date] = set()
         self._weather_cache: dict[tuple[str, datetime], Observation] = {}
+        # `_extrema` is called once per live market each cycle (~1k calls) but
+        # only ever resolves ~50 distinct (station, timezone, date) triples, and
+        # each call used to linearly scan the whole 54h observation cache with a
+        # per-row timezone conversion. Bump `_weather_cache_revision` on every
+        # mutation of `_weather_cache`; the station index and the extrema memo
+        # below are both rebuilt lazily only when that revision moves, so a run
+        # of cycles between weather refreshes reuses the work.
+        self._weather_cache_revision = 0
+        self._weather_cache_by_station: dict[str, list[Observation]] = {}
+        self._weather_cache_index_revision = -1
+        self._extrema_memo: dict[tuple[str, str, date], StationExtrema | None] = {}
+        self._extrema_memo_revision = -1
         # TWC Currents On Demand is blended data. Keep it outside the execution
         # extrema cache so it can accelerate WU refreshes without silently
         # becoming contractual evidence.
@@ -2485,9 +2500,12 @@ class DiscoveryRuntime:
                 weather_changed = True
                 changed_station_ids.add(observation.station_id.upper())
         cutoff = now - timedelta(hours=54)
-        self._weather_cache = {
+        pruned = {
             key: value for key, value in self._weather_cache.items() if value.observed_at >= cutoff
         }
+        if weather_changed or len(pruned) != len(self._weather_cache):
+            self._weather_cache_revision = getattr(self, "_weather_cache_revision", 0) + 1
+        self._weather_cache = pruned
         if (
             changed_station_ids
             and getattr(self, "_primary_source_full_refreshed_at", None) is not None
@@ -2637,13 +2655,40 @@ class DiscoveryRuntime:
             return False
         return spec.local_date == local_date
 
+    def _weather_rows_for_station(self, station_id: str) -> list[Observation]:
+        """Observations for one station, indexed so `_extrema` need not scan the
+        whole cache. Rebuilt only when `_weather_cache_revision` moves."""
+
+        revision = getattr(self, "_weather_cache_revision", 0)
+        if getattr(self, "_weather_cache_index_revision", None) != revision:
+            index: dict[str, list[Observation]] = {}
+            for (cached_station, _), item in self._weather_cache.items():
+                index.setdefault(cached_station, []).append(item)
+            self._weather_cache_by_station = index
+            self._weather_cache_index_revision = revision
+        return self._weather_cache_by_station.get(station_id, [])
+
     def _extrema(self, station_id: str, timezone: str, target_date: date) -> StationExtrema | None:
+        revision = getattr(self, "_weather_cache_revision", 0)
+        if getattr(self, "_extrema_memo_revision", None) != revision:
+            self._extrema_memo = {}
+            self._extrema_memo_revision = revision
+        memo_key = (station_id, timezone, target_date)
+        cached = self._extrema_memo.get(memo_key, _MISSING)
+        if cached is not _MISSING:
+            return cached  # type: ignore[return-value]
+        result = self._compute_extrema(station_id, timezone, target_date)
+        self._extrema_memo[memo_key] = result
+        return result
+
+    def _compute_extrema(
+        self, station_id: str, timezone: str, target_date: date
+    ) -> StationExtrema | None:
         timezone_info = ZoneInfo(timezone)
         rows = [
             item
-            for (cached_station, _), item in self._weather_cache.items()
-            if cached_station == station_id
-            and item.observed_at.astimezone(timezone_info).date() == target_date
+            for item in self._weather_rows_for_station(station_id)
+            if item.observed_at.astimezone(timezone_info).date() == target_date
         ]
         if not rows:
             return None

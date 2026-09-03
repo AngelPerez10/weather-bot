@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import lru_cache
 
 
 @dataclass(frozen=True)
@@ -13,53 +14,64 @@ class QuestionTemperatureRange:
     kind: str
 
 
-class TemperatureQuestionParser:
-    """Parse the range represented by a binary daily-extreme question."""
+_BETWEEN = re.compile(
+    r"between\s+(-?\d+(?:\.\d+)?)\s*[-–]\s*(-?\d+(?:\.\d+)?)\s*°?([CF])",
+    re.IGNORECASE,
+)
+_BELOW = re.compile(
+    r"(?:be\s+)?(-?\d+(?:\.\d+)?)\s*°?([CF])\s+or\s+(?:below|lower)",
+    re.IGNORECASE,
+)
+_ABOVE = re.compile(
+    r"(?:be\s+)?(-?\d+(?:\.\d+)?)\s*°?([CF])\s+or\s+(?:above|higher)",
+    re.IGNORECASE,
+)
+_EXACT = re.compile(r"\bbe\s+(-?\d+(?:\.\d+)?)\s*°?([CF])\b", re.IGNORECASE)
 
-    _between = re.compile(
-        r"between\s+(-?\d+(?:\.\d+)?)\s*[-–]\s*(-?\d+(?:\.\d+)?)\s*°?([CF])",
-        re.IGNORECASE,
+
+@lru_cache(maxsize=8192)
+def _parse_question(question: str) -> QuestionTemperatureRange | None:
+    lowered = question.lower()
+    kind = (
+        "minimum"
+        if any(word in lowered for word in ("lowest", "minimum"))
+        else "maximum"
     )
-    _below = re.compile(
-        r"(?:be\s+)?(-?\d+(?:\.\d+)?)\s*°?([CF])\s+or\s+(?:below|lower)",
-        re.IGNORECASE,
-    )
-    _above = re.compile(
-        r"(?:be\s+)?(-?\d+(?:\.\d+)?)\s*°?([CF])\s+or\s+(?:above|higher)",
-        re.IGNORECASE,
-    )
-    _exact = re.compile(r"\bbe\s+(-?\d+(?:\.\d+)?)\s*°?([CF])\b", re.IGNORECASE)
+    match = _BETWEEN.search(question)
+    if match:
+        return QuestionTemperatureRange(
+            Decimal(match.group(1)),
+            Decimal(match.group(2)),
+            match.group(3).upper(),
+            kind,
+        )
+    match = _BELOW.search(question)
+    if match:
+        return QuestionTemperatureRange(
+            None, Decimal(match.group(1)), match.group(2).upper(), kind
+        )
+    match = _ABOVE.search(question)
+    if match:
+        return QuestionTemperatureRange(
+            Decimal(match.group(1)), None, match.group(2).upper(), kind
+        )
+    match = _EXACT.search(question)
+    if match:
+        value = Decimal(match.group(1))
+        return QuestionTemperatureRange(value, value, match.group(2).upper(), kind)
+    return None
+
+
+class TemperatureQuestionParser:
+    """Parse the range represented by a binary daily-extreme question.
+
+    Question text is immutable for the life of a market, so the actual work is a
+    module-level ``lru_cache``; the runtime calls this once per live market on
+    every decision cycle and the parse result never changes between calls.
+    """
 
     def parse(self, question: str) -> QuestionTemperatureRange | None:
-        lowered = question.lower()
-        kind = (
-            "minimum"
-            if any(word in lowered for word in ("lowest", "minimum"))
-            else "maximum"
-        )
-        match = self._between.search(question)
-        if match:
-            return QuestionTemperatureRange(
-                Decimal(match.group(1)),
-                Decimal(match.group(2)),
-                match.group(3).upper(),
-                kind,
-            )
-        match = self._below.search(question)
-        if match:
-            return QuestionTemperatureRange(
-                None, Decimal(match.group(1)), match.group(2).upper(), kind
-            )
-        match = self._above.search(question)
-        if match:
-            return QuestionTemperatureRange(
-                Decimal(match.group(1)), None, match.group(2).upper(), kind
-            )
-        match = self._exact.search(question)
-        if match:
-            value = Decimal(match.group(1))
-            return QuestionTemperatureRange(value, value, match.group(2).upper(), kind)
-        return None
+        return _parse_question(question)
 
 
 def celsius_to_unit(value: Decimal, unit: str) -> Decimal:

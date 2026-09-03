@@ -1061,6 +1061,50 @@ def test_confirmation_marks_only_wunderground_contracted_stations() -> None:
     assert "KMIA" not in runtime._primary_source_retry_until
 
 
+def test_extrema_is_memoised_but_invalidates_when_observations_change() -> None:
+    """`_extrema` runs once per live market each cycle over the whole 54h cache.
+
+    The result is memoised per (station, timezone, date) and the station index
+    is built lazily, both keyed to `_weather_cache_revision`; a new observation
+    must bump that revision so the next read reflects the fresh extreme rather
+    than a stale cached one.
+    """
+
+    now = datetime(2026, 8, 28, 18, 0, tzinfo=UTC)
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._primary_source_full_refreshed_at = None
+    runtime._primary_source_retry_until = {}
+    runtime._primary_source_marked_at = {}
+    runtime._weather_cache = {}
+    runtime._weather_confirmed_at = {}
+
+    def observation(celsius: int, minute: int) -> Observation:
+        stamp = now.replace(minute=minute)
+        return Observation(
+            station_id="KDAL",
+            observed_at=stamp,
+            received_at=stamp,
+            temperature_celsius=Decimal(celsius),
+            temperature_original=Decimal(celsius),
+            original_unit="C",
+            source="nws_tgftp_metar",
+        )
+
+    runtime._ingest_weather_observations([observation(30, 0), observation(31, 15)], now)
+    first = runtime._extrema("KDAL", "UTC", now.date())
+    assert first is not None
+    assert first.maximum_celsius == Decimal(31)
+    # Same object served from the memo on a second call within the revision.
+    assert runtime._extrema("KDAL", "UTC", now.date()) is first
+
+    runtime._ingest_weather_observations([observation(34, 30)], now)
+    refreshed = runtime._extrema("KDAL", "UTC", now.date())
+    assert refreshed is not None
+    assert refreshed.maximum_celsius == Decimal(34)
+    assert refreshed is not first
+
+
 @pytest.mark.asyncio
 async def test_discovery_loop_abandons_a_refresh_that_never_returns() -> None:
     """A parked refresh must not freeze the market universe forever.
