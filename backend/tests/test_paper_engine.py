@@ -1886,6 +1886,7 @@ def test_monotonic_only_mode_rejects_ensemble_confirmation() -> None:
         Settings(
             execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_require_monotonic_confirmation=True,
+            paper_probabilistic_entry_enabled=False,
         )
     )
 
@@ -2809,6 +2810,43 @@ def test_probabilistic_lane_tolerates_a_wider_spread_than_a_fast_flip_entry() ->
     narrowed.cycle([_wide_book_probabilistic_candidate(now, ".925", ".965")], now)
     assert narrowed.account(now).open_positions == 0
     assert "spread_too_wide" in narrowed.signals[-1].reasons
+
+
+def test_probabilistic_entry_takes_the_ask_instead_of_resting_a_maker_bid() -> None:
+    """An authorised probabilistic signal on a thin book must not sit as a
+    passive maker bid that expires unfilled -- the reference trader crosses
+    the spread and holds. With the taker lane off it rests as an order; with
+    it on (default) it opens a position immediately at the ask.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    base = dict(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_max_order_notional=Decimal(10),
+        paper_fast_exit_min_probability=Decimal("0.999"),
+    )
+    # No 0.99 bid wall (bid at .95) so fast_exit_ready is false.
+    cand = _wide_book_probabilistic_candidate(now, ".95", ".965")
+
+    taker = PaperTradingEngine(Settings(**base, paper_forecast_flash_entry=True))
+    taker.cycle([cand], now)
+    assert taker.account(now).open_positions == 1
+    assert taker.account(now).open_orders == 0
+    assert taker.signals[-1].probabilistic_entry is True
+
+    maker_only = PaperTradingEngine(
+        Settings(
+            **base,
+            paper_probabilistic_entry_taker=False,
+            paper_forecast_flash_entry=False,
+        )
+    )
+    maker_only.cycle([cand], now)
+    assert maker_only.account(now).open_positions == 0
+    assert maker_only.account(now).open_orders == 1
 
 
 def test_maximum_forecast_entry_stays_closed_before_local_midmorning() -> None:

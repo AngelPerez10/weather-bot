@@ -2286,7 +2286,30 @@ class PaperTradingEngine:
             and entry_depth >= candidate.min_order_size
             and forecast_round_trip_net > 0
         )
-        immediate_entry = fast_exit_ready or monotonic_flash_ready or forecast_flash_ready
+        # The reference trader crosses the spread on this shape and holds
+        # toward resolution; posting a passive maker bid below a thin
+        # overnight ask just expires unfilled (maker_ttl_expired), which is
+        # why an authorised probabilistic signal was not becoming a position.
+        # Take the visible ask instead, sized to whatever depth is there --
+        # the position is bounded by the per-lane drawdown stop, not by a
+        # fast 0.99 flip. Everything upstream (station match, source
+        # agreement, spread <= the lane ceiling, probability, round-trip
+        # profit) has already gated it.
+        probabilistic_taker = bool(
+            self._settings.paper_probabilistic_entry_taker
+            and self._settings.paper_forecast_flash_entry
+            and signal.probabilistic_entry
+            and ask is not None
+            and style_floor <= ask <= self._settings.paper_max_entry_price
+            and entry_depth >= candidate.min_order_size
+            and forecast_round_trip_net > 0
+        )
+        immediate_entry = (
+            fast_exit_ready
+            or monotonic_flash_ready
+            or forecast_flash_ready
+            or probabilistic_taker
+        )
         if immediate_entry and ask is not None:
             entry_all_in_price = ask + self._taker_fee_per_share(ask)
             executable_capacity = fast_capacity if fast_exit_ready else entry_depth
@@ -2295,7 +2318,7 @@ class PaperTradingEngine:
             )
             minimum_notional = (
                 Decimal(0)
-                if signal.first_mover_tier == "single_source"
+                if signal.first_mover_tier == "single_source" or signal.probabilistic_entry
                 else self._settings.paper_min_order_notional
             )
             if (

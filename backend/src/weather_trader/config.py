@@ -635,6 +635,13 @@ class Settings(BaseSettings):
     paper_probabilistic_entry_max_drawdown: Decimal = Field(
         default=Decimal("0.12"), ge=0, lt=1
     )
+    # An authorised probabilistic signal posted as a passive maker bid below a
+    # thin overnight ask just expires unfilled. The reference trader crosses
+    # the spread on this shape and holds toward resolution. When true, a
+    # probabilistic entry takes the visible ask (taker), sized to available
+    # depth, and a small partial fill is allowed (the per-lane drawdown stop
+    # bounds it, not a fast 0.99 flip). Set false to keep it maker-only.
+    paper_probabilistic_entry_taker: bool = True
     paper_first_mover_confirmation_sources: str = (
         "noaa_aviation_weather,checkwx_metar,twc_currents_on_demand,"
         "nws_tgftp_metar,synoptic_data"
