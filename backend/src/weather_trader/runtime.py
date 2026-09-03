@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
+from typing import Any
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -94,6 +95,19 @@ _TELEGRAM_MESSAGE_BUDGET = 3500
 
 # Sentinel for memo dictionaries whose stored value can legitimately be None.
 _MISSING: object = object()
+
+# Shutdown has to be bounded by construction. systemd allows TimeoutStopSec=30
+# and then SIGKILLs, which has already happened in production and takes any
+# still-queued persistence batch with it. Each phase therefore gets its own
+# budget and the total stays comfortably under 30s, so a single wedged
+# component can no longer cost us the whole shutdown. A phase that overruns is
+# logged BY NAME: the SIGKILL left no evidence at all, which is why the cause
+# could previously only be guessed at.
+_SHUTDOWN_TASK_TIMEOUT_SECONDS = 8.0
+_SHUTDOWN_PERSISTENCE_DRAIN_SECONDS = 10.0
+_SHUTDOWN_PERSISTENCE_TASK_SECONDS = 5.0
+_SHUTDOWN_STREAM_TIMEOUT_SECONDS = 8.0
+_SHUTDOWN_CLIENT_TIMEOUT_SECONDS = 5.0
 
 
 def _paginate_telegram_blocks(
@@ -641,62 +655,134 @@ class DiscoveryRuntime:
             )
         await self._telegram.start()
 
+    @staticmethod
+    async def _cancel_tasks(
+        tasks: Sequence[asyncio.Task[None]], *, phase: str, timeout: float
+    ) -> None:
+        """Cancel a group of tasks and wait for them under a hard budget.
+
+        Awaiting each task individually and unconditionally, as this used to
+        do, means one task that never honours its cancellation blocks the whole
+        shutdown forever. Stragglers are abandoned instead: the process is
+        exiting, so a leaked task costs nothing, whereas a SIGKILL costs the
+        queued state.
+        """
+
+        if not tasks:
+            return
+        for task in tasks:
+            task.cancel()
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        if pending:
+            logger.error(
+                "Shutdown phase %r exceeded %.1fs; abandoning %d task(s): %s",
+                phase,
+                timeout,
+                len(pending),
+                ", ".join(sorted(task.get_name() for task in pending)),
+            )
+
+    async def _drain_persistence(self) -> None:
+        if self._paper_persistence_task is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self._paper_persistence_queue.join(),
+                timeout=_SHUTDOWN_PERSISTENCE_DRAIN_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning(
+                "Paper persistence shutdown timed out with %d queued batches",
+                self._paper_persistence_queue.qsize(),
+            )
+        await self._cancel_tasks(
+            [self._paper_persistence_task],
+            phase="paper persistence",
+            timeout=_SHUTDOWN_PERSISTENCE_TASK_SECONDS,
+        )
+        self._paper_persistence_task = None
+
+    async def _close_clients(self) -> None:
+        """Close every HTTP/notification client concurrently, under one budget.
+
+        Sequential `aclose()` calls gave each client an unbounded share of the
+        shutdown window, so one unresponsive endpoint could starve the rest.
+        """
+
+        closers: dict[str, Coroutine[Any, Any, None]] = {
+            "telegram": self._telegram.stop(),
+            "gamma": self._client.aclose(),
+            "clob": self._clob.aclose(),
+            "weather": self._weather.aclose(),
+            "primary_weather": self._primary_weather.aclose(),
+            "source_verifier": self._source_verifier.aclose(),
+            "forecast": self._forecast.aclose(),
+            "database": self._database.close(),
+        }
+        optional = {
+            "fast_weather": self._fast_weather,
+            "twc_weather": self._twc_weather,
+            "synoptic_weather": self._synoptic_weather,
+            "checkwx_corroboration": self._checkwx_corroboration,
+            "nws_weather": self._nws_weather,
+            "weather_gov_timeseries": self._weather_gov_timeseries,
+        }
+        for name, client in optional.items():
+            if client is not None:
+                closers[name] = client.aclose()
+        tasks = [
+            asyncio.create_task(closer, name=f"weather-shutdown-close-{name}")
+            for name, closer in closers.items()
+        ]
+        done, pending = await asyncio.wait(
+            tasks, timeout=_SHUTDOWN_CLIENT_TIMEOUT_SECONDS
+        )
+        for task in done:
+            error = task.exception()
+            if error is not None:
+                # A client that fails to close cannot stop the shutdown; the
+                # socket dies with the process either way.
+                logger.warning(
+                    "Shutdown close failed for %s: %s",
+                    task.get_name(),
+                    type(error).__name__,
+                )
+        if pending:
+            logger.error(
+                "Shutdown phase 'clients' exceeded %.1fs; abandoning: %s",
+                _SHUTDOWN_CLIENT_TIMEOUT_SECONDS,
+                ", ".join(sorted(task.get_name() for task in pending)),
+            )
+            for task in pending:
+                task.cancel()
+
     async def stop(self) -> None:
-        for task in self._tasks:
-            task.cancel()
-        for task in self._tasks:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        # Cancel the producers first so the persistence queue can reach a fixed
+        # point below.
+        await self._cancel_tasks(
+            self._tasks, phase="runtime tasks", timeout=_SHUTDOWN_TASK_TIMEOUT_SECONDS
+        )
         self._tasks.clear()
-        for stop in self._market_stream_stops:
-            stop.set()
-        for task in self._market_stream_tasks:
-            task.cancel()
-        for task in self._market_stream_tasks:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+
+        # Drain persistence BEFORE the market streams. The previous order shut
+        # the websockets down first, so a slow or wedged close handshake ran
+        # out the systemd budget while paper state was still sitting in the
+        # queue -- the one thing a SIGKILL must not be allowed to discard.
+        await self._drain_persistence()
+
+        for stop_event in self._market_stream_stops:
+            stop_event.set()
+        await self._cancel_tasks(
+            self._market_stream_tasks,
+            phase="market streams",
+            timeout=_SHUTDOWN_STREAM_TIMEOUT_SECONDS,
+        )
         self._market_stream_tasks.clear()
         self._market_stream_stops.clear()
         self._market_stream_task = None
         self._market_stream_stop = None
-        if self._paper_persistence_task is not None:
-            try:
-                await asyncio.wait_for(self._paper_persistence_queue.join(), timeout=10)
-            except TimeoutError:
-                logger.warning(
-                    "Paper persistence shutdown timed out with %d queued batches",
-                    self._paper_persistence_queue.qsize(),
-                )
-            self._paper_persistence_task.cancel()
-            try:
-                await self._paper_persistence_task
-            except asyncio.CancelledError:
-                pass
-            self._paper_persistence_task = None
-        await self._telegram.stop()
-        await self._client.aclose()
-        await self._clob.aclose()
-        await self._weather.aclose()
-        await self._primary_weather.aclose()
-        if self._fast_weather is not None:
-            await self._fast_weather.aclose()
-        if self._twc_weather is not None:
-            await self._twc_weather.aclose()
-        if self._synoptic_weather is not None:
-            await self._synoptic_weather.aclose()
-        if self._checkwx_corroboration is not None:
-            await self._checkwx_corroboration.aclose()
-        if self._nws_weather is not None:
-            await self._nws_weather.aclose()
-        if self._weather_gov_timeseries is not None:
-            await self._weather_gov_timeseries.aclose()
-        await self._source_verifier.aclose()
-        await self._forecast.aclose()
-        await self._database.close()
+
+        await self._close_clients()
 
     def _verified_source_set(self, now: datetime) -> frozenset[str]:
         ttl = timedelta(seconds=self._settings.resolution_source_verify_ttl_seconds)
