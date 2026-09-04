@@ -2044,6 +2044,11 @@ class PaperTradingEngine:
                     or rapid_exit_gate_ready
                     or hold_to_resolution_entry
                     or probabilistic_book_waiver
+                    # Must mirror the waiver on the `reasons` block above. When
+                    # the two disagree the signal comes back refused with an
+                    # EMPTY reasons list, which is the least diagnosable state
+                    # the engine can produce -- `/porque` has nothing to show.
+                    or sealed_maker_quote
                 )
                 and (
                     not self._settings.paper_require_passive_burst

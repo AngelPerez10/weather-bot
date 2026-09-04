@@ -3654,13 +3654,20 @@ def test_sealed_market_without_an_ask_posts_a_bid_instead_of_refusing() -> None:
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(
-        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+        )
     )
 
     engine.cycle([_one_sided_candidate(now, "0.96")], now)
 
     signal = engine.signals[-1]
     assert signal.sealed_maker_entry is True
+    # The waiver has to reach `allowed`, not just the reasons list.
+    assert signal.allowed is True
+    assert signal.reasons == ()
     # Priced at the bid we would post, not at the $1.00 nobody is offering.
     assert signal.ask_price == Decimal("0.97")
     order = _open_entry_order(engine)
@@ -3672,7 +3679,11 @@ def test_sealed_maker_bid_may_exceed_the_old_hardcoded_096_cap() -> None:
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(
-        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+        )
     )
 
     engine.cycle([_one_sided_candidate(now, "0.97")], now)
@@ -3685,7 +3696,11 @@ def test_sealed_maker_bid_still_stops_at_the_max_entry_price() -> None:
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(
-        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+        )
     )
 
     engine.cycle([_one_sided_candidate(now, "0.99")], now)
@@ -3711,6 +3726,7 @@ def test_sealed_maker_lane_is_bounded_by_its_own_notional_cap() -> None:
                 # Bankroll well above the cap, so what binds is the lane and
                 # not the general per-order limit.
                 paper_bankroll=Decimal(5000),
+                paper_require_rapid_exit_book=True,
                 paper_sealed_maker_max_order_notional=cap,
             )
         )
@@ -3734,6 +3750,7 @@ def test_sealed_maker_lane_can_be_switched_off() -> None:
         Settings(
             execution_mode="paper",
             paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
             paper_sealed_maker_entry_enabled=False,
         )
     )
