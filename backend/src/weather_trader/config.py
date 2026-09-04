@@ -671,6 +671,23 @@ class Settings(BaseSettings):
     paper_max_anomaly_open_markets: int = Field(default=1, ge=0, le=1000)
     paper_anomaly_max_order_notional: Decimal = Field(default=Decimal(10), gt=0)
     paper_reference_target_entry: Decimal = Field(default=Decimal("0.96"), gt=0, lt=1)
+    # A book with no ask is not an absent opportunity, it is an absent seller.
+    # `reference_price` used to fall back to $1.00 there, which makes net edge,
+    # expected value and round-trip profit negative by construction, so a
+    # sealed outcome in a one-sided book was rejected before anyone asked what
+    # price we would have been happy to bid. Buenos Aires 2026-09-04: the
+    # 05:00Z METAR put the day's minimum at 7C, sealing the "9C" bucket, we
+    # scored it 0.999 on 8-minute-old data -- and posted nothing, because the
+    # book had no ask. The reference trader was filled at 97c on their own
+    # resting bid two minutes later.
+    #
+    # This lane prices such a market at the bid we would post instead. It is
+    # only ever open on a monotonic seal, so the outcome is already a physical
+    # fact and a thin book is exit-*speed* risk, not correctness risk -- the
+    # same reasoning (and the same bounded notional) as the
+    # hold-to-resolution lane. Set enabled=False to restore the old refusal.
+    paper_sealed_maker_entry_enabled: bool = True
+    paper_sealed_maker_max_order_notional: Decimal = Field(default=Decimal(25), gt=0)
     # A resting entry bid should live as long as the evidence behind it, not on
     # an arbitrary clock. `expires_at` is already `min(ttl, weather_deadline)`,
     # so `paper_weather_max_age_seconds` bounds the order the moment the

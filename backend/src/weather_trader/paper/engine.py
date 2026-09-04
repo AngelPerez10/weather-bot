@@ -1384,7 +1384,11 @@ class PaperTradingEngine:
             candidate, authoritative_extrema, now
         ):
             source_reasons.append("ensemble_sanity_veto_uncorroborated_reading")
-        maker_quote = self._maker_limit(candidate.book, candidate.tick_size)
+        maker_quote = self._maker_limit(
+            candidate.book,
+            candidate.tick_size,
+            self._maker_ceiling(monotonic_confirmation),
+        )
         anomaly_maker_quote = bool(
             monotonic_confirmation
             and maker_quote is not None
@@ -1393,12 +1397,24 @@ class PaperTradingEngine:
             < self._settings.paper_anomaly_entry_ceiling
             and (ask is None or ask >= self._settings.paper_exit_final)
         )
+        # The same shape as the anomaly quote, in the band where the reference
+        # trader actually works. Nobody is offering, so there is no ask to take
+        # and the only way in is the bid we would post.
+        sealed_maker_quote = bool(
+            self._settings.paper_sealed_maker_entry_enabled
+            and monotonic_confirmation
+            and maker_quote is not None
+            and self._settings.paper_anomaly_entry_ceiling
+            <= maker_quote
+            <= self._settings.paper_max_entry_price
+            and (ask is None or ask >= self._settings.paper_exit_final)
+        )
         # Once the station has irreversibly crossed the contract boundary, a
         # small resting maker bid can wait for a temporary CLOB dislocation.
         # Ensemble-only forecasts are always evaluated at the executable ask.
         reference_price = (
             maker_quote
-            if anomaly_maker_quote and maker_quote is not None
+            if (anomaly_maker_quote or sealed_maker_quote) and maker_quote is not None
             else (ask if ask is not None else Decimal(1))
         )
         # A price this low on the side we would buy means the market is ~90%+
@@ -1543,6 +1559,7 @@ class PaperTradingEngine:
                     spread is not None and spread <= effective_max_spread
                 )
                 or anomaly_maker_quote
+                or sealed_maker_quote
                 or (ask is None and bid is not None),
                 daily_loss_limit_reached=self._daily_realized_pnl(now)
                 <= -(self._settings.paper_bankroll * Decimal("0.05")),
@@ -1911,6 +1928,11 @@ class PaperTradingEngine:
             and not rapid_exit_gate_ready
             and not hold_to_resolution_entry
             and not probabilistic_book_waiver
+            # Same waiver, same reason as hold_to_resolution: the structural
+            # checks below read an ask that does not exist here, and a sealed
+            # outcome makes a thin book exit-speed risk rather than a wrong
+            # call. Bounded by paper_sealed_maker_max_order_notional.
+            and not sealed_maker_quote
         ):
             reasons.append("rapid_exit_book_not_ready")
             if not projected_flow_ready:
@@ -2061,6 +2083,7 @@ class PaperTradingEngine:
             probabilistic_entry=probabilistic_flow_bypass,
             single_source_monotonic_entry=single_source_monotonic_entry,
             hold_to_resolution_entry=hold_to_resolution_entry,
+            sealed_maker_entry=sealed_maker_quote,
         )
 
     @staticmethod
@@ -2174,7 +2197,11 @@ class PaperTradingEngine:
             if elapsed < self._settings.paper_probabilistic_entry_min_interval_seconds:
                 return None
         ask = candidate.book.best_ask
-        limit = self._maker_limit(candidate.book, candidate.tick_size)
+        limit = self._maker_limit(
+            candidate.book,
+            candidate.tick_size,
+            self._maker_ceiling(signal.sealed_maker_entry),
+        )
         if limit is None or limit <= 0 or (ask is not None and limit >= ask):
             return None
         style_floor = (
@@ -2250,6 +2277,11 @@ class PaperTradingEngine:
             (
                 self._settings.paper_probabilistic_entry_max_order_notional
                 if signal.probabilistic_entry
+                else self._max_order_notional()
+            ),
+            (
+                self._settings.paper_sealed_maker_max_order_notional
+                if signal.sealed_maker_entry
                 else self._max_order_notional()
             ),
             (
@@ -3264,18 +3296,41 @@ class PaperTradingEngine:
             and spec.rounding_method.value != "unknown"
         )
 
+    def _maker_ceiling(self, sealed: bool) -> Decimal:
+        """How high a resting bid may go.
+
+        A sealed outcome is a physical fact, so what should cap the bid is the
+        round-trip economics against the 0.99 exit -- already enforced by
+        `paper_max_entry_price` -- not a constant that sat one tick below where
+        the opportunities are.
+        """
+
+        if sealed and self._settings.paper_sealed_maker_entry_enabled:
+            return self._settings.paper_max_entry_price
+        return self._settings.paper_reference_target_entry
+
     @staticmethod
-    def _maker_limit(book: LocalOrderBook, tick_size: Decimal) -> Decimal | None:
+    def _maker_limit(
+        book: LocalOrderBook, tick_size: Decimal, ceiling: Decimal = Decimal("0.96")
+    ) -> Decimal | None:
+        """The price we would post, capped at `ceiling`.
+
+        The cap used to be a hardcoded 0.96, one tick below where the reference
+        trader is routinely filled. A sealed outcome passes the higher ceiling
+        so the round-trip economics decide the price rather than a constant;
+        every other caller keeps the old value.
+        """
+
         bid, ask = book.best_bid, book.best_ask
         if bid is None:
             return (
-                min(ask - tick_size, Decimal("0.96"))
+                min(ask - tick_size, ceiling)
                 if ask is not None and ask > tick_size
                 else None
             )
         if ask is None:
-            return min(bid + tick_size, Decimal("0.96"))
-        return min(bid + tick_size, ask - tick_size, Decimal("0.96"))
+            return min(bid + tick_size, ceiling)
+        return min(bid + tick_size, ask - tick_size, ceiling)
 
     @staticmethod
     def _id(*parts: str) -> str:

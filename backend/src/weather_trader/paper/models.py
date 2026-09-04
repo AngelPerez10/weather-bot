@@ -68,6 +68,10 @@ class PaperSignal(BaseModel):
     # can still lose if the forecast is the rare miss, so sizing must cap it
     # separately rather than let it use the full per-order budget.
     probabilistic_entry: bool = False
+    # The entry rests on a bid we post into a book with no seller, not on an
+    # ask we take. Carried so the order builder can use the higher maker
+    # ceiling and the lane's own notional cap.
+    sealed_maker_entry: bool = False
     # True when the sealed/irreversible verdict rests on exactly one
     # unconfirmed station report (up to 30 minutes old) rather than the
     # primary contractual source or two independent feeds agreeing. One bad

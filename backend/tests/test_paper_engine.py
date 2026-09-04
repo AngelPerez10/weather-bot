@@ -3619,3 +3619,148 @@ def test_resting_entry_survives_when_only_a_secondary_source_still_seals_it() ->
     engine.cycle([still_sealed], later)
 
     assert engine.orders[order.order_id].status == "OPEN"
+
+
+def _one_sided_candidate(now: datetime, bid: str, *, bid_size: str = "200") -> PaperCandidate:
+    """A sealed market where nobody is offering -- the reference trader's book.
+
+    Buenos Aires 2026-09-04: the 05:00Z METAR put the day's minimum at 7C,
+    sealing the "9C" bucket, and the book had no ask at all. The only way in is
+    the bid we post.
+    """
+
+    candidate = _candidate(now, bid, "0.99")
+    book = LocalOrderBook(candidate.token_id)
+    book.apply(
+        {
+            "event_type": "book",
+            "asset_id": candidate.token_id,
+            "bids": [{"price": bid, "size": bid_size}],
+            "asks": [],
+            "hash": f"{bid}-none",
+            "timestamp": int(now.timestamp() * 1000),
+        }
+    )
+    return replace(candidate, book=book)
+
+
+def test_sealed_market_without_an_ask_posts_a_bid_instead_of_refusing() -> None:
+    """`reference_price` used to fall back to $1.00 when nobody was offering.
+
+    That makes net edge, expected value and round-trip profit negative by
+    construction, so a physically sealed outcome was rejected before anyone
+    asked what price we would have been happy to bid.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+
+    engine.cycle([_one_sided_candidate(now, "0.96")], now)
+
+    signal = engine.signals[-1]
+    assert signal.sealed_maker_entry is True
+    # Priced at the bid we would post, not at the $1.00 nobody is offering.
+    assert signal.ask_price == Decimal("0.97")
+    order = _open_entry_order(engine)
+    assert order.limit_price == Decimal("0.97")
+
+
+def test_sealed_maker_bid_may_exceed_the_old_hardcoded_096_cap() -> None:
+    """0.96 sat one tick below where these fills actually happen."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+
+    engine.cycle([_one_sided_candidate(now, "0.97")], now)
+
+    assert _open_entry_order(engine).limit_price == Decimal("0.98")
+
+
+def test_sealed_maker_bid_still_stops_at_the_max_entry_price() -> None:
+    """The round-trip against the 0.99 exit is what caps the bid, and it does."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+
+    engine.cycle([_one_sided_candidate(now, "0.99")], now)
+
+    resting = [
+        order
+        for order in engine.orders.values()
+        if order.purpose == "ENTRY" and order.status in {"OPEN", "PARTIAL"}
+    ]
+    assert all(order.limit_price <= Decimal("0.985") for order in resting)
+
+
+def test_sealed_maker_lane_is_bounded_by_its_own_notional_cap() -> None:
+    """A lane that waives the fast-exit book gate must not size like the rest."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+
+    def notional(cap: Decimal) -> Decimal:
+        engine = PaperTradingEngine(
+            Settings(
+                execution_mode="paper",
+                paper_first_mover_primary_confirmation_seconds=0,
+                # Bankroll well above the cap, so what binds is the lane and
+                # not the general per-order limit.
+                paper_bankroll=Decimal(5000),
+                paper_sealed_maker_max_order_notional=cap,
+            )
+        )
+        engine.cycle([_one_sided_candidate(now, "0.96")], now)
+        order = _open_entry_order(engine)
+        return order.original_shares * order.limit_price
+
+    # The natural size here is ~11.8 (the general per-order limit). A lane cap
+    # of 11 has to bind below that; 25 must leave it alone.
+    capped = notional(Decimal(11))
+    uncapped = notional(Decimal(25))
+    assert capped <= Decimal(11)
+    assert capped < uncapped
+
+
+def test_sealed_maker_lane_can_be_switched_off() -> None:
+    """The old refusal stays one setting away."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_sealed_maker_entry_enabled=False,
+        )
+    )
+
+    engine.cycle([_one_sided_candidate(now, "0.96")], now)
+
+    assert engine.signals[-1].sealed_maker_entry is False
+    assert not [
+        order
+        for order in engine.orders.values()
+        if order.purpose == "ENTRY" and order.status in {"OPEN", "PARTIAL"}
+    ]
+
+
+def test_unsealed_market_without_an_ask_is_still_refused() -> None:
+    """The lane opens on a physical seal only, never on a forecast."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+
+    candidate = _one_sided_candidate(now, "0.96")
+    # 20C leaves the "23C or below" question wide open, so nothing is sealed.
+    unsealed = replace(candidate.extrema, maximum_celsius=Decimal(20))
+    engine.cycle(
+        [replace(candidate, extrema=unsealed, primary_extrema=unsealed)], now
+    )
+
+    assert engine.signals[-1].sealed_maker_entry is False
