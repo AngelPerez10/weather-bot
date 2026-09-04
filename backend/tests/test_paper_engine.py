@@ -14,6 +14,7 @@ from weather_trader.domain.models import (
 from weather_trader.market_data import LocalOrderBook, MarketTrade
 from weather_trader.paper import (
     PaperCandidate,
+    PaperOrder,
     PaperPosition,
     PaperTradingEngine,
     StationExtrema,
@@ -3445,3 +3446,176 @@ def test_paused_market_update_blocks_entries_but_keeps_exit_management() -> None
 
     assert engine.account(exit_time).open_positions == 0
     assert engine.closed_trades[-1].exit_price == Decimal("0.99")
+
+
+def _open_entry_order(engine: PaperTradingEngine) -> PaperOrder:
+    """The single resting entry order, so a test never guesses its limit."""
+
+    resting = [
+        order
+        for order in engine.orders.values()
+        if order.purpose == "ENTRY" and order.status in {"OPEN", "PARTIAL"}
+    ]
+    assert len(resting) == 1
+    return resting[0]
+
+
+def test_entry_order_outlives_the_old_thirty_second_clock() -> None:
+    """A passive bid is filled by whoever happens along, not on a schedule.
+
+    At a 30s TTL the VPS expired 268 of 279 entry orders unfilled and opened 5
+    positions in total. The order's real deadline is the freshness of the
+    observation behind it, which `expires_at` already applies.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            # Hold the aggressive taker leg back so what is under test is the
+            # bid resting, not the engine crossing the spread instead.
+            paper_aggressive_after_seconds=120,
+        )
+    )
+    engine.cycle([_candidate(now, ".94", ".95")], now)
+    order = _open_entry_order(engine)
+
+    later = now + timedelta(seconds=60)
+    engine.cycle([_candidate(later, ".94", ".95")], later)
+
+    assert engine.orders[order.order_id].status == "OPEN"
+
+
+def test_expired_order_still_books_a_fill_that_printed_while_it_was_live() -> None:
+    """The seller arrived while the bid was in the book, so the fill is real.
+
+    Expiring first and discarding the trade batch dropped every fill that
+    landed between two ticks -- a silent under-count that gets worse the
+    longer orders rest.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+    engine.cycle([_candidate(now, ".94", ".95")], now)
+    order = _open_entry_order(engine)
+    assert order.expires_at == now + timedelta(seconds=300)
+
+    hit_at = now + timedelta(seconds=100)
+    after_expiry = order.expires_at + timedelta(seconds=30)
+    engine.cycle(
+        [_candidate(after_expiry, ".94", ".95")],
+        after_expiry,
+        [MarketTrade("no", order.limit_price, Decimal(50), "SELL", hit_at)],
+    )
+
+    assert engine.orders[order.order_id].status == "FILLED"
+    assert engine.account(after_expiry).open_positions == 1
+
+
+def test_resting_entry_is_pulled_when_the_book_reprices_below_it() -> None:
+    """An ask under our own bid makes any fill adverse by construction."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+    engine.cycle([_candidate(now, ".94", ".95")], now)
+    order = _open_entry_order(engine)
+
+    later = now + timedelta(seconds=60)
+    collapsed = float(order.limit_price) - 0.15
+    engine.cycle(
+        [_candidate(later, f"{collapsed - 0.01:.2f}", f"{collapsed:.2f}")], later
+    )
+
+    pulled = engine.orders[order.order_id]
+    assert pulled.status == "CANCELLED"
+    assert pulled.cancel_reason == "entry_book_repriced_against_us"
+    assert engine.account(later).open_positions == 0
+
+
+def test_resting_entry_survives_a_book_that_only_drifts_within_the_margin() -> None:
+    """One tick of slippage on a thin book is noise, not a re-pricing."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_entry_reprice_cancel_margin=Decimal("0.05"),
+            paper_aggressive_after_seconds=120,
+        )
+    )
+    engine.cycle([_candidate(now, ".94", ".95")], now)
+    order = _open_entry_order(engine)
+
+    later = now + timedelta(seconds=60)
+    drifted = float(order.limit_price) - 0.02
+    engine.cycle([_candidate(later, f"{drifted - 0.01:.2f}", f"{drifted:.2f}")], later)
+
+    assert engine.orders[order.order_id].status == "OPEN"
+
+
+def test_resting_entry_is_pulled_when_the_station_reading_reverses() -> None:
+    """The one thing that can falsify a monotonic entry is the station itself.
+
+    Over a multi-minute rest a correction or a revised report has the time to
+    arrive, which a 30-second order never had to survive.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+    engine.cycle([_candidate(now, ".94", ".95")], now)
+    order = _open_entry_order(engine)
+    assert order.monotonic_at_submit is True
+
+    later = now + timedelta(seconds=60)
+    # 25C put the "23C or below" question permanently out of reach; a revision
+    # back to 20C puts it right back in play.
+    revised = _candidate(later, ".94", ".95")
+    corrected = replace(revised.extrema, maximum_celsius=Decimal(20))
+    reversed_candidate = replace(revised, extrema=corrected, primary_extrema=corrected)
+    engine.cycle([reversed_candidate], later)
+
+    pulled = engine.orders[order.order_id]
+    assert pulled.status == "CANCELLED"
+    assert pulled.cancel_reason == "entry_observation_reversed"
+
+
+def test_resting_entry_survives_when_only_a_secondary_source_still_seals_it() -> None:
+    """A secondary seal is not a reversal.
+
+    `_position_data_still_supports_outcome` consults only the primary and the
+    entry's own station -- it was written for the stop-loss exemption. Pulling
+    on its verdict alone would retire every two_source/single_source order the
+    moment it was posted.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_aggressive_after_seconds=120,
+        )
+    )
+    engine.cycle([_candidate(now, ".94", ".95")], now)
+    order = _open_entry_order(engine)
+
+    later = now + timedelta(seconds=60)
+    revised = _candidate(later, ".94", ".95")
+    corrected = replace(revised.extrema, maximum_celsius=Decimal(20))
+    still_sealed = replace(
+        revised,
+        extrema=corrected,
+        primary_extrema=corrected,
+        secondary_extrema=(revised.extrema,),
+    )
+    engine.cycle([still_sealed], later)
+
+    assert engine.orders[order.order_id].status == "OPEN"

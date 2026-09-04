@@ -15,8 +15,8 @@ import pytest
 
 from weather_trader.config import Settings
 from weather_trader.domain.models import ResolutionSpec
-from weather_trader.paper.models import PaperPosition
-from weather_trader.runtime import DiscoveryRuntime
+from weather_trader.paper.models import PaperOrder, PaperPosition
+from weather_trader.runtime import DiscoveryRuntime, _entry_order_funnel
 
 
 class _StubReadModel:
@@ -253,3 +253,67 @@ async def test_replies_stay_within_telegram_limits(command: str) -> None:
 
     for page in reply if isinstance(reply, list) else [reply]:
         assert len(page) <= 4096
+
+
+def _entry_order(
+    index: int, *, status: str, cancel_reason: str | None = None
+) -> PaperOrder:
+    now = datetime(2026, 9, 4, 3, tzinfo=UTC)
+    return PaperOrder(
+        order_id=f"o-{index}",
+        signal_id=f"s-{index}",
+        market_id=f"m-{index}",
+        token_id=f"t-{index}",
+        title=f"Market {index}",
+        city="Cape Town",
+        target_date=date(2026, 9, 4),
+        outcome="No",
+        side="BUY",
+        purpose="ENTRY",
+        limit_price=Decimal("0.97"),
+        original_shares=Decimal(10),
+        remaining_shares=Decimal(0) if status == "FILLED" else Decimal(10),
+        queue_ahead_shares=Decimal(0),
+        submitted_at=now,
+        expires_at=now + timedelta(seconds=300),
+        status=status,  # type: ignore[arg-type]
+        cancel_reason=cancel_reason,
+    )
+
+
+def test_entry_funnel_reports_the_fill_rate_and_why_the_rest_went() -> None:
+    """The number the passive-entry design lives or dies by.
+
+    A fill rate this low was invisible until now: it had to be derived by hand
+    from the order list, which is why 268 expiries against 5 fills went
+    unnoticed.
+    """
+
+    payload = _entry_order_funnel(
+        [
+            _entry_order(1, status="FILLED"),
+            _entry_order(2, status="EXPIRED", cancel_reason="maker_ttl_expired"),
+            _entry_order(3, status="EXPIRED", cancel_reason="maker_ttl_expired"),
+            _entry_order(
+                4, status="CANCELLED", cancel_reason="entry_book_repriced_against_us"
+            ),
+            _entry_order(5, status="OPEN"),
+        ]
+    )
+
+    assert payload["paper_entry_orders_open"] == 1
+    assert payload["paper_entry_orders_resolved"] == 4
+    assert payload["paper_entry_orders_filled"] == 1
+    assert payload["paper_entry_order_fill_rate"] == 0.25
+    assert payload["paper_entry_order_expiry_reasons"] == "maker_ttl_expired:2"
+    assert (
+        payload["paper_entry_order_cancel_reasons"]
+        == "entry_book_repriced_against_us:1"
+    )
+
+
+def test_entry_funnel_reports_zero_rather_than_dividing_by_nothing() -> None:
+    payload = _entry_order_funnel([])
+
+    assert payload["paper_entry_orders_resolved"] == 0
+    assert payload["paper_entry_order_fill_rate"] == 0.0

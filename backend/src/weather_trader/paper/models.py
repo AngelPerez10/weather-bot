@@ -116,6 +116,12 @@ class PaperOrder(BaseModel):
         "none"
     )
     confirming_sources: tuple[str, ...] = ()
+    # Whether the entry rested on a physical, irreversible reading rather than a
+    # forecast. Only such an order can be invalidated by the station reversing,
+    # so this records which revalidation applies while the bid sits in the book.
+    # Defaults to False so an older checkpoint reloads without the stricter
+    # check firing on orders that never claimed a seal.
+    monotonic_at_submit: bool = False
 
 
 class PaperPosition(BaseModel):

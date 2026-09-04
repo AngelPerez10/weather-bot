@@ -671,8 +671,28 @@ class Settings(BaseSettings):
     paper_max_anomaly_open_markets: int = Field(default=1, ge=0, le=1000)
     paper_anomaly_max_order_notional: Decimal = Field(default=Decimal(10), gt=0)
     paper_reference_target_entry: Decimal = Field(default=Decimal("0.96"), gt=0, lt=1)
-    paper_order_ttl_seconds: int = Field(default=30, ge=10, le=300)
+    # A resting entry bid should live as long as the evidence behind it, not on
+    # an arbitrary clock. `expires_at` is already `min(ttl, weather_deadline)`,
+    # so `paper_weather_max_age_seconds` bounds the order the moment the
+    # observation that justified it goes stale -- that is the real deadline and
+    # this one only ever cut it short. At 30s it cut it very short: 268 of 279
+    # entry orders on the VPS expired `maker_ttl_expired` and only 5 ever
+    # filled (1.8%), because a passive bid is filled by whichever impatient
+    # seller happens along, and almost none of them arrive inside 30 seconds.
+    # A longer rest is only safe alongside the revalidation in
+    # `_revalidate_resting_entry`, which cancels the order the moment its
+    # thesis breaks; do not raise this without that check in place.
+    paper_order_ttl_seconds: int = Field(default=300, ge=10, le=3600)
     paper_aggressive_after_seconds: int = Field(default=5, ge=1, le=120)
+    # How far below our own resting bid the best ask has to sit before we treat
+    # the book as having re-priced against us and pull the order. An ask below
+    # our bid means the market is offering to sell at a price it now considers
+    # better than ours, so any fill we take there is adverse by construction.
+    # The margin keeps a one-tick flicker on a thin book from cancelling
+    # everything; set to 0 to pull on any crossed book.
+    paper_entry_reprice_cancel_margin: Decimal = Field(
+        default=Decimal("0.01"), ge=0, lt=1
+    )
     # Every winning trade on record entered at 98.5c or below. Above 98.89c the
     # 0.99 resting-exit fee round-trip turns net-negative even on a correct
     # call, so raising this past 0.985 only admits entries whose margin is a

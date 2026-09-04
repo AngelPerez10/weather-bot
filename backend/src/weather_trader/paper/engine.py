@@ -252,7 +252,12 @@ class PaperTradingEngine:
         self._process_resting_exits(books, decision_time, market_trades)
         self._mark_and_exit(books, decision_time, candidates_by_token)
         if allow_new_entries:
-            self._process_orders(books, decision_time, market_trades)
+            self._process_orders(
+                books,
+                decision_time,
+                market_trades,
+                candidates_by_token=candidates_by_token,
+            )
             new_order_ids = (
                 self._evaluate_entries(
                     entry_candidates if entry_candidates is not None else candidates,
@@ -320,6 +325,7 @@ class PaperTradingEngine:
             decision_time,
             market_trades,
             cancel_missing_books=False,
+            candidates_by_token=candidates_by_token,
         )
         new_order_ids = (
             self._evaluate_entries(candidates, decision_time)
@@ -855,6 +861,7 @@ class PaperTradingEngine:
                 decision_time,
                 [],
                 order_ids=new_order_ids,
+                candidates_by_token=candidates_by_token,
             )
         self._arm_exit_orders(books, decision_time)
         self._mark_and_exit(books, decision_time, candidates_by_token)
@@ -2414,7 +2421,54 @@ class PaperTradingEngine:
             quick_exit_expected_seconds=signal.quick_exit_expected_seconds,
             first_mover_tier=signal.first_mover_tier,
             confirming_sources=signal.confirming_sources,
+            monotonic_at_submit=not signal.probabilistic_entry,
         )
+
+    def _revalidate_resting_entry(
+        self,
+        order: PaperOrder,
+        book: LocalOrderBook,
+        candidate: PaperCandidate | None,
+    ) -> str | None:
+        """Why a resting entry bid should be pulled, or None to leave it.
+
+        An order now rests for minutes rather than seconds, which is the only
+        way a passive bid ever gets hit -- and that same patience is what
+        exposes it to being filled by someone who knows something we do not.
+        These two checks are what make the longer rest defensible; without them
+        the extra lifetime is pure adverse selection.
+        """
+
+        best_ask = min(book.asks) if book.asks else None
+        if (
+            best_ask is not None
+            and best_ask
+            < order.limit_price - self._settings.paper_entry_reprice_cancel_margin
+        ):
+            # The market is offering to sell below our own bid. Whatever the
+            # thesis was, a fill at our price is now worse than the market's,
+            # so the bid has stopped being an opportunity and become a target.
+            return "entry_book_repriced_against_us"
+        if (
+            order.monotonic_at_submit
+            and candidate is not None
+            and not self._position_data_still_supports_outcome(candidate)
+            # A single_source/two_source seal lives in the secondary readings,
+            # which `_position_data_still_supports_outcome` does not consult --
+            # it was written for the stop-loss exemption, where only the
+            # primary and the entry's own station count. Cancelling on its
+            # verdict alone would retire every secondary-sealed order the
+            # moment it was posted.
+            and not any(
+                self._outcome_is_monotonic_for_extrema(candidate, extrema)
+                for extrema in (candidate.secondary_extrema or ())
+            )
+        ):
+            # The station's own reading reversed. This is the one thing that can
+            # falsify a monotonic entry, and over a multi-minute rest it has the
+            # time to happen -- a correction, a revised report, a late row.
+            return "entry_observation_reversed"
+        return None
 
     def _process_orders(
         self,
@@ -2424,6 +2478,7 @@ class PaperTradingEngine:
         *,
         order_ids: set[str] | None = None,
         cancel_missing_books: bool = True,
+        candidates_by_token: dict[str, PaperCandidate] | None = None,
     ) -> None:
         for order_id, order in list(self.orders.items()):
             if order_ids is not None and order_id not in order_ids:
@@ -2432,12 +2487,13 @@ class PaperTradingEngine:
                 continue
             if order.side != "BUY" or order.purpose != "ENTRY":
                 continue
-            if now >= order.expires_at:
+            expired = now >= order.expires_at
+            book = books.get(order.token_id)
+            if expired and (book is None or not book.synchronized):
                 self.orders[order_id] = order.model_copy(
                     update={"status": "EXPIRED", "cancel_reason": order.expiry_reason}
                 )
                 continue
-            book = books.get(order.token_id)
             if book is None or not book.synchronized:
                 if not cancel_missing_books:
                     continue
@@ -2448,6 +2504,17 @@ class PaperTradingEngine:
                     }
                 )
                 continue
+            if not expired:
+                pull_reason = self._revalidate_resting_entry(
+                    order,
+                    book,
+                    (candidates_by_token or {}).get(order.token_id),
+                )
+                if pull_reason is not None:
+                    self.orders[order_id] = order.model_copy(
+                        update={"status": "CANCELLED", "cancel_reason": pull_reason}
+                    )
+                    continue
             current_level = book.bids.get(order.limit_price, Decimal(0))
             queue = order.queue_ahead_shares
             executable = Decimal(0)
@@ -2456,6 +2523,12 @@ class PaperTradingEngine:
                     trade.token_id != order.token_id
                     or trade.side != "SELL"
                     or trade.traded_at < order.submitted_at
+                    # A trade that printed while the order was still live fills
+                    # it. Expiring first and discarding the batch, as this used
+                    # to do, silently dropped every fill that landed between
+                    # two ticks -- the order was in the book when the seller
+                    # arrived, so the fill is real.
+                    or trade.traded_at >= order.expires_at
                     or trade.price > order.limit_price
                 ):
                     continue
@@ -2478,6 +2551,7 @@ class PaperTradingEngine:
             remaining_after_maker = order.remaining_shares - filled
             if (
                 remaining_after_maker > 0
+                and not expired
                 and order.aggressive_after is not None
                 and now >= order.aggressive_after
             ):
@@ -2517,14 +2591,17 @@ class PaperTradingEngine:
                         break
             remaining = order.remaining_shares - filled
             status = "FILLED" if remaining == 0 else ("PARTIAL" if filled > 0 else order.status)
-            self.orders[order_id] = order.model_copy(
-                update={
-                    "remaining_shares": remaining,
-                    "queue_ahead_shares": queue,
-                    "last_level_size": current_level,
-                    "status": status,
-                }
-            )
+            update: dict[str, object] = {
+                "remaining_shares": remaining,
+                "queue_ahead_shares": queue,
+                "last_level_size": current_level,
+                "status": status,
+            }
+            if expired and status != "FILLED":
+                # Retire it now that the fills it earned while live are booked.
+                update["status"] = "EXPIRED"
+                update["cancel_reason"] = order.expiry_reason
+            self.orders[order_id] = order.model_copy(update=update)
 
     def _fill_entry(
         self,

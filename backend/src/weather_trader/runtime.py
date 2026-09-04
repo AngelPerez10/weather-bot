@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import Coroutine, Sequence
+from collections.abc import Coroutine, Iterable, Sequence
 from typing import Any
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -145,6 +145,48 @@ def _position_exit_status(value: str) -> str:
         "waiting_full_depth_0.99": "Falta profundidad compradora a 99¢",
         "executable_0.99": "Venta ejecutable a 99¢",
     }.get(value, "Salida publicada a 99¢")
+
+
+def _entry_order_funnel(orders: Iterable[PaperOrder]) -> dict[str, int | float | str]:
+    """Count what became of every entry order, and why the pulled ones went.
+
+    Reported as counts plus one ratio: the fill rate is the number the whole
+    passive-entry design lives or dies by, and deriving it by hand from the
+    order list is exactly why it went unnoticed for so long.
+    """
+
+    resolved = 0
+    filled = 0
+    open_now = 0
+    expired: Counter[str] = Counter()
+    cancelled: Counter[str] = Counter()
+    for order in orders:
+        if order.purpose != "ENTRY" or order.side != "BUY":
+            continue
+        if order.status in {"OPEN", "PARTIAL"}:
+            open_now += 1
+            continue
+        resolved += 1
+        if order.status == "FILLED":
+            filled += 1
+        elif order.status == "EXPIRED":
+            expired[order.cancel_reason or order.expiry_reason] += 1
+        elif order.status == "CANCELLED":
+            cancelled[order.cancel_reason or "unknown"] += 1
+    return {
+        "paper_entry_orders_open": open_now,
+        "paper_entry_orders_resolved": resolved,
+        "paper_entry_orders_filled": filled,
+        "paper_entry_order_fill_rate": (filled / resolved) if resolved else 0.0,
+        "paper_entry_orders_expired": sum(expired.values()),
+        "paper_entry_orders_cancelled": sum(cancelled.values()),
+        "paper_entry_order_expiry_reasons": ",".join(
+            f"{reason}:{count}" for reason, count in expired.most_common(6)
+        ),
+        "paper_entry_order_cancel_reasons": ",".join(
+            f"{reason}:{count}" for reason, count in cancelled.most_common(6)
+        ),
+    }
 
 
 def _signed_money(value: Decimal) -> str:
@@ -4700,6 +4742,13 @@ class DiscoveryRuntime:
                 int(position.exit_order_submitted_at is not None)
                 for position in self._paper.positions.values()
             ),
+            # The entry-order funnel. A passive bid only earns its keep if it
+            # eventually gets hit, and until now the only way to see that it
+            # almost never did (5 fills against 268 TTL expiries on the VPS)
+            # was to read the order list by hand. The cancel breakdown is what
+            # separates "the bid was never hit" from "we pulled it ourselves",
+            # which are opposite problems with opposite fixes.
+            **_entry_order_funnel(self._paper.orders.values()),
             "paper_market_stream_connected": int(self._market_stream_connected()),
             "paper_market_stream_connections": len(self._market_streams),
             "paper_market_stream_connected_connections": sum(
