@@ -3088,6 +3088,75 @@ def test_a_forecast_position_is_closed_once_the_reading_kills_the_outcome() -> N
     assert engine.closed_trades[-1].exit_price == Decimal("0.90")
 
 
+def test_a_forecast_position_bridges_a_liquidity_crash_the_forecast_still_supports() -> None:
+    """Shanghai 2026-09-06 (`4207539`, the 25C minimum-bucket "No"): entered
+    at 0.80 on the probabilistic lane, the daily low sat at 26C the whole
+    time -- never contradicting the bet -- yet a single thin, illiquid book
+    crashed the bid to 0.24 and held it there for the full 45s confirmation
+    window, a 52-second round trip to a near-total loss on pure order-book
+    noise. `data_still_supports_entry` only ever protects a monotonic-
+    confirmed entry, so a probabilistic entry had zero shield from this. The
+    forecast-side counterpart must bridge it here: price crashes well past
+    the absolute stop floor, but the ensemble the entry itself relied on
+    still says the outcome is reachable.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(_forecast_exit_settings())
+
+    engine.cycle([_forecast_yes_candidate(now, ".955", ".965")], now)
+    assert engine.account(now).open_positions == 1
+
+    # Bid crashes to 0.20 -- well past the 0.50 absolute stop floor -- and
+    # stays there past the 10s confirmation window. Station reading and
+    # forecast are both unchanged from entry.
+    for offset in (4, 20, 60):
+        later = now + timedelta(seconds=offset)
+        engine.cycle([_forecast_yes_candidate(later, ".20", ".22")], later)
+
+    assert engine.account(now).open_positions == 1
+    assert not engine.closed_trades
+
+
+def test_a_forecast_position_still_stops_out_once_the_forecast_itself_weakens() -> None:
+    """The bridge above is not a blanket exemption: it only holds while the
+    same ensemble that authorized entry still clears the lane's own
+    confirmation bar (`paper_probabilistic_entry_min_probability`, 0.80
+    default). If the forecast itself has since turned against the position
+    -- even though the station reading has not yet made it outright
+    impossible -- a crashed, sustained price still stops it out.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(_forecast_exit_settings())
+
+    engine.cycle([_forecast_yes_candidate(now, ".955", ".965")], now)
+    assert engine.account(now).open_positions == 1
+
+    for offset in (4, 20, 60):
+        later = now + timedelta(seconds=offset)
+        weakened = replace(
+            _forecast_yes_candidate(later, ".20", ".22"),
+            forecast=EnsembleExtremeForecast(
+                station_id="LFPB",
+                local_date=date(2026, 8, 7),
+                generated_at=later,
+                # Only ~18% of members now stay at/under the 23C strike --
+                # well below the 0.80 confirmation bar -- while the
+                # station's own reading (observed_maximum stays at the
+                # default 20C) still has not made the outcome impossible.
+                member_maxima_celsius=(Decimal(20),) * 32 + (Decimal(25),) * 150,
+                member_minima_celsius=(Decimal(12),) * 182,
+                model_count=4,
+                bias_celsius=Decimal("0.2"),
+            ),
+        )
+        engine.cycle([weakened], later)
+
+    assert engine.account(now).open_positions == 0
+    assert engine.closed_trades[-1].reason == "stop_loss_protective_exit"
+
+
 def test_probabilistic_lane_waives_book_speed_gates_like_the_reference_trader() -> None:
     """The reference trader holds thin, wide overnight books for up to an hour.
 

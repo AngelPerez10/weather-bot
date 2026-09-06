@@ -1033,6 +1033,36 @@ class PaperTradingEngine:
                 return True
         return False
 
+    def _forecast_data_still_supports_outcome(self, candidate: PaperCandidate) -> bool:
+        """Whether the *forecast* still backs a probabilistic (non-sealed)
+        entry -- the probabilistic-lane equivalent of
+        `_position_data_still_supports_outcome`, which only ever returns True
+        for a monotonic-confirmed entry and so never shields a probabilistic
+        position from the price-based stop-loss.
+
+        Shanghai 2026-09-06 (`4207539`... the 25C minimum-bucket "No") is why:
+        entered at 0.80 on the probabilistic lane, the daily low sat at 26C
+        the whole time (never contradicting the bet), yet a single thin,
+        illiquid book crashed the bid to 0.24 and held it there for the full
+        45s confirmation window -- a 52-second round trip to a near-total
+        loss on pure order-book noise, not weather. Re-running the same
+        ensemble check the entry itself used, on the fresh cycle's forecast,
+        answers "does the model that got us in still say so" -- a real signal
+        drop below the lane's own confirmation bar still lets the price stop
+        count (this is not a blanket exemption), it only bridges a liquidity
+        air pocket while the thesis is intact. Falls through to the ordinary
+        price-based stop (returns False) whenever no fresh forecast is
+        available, so a position is never left unprotected by a missing read.
+        """
+
+        probability_yes = self._forecast_probability_yes(candidate)
+        if probability_yes is None:
+            return False
+        probability_for_outcome = (
+            probability_yes if candidate.outcome == "Yes" else Decimal(1) - probability_yes
+        )
+        return probability_for_outcome >= self._settings.paper_probabilistic_entry_min_probability
+
     def _fresh_first_mover_extrema(self, extrema: StationExtrema, now: datetime) -> bool:
         return self._supporting_extrema_within(
             extrema, now, self._settings.paper_first_mover_max_arrival_age_seconds
@@ -3090,6 +3120,23 @@ class PaperTradingEngine:
                 candidate is not None
                 and self._position_data_still_supports_outcome(candidate)
             )
+            entered_on_seal = bool(
+                position.first_mover_tier != "none" or position.confirming_sources
+            )
+            # The probabilistic-lane counterpart of `data_still_supports_entry`
+            # above: a monotonic-confirmed entry never qualifies here (physical
+            # certainty either holds or it doesn't -- see
+            # `_position_data_still_supports_outcome`), so a probabilistic
+            # entry got zero protection from a pure liquidity air pocket until
+            # this was added. See `_forecast_data_still_supports_outcome` for
+            # the Shanghai 2026-09-06 case that forced the point: a 52-second
+            # round trip to a near-total loss while the station reading never
+            # moved against the bet.
+            forecast_data_still_supports_entry = bool(
+                not entered_on_seal
+                and candidate is not None
+                and self._forecast_data_still_supports_outcome(candidate)
+            )
             # Time-capped safety net for a sealed hold that never flipped to
             # 0.99. Normally such a position rides to settlement at 1.00 and the
             # price-based stop-loss stays disabled while the station reading
@@ -3100,9 +3147,6 @@ class PaperTradingEngine:
             # unsupported and no 0.99 buyer, take the live bid now. Only touches
             # positions that entered on a seal/first-mover confirmation.
             hold_cap_seconds = self._settings.paper_hold_to_resolution_max_hold_seconds
-            entered_on_seal = bool(
-                position.first_mover_tier != "none" or position.confirming_sources
-            )
             if (
                 hold_cap_seconds > 0
                 and entered_on_seal
@@ -3162,7 +3206,7 @@ class PaperTradingEngine:
             stop_loss_since = position.stop_loss_since
             stop_loss_ready = False
             if self._settings.paper_stop_loss_enabled and confirmation_elapsed:
-                if data_still_supports_entry:
+                if data_still_supports_entry or forecast_data_still_supports_entry:
                     stop_loss_since = None
                 elif (
                     fresh_post_entry_book
