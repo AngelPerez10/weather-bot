@@ -4260,3 +4260,130 @@ def test_unsealed_market_without_an_ask_is_still_refused() -> None:
     )
 
     assert engine.signals[-1].sealed_maker_entry is False
+
+
+def _forecast_yes_band_candidate(
+    now: datetime,
+    bid: str,
+    ask: str,
+    *,
+    running_minimum: int = 25,
+    latest_temperature: int = 25,
+    forecast: EnsembleExtremeForecast | None = "default",  # type: ignore[assignment]
+) -> PaperCandidate:
+    """A forecast (unsealed) "Yes" position on a two-sided band: "lowest
+    between 25-26C". A band can never earn monotonic certainty --
+    `yes_is_monotonically_certain` structurally requires the *other* bound to
+    be None -- so it can only enter through the probabilistic lane, exactly
+    the population `_band_reading_locked_by_reversal` governs.
+    """
+
+    candidate = _candidate(now, bid, ask, bid_size="20", ask_size="20")
+    book = LocalOrderBook("yes")
+    book.apply(
+        {
+            "event_type": "book",
+            "asset_id": "yes",
+            "bids": [{"price": bid, "size": "20"}],
+            "asks": [{"price": ask, "size": "20"}],
+            "hash": f"yes-{bid}-{ask}",
+            "timestamp": int(now.timestamp() * 1000),
+        }
+    )
+    represented = QuestionTemperatureRange(Decimal(25), Decimal(26), "C", "minimum")
+    extrema = replace(
+        candidate.extrema,
+        minimum_celsius=Decimal(running_minimum),
+        latest_temperature_celsius=Decimal(latest_temperature),
+        latest_received_at=now,
+    )
+    resolved_forecast = (
+        EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(20),) * 182,
+            member_minima_celsius=(Decimal(25),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        )
+        if forecast == "default"
+        else forecast
+    )
+    return replace(
+        candidate,
+        outcome="Yes",
+        token_id="yes",
+        book=book,
+        represented=represented,
+        extrema=extrema,
+        primary_extrema=extrema,
+        forecast=resolved_forecast,
+    )
+
+
+def test_a_band_position_bridges_a_liquidity_crash_once_the_reading_has_reversed() -> None:
+    """Miami 2026-09-06 (`4209342`, "lowest between 76-77F" Yes): the
+    overnight low locked at 77F for five straight hours, then the day warmed
+    straight through the 90s -- physically final -- yet the price-based stop
+    still fired at -$2.33 because the ensemble forecast had not caught up to
+    a reality the station reading already proved. Neither
+    `data_still_supports_entry` (monotonic certainty is structurally
+    unreachable for a two-sided band) nor the forecast bridge (stale/
+    unavailable here, on purpose, to isolate this exact path) can save it;
+    only the station's own instantaneous reading -- now clearly past the
+    band on the warm side -- can.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(_forecast_exit_settings())
+
+    engine.cycle([_forecast_yes_band_candidate(now, ".955", ".965")], now)
+    assert engine.account(now).open_positions == 1
+
+    # Bid crashes past the 0.50 floor and stays there past the 10s
+    # confirmation window. The running minimum is unchanged (still 25C,
+    # inside the band) but the current reading has since warmed well past
+    # the band's own top -- the cold window is over. Forecast withheld this
+    # cycle so only the band-reversal signal can bridge it.
+    for offset in (4, 20, 60):
+        later = now + timedelta(seconds=offset)
+        engine.cycle(
+            [
+                _forecast_yes_band_candidate(
+                    later, ".20", ".22", latest_temperature=30, forecast=None
+                )
+            ],
+            later,
+        )
+
+    assert engine.account(now).open_positions == 1
+    assert not engine.closed_trades
+
+
+def test_a_band_position_still_stops_out_while_the_cold_window_is_still_open() -> None:
+    """The bridge above is conditional on an actual reversal, not a blanket
+    exemption for every band: if the current reading has not yet warmed past
+    the band (the cold window could still lower the minimum further) and the
+    forecast is unavailable, a crashed, sustained price still stops it out.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(_forecast_exit_settings())
+
+    engine.cycle([_forecast_yes_band_candidate(now, ".955", ".965")], now)
+    assert engine.account(now).open_positions == 1
+
+    for offset in (4, 20, 60):
+        later = now + timedelta(seconds=offset)
+        engine.cycle(
+            [
+                _forecast_yes_band_candidate(
+                    later, ".20", ".22", latest_temperature=25, forecast=None
+                )
+            ],
+            later,
+        )
+
+    assert engine.account(now).open_positions == 0
+    assert engine.closed_trades[-1].reason == "stop_loss_protective_exit"

@@ -1063,6 +1063,65 @@ class PaperTradingEngine:
         )
         return probability_for_outcome >= self._settings.paper_probabilistic_entry_min_probability
 
+    def _band_reading_locked_by_reversal(self, candidate: PaperCandidate) -> bool:
+        """Whether a two-sided band ("between X-Y") position is, in practice,
+        already physically locked in, even though nothing in the shared
+        monotonic-verdict machinery can ever say so.
+
+        `yes_is_monotonically_certain` structurally never fires for a band --
+        it only recognizes an open-ended threshold (exactly one bound set),
+        by design, since a band's own docstring math requires the *other*
+        bound to be None. That leaves a "Yes" band entry on the probabilistic
+        lane with no physical-certainty signal at all: only the forecast
+        bridge (`_forecast_data_still_supports_outcome`), which can lag real
+        life. Miami 2026-09-06 (`4209342`, "lowest between 76-77F" Yes) is
+        why -- the overnight low locked at 77F for five straight hours, then
+        the day warmed straight through the 90s, physically final -- yet the
+        price-based stop still fired at -$2.33 because the ensemble forecast
+        had not caught up, and nothing else could see the station data was
+        already decisive.
+
+        Conservative and stop-loss-only, never used to assert the outcome
+        itself (`_position_data_contradicts_outcome` stays fully armed for
+        the reverse case): requires a genuine band (both bounds set and
+        distinct) and the CURRENT instantaneous reading -- not just the
+        running extremum -- already clear of the band by a full buffer, on
+        the side away from the extreme being tracked. For a minimum band
+        that means now clearly warmer than the band's own top (the cold
+        window that could still lower the minimum has passed); for a maximum
+        band, now clearly cooler than the band's own bottom.
+        """
+
+        represented = candidate.represented
+        if (
+            represented.lower is None
+            or represented.upper is None
+            or represented.lower == represented.upper
+        ):
+            return False
+        if candidate.outcome != "Yes":
+            return False
+        buffer = self._settings.paper_monotonic_correction_buffer
+        for extrema in (candidate.primary_extrema, candidate.extrema):
+            if extrema is None or extrema.latest_temperature_celsius is None:
+                continue
+            latest = celsius_to_unit(extrema.latest_temperature_celsius, represented.unit)
+            if represented.kind == "minimum":
+                running = celsius_to_unit(extrema.minimum_celsius, represented.unit)
+                if (
+                    represented.lower - buffer <= running <= represented.upper + buffer
+                    and latest >= represented.upper + buffer
+                ):
+                    return True
+            else:
+                running = celsius_to_unit(extrema.maximum_celsius, represented.unit)
+                if (
+                    represented.lower - buffer <= running <= represented.upper + buffer
+                    and latest <= represented.lower - buffer
+                ):
+                    return True
+        return False
+
     def _fresh_first_mover_extrema(self, extrema: StationExtrema, now: datetime) -> bool:
         return self._supporting_extrema_within(
             extrema, now, self._settings.paper_first_mover_max_arrival_age_seconds
@@ -3137,6 +3196,17 @@ class PaperTradingEngine:
                 and candidate is not None
                 and self._forecast_data_still_supports_outcome(candidate)
             )
+            # A third, narrower bridge for two-sided bands specifically (see
+            # `_band_reading_locked_by_reversal`): a band can never earn
+            # `data_still_supports_entry` (monotonic certainty is structurally
+            # unreachable for it) and the forecast ensemble can lag well
+            # behind a physically-settled reading, so this checks the
+            # station's own instantaneous reading directly.
+            band_reading_locked = bool(
+                not entered_on_seal
+                and candidate is not None
+                and self._band_reading_locked_by_reversal(candidate)
+            )
             # Time-capped safety net for a sealed hold that never flipped to
             # 0.99. Normally such a position rides to settlement at 1.00 and the
             # price-based stop-loss stays disabled while the station reading
@@ -3206,7 +3276,11 @@ class PaperTradingEngine:
             stop_loss_since = position.stop_loss_since
             stop_loss_ready = False
             if self._settings.paper_stop_loss_enabled and confirmation_elapsed:
-                if data_still_supports_entry or forecast_data_still_supports_entry:
+                if (
+                    data_still_supports_entry
+                    or forecast_data_still_supports_entry
+                    or band_reading_locked
+                ):
                     stop_loss_since = None
                 elif (
                     fresh_post_entry_book
