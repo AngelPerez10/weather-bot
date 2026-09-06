@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections import Counter
 from collections.abc import Coroutine, Iterable, Sequence
@@ -329,6 +330,13 @@ class _PaperPersistenceBatch:
     orders: tuple[dict[str, object], ...]
     positions: tuple[dict[str, object], ...]
     fills: tuple[dict[str, object], ...]
+    # `state` drives TWO sinks with very different needs: the local checkpoint
+    # file (the primary crash-recovery source, must track every portfolio
+    # change) and the 2.78MB audit-database mirror (a fallback, only read when
+    # the local file is gone). Gating `state` itself to throttle the database
+    # silently throttled the local file too, which would have lost up to a
+    # minute of fills on any restart -- so the throttle lives here instead.
+    mirror_state_to_db: bool = False
 
 
 def _closed_trade_route_counts(trades: Sequence[PaperClosedTrade]) -> dict[str, object]:
@@ -645,6 +653,21 @@ class DiscoveryRuntime:
         )
         self._paper_persistence_dropped_batches = 0
         self._paper_persistence_task: asyncio.Task[None] | None = None
+        # What the audit database already holds, as `table:id -> payload
+        # fingerprint`. The paper engine never drops an order from memory, so
+        # without this every batch re-upserted all ~8k of them: `recorded_at`
+        # was refreshed to now() on every write, which (a) made
+        # `prune_paper_history`'s `recorded_at < before` match nothing, so the
+        # retention window could never actually delete an order -- measured
+        # 2026-09-06: 8,330 order rows sharing ONE distinct timestamp, 95MB
+        # and growing regardless of the configured retention -- and (b) cost a
+        # full rewrite of every order on every batch, which is what made a
+        # round trip ~1.5s and let the queue overflow into dropped batches.
+        # Populated only after a save actually succeeds, so a failed write is
+        # retried in full rather than silently skipped.
+        self._persisted_audit_fingerprints: dict[str, int] = {}
+        self._paper_state_db_backup_at: datetime | None = None
+        self._read_model_synced_at: float | None = None
         self._signal_audit = SignalAuditCompactor(
             timedelta(seconds=settings.paper_signal_audit_heartbeat_seconds)
         )
@@ -657,10 +680,10 @@ class DiscoveryRuntime:
         self._paper_last_reaction_latency_ms: float | None = None
         self._paper_last_market_update_at: datetime | None = None
         self._paper_market_update_count = 0
-        # Operator kill switch (/pausar). Deliberately in-memory only: a pause
-        # is an emergency brake for a situation you are watching, and one that
-        # silently survived a restart would be far more dangerous than one that
-        # does not. Restarting resumes trading, and /diagnostico says so.
+        # Entry kill switch. No Telegram command sets this today (removed
+        # 2026-09-04); kept as the gate `cycle`/`market_update` already check,
+        # deliberately in-memory only -- a pause silently surviving a restart
+        # would be far more dangerous than one that does not.
         self._paper_entries_paused = False
         self._paper_entries_paused_at: datetime | None = None
         self._paper_weather_refresh_error: str | None = None
@@ -1493,8 +1516,9 @@ class DiscoveryRuntime:
                         allow_new_entries=not self._paper_entries_paused,
                     )
                     # Order-book telemetry is useful even when no cash/share
-                    # state changed; keep the API view current on every event.
-                    self._sync_paper_read_model()
+                    # state changed; keep the API view current -- but at a
+                    # bounded rate, not on literally every event.
+                    self._sync_paper_read_model(throttled=True)
                     if changed:
                         self._notify_paper_events()
                         self._maybe_send_daily_summary(reaction_at)
@@ -3226,8 +3250,10 @@ class DiscoveryRuntime:
         positions = list(self._paper.positions.values()) if include_state else []
         closed = self._paper.closed_trades if include_state else []
         state: dict[str, object] | None = None
+        mirror_state_to_db = False
         if include_state:
             state = self._paper_checkpoint_payload(orders, positions, closed)
+            mirror_state_to_db = self._state_db_backup_due()
         entry_fills: list[dict[str, object]] = [
             {
                 "id": f"entry-{item.order_id}",
@@ -3248,6 +3274,8 @@ class DiscoveryRuntime:
             {"id": item.trade_id, "payload": item.model_dump(mode="json")}
             for item in closed[-1000:]
         ]
+        entry_fills = self._changed_audit_records("fills", entry_fills)
+        exit_fills = self._changed_audit_records("fills", exit_fills)
         latest_signal_records = tuple(
             {
                 "id": f"paper-latest-{item.token_id}",
@@ -3282,14 +3310,67 @@ class DiscoveryRuntime:
             # configured short retention window.
             signals=(*latest_signal_records, *actionable_signal_events),
             orders=tuple(
-                {"id": item.order_id, "payload": item.model_dump(mode="json")} for item in orders
+                self._changed_audit_records(
+                    "orders",
+                    [
+                        {"id": item.order_id, "payload": item.model_dump(mode="json")}
+                        for item in orders
+                    ],
+                )
             ),
             positions=tuple(
                 {"id": item.position_id, "payload": item.model_dump(mode="json")}
                 for item in positions
             ),
             fills=(*entry_fills, *exit_fills),
+            mirror_state_to_db=mirror_state_to_db,
         )
+
+    def _state_db_backup_due(self) -> bool:
+        """Whether the 2.78MB aggregate blob is due for its database mirror."""
+
+        interval = self._settings.paper_state_db_backup_seconds
+        if interval <= 0:
+            return True
+        last = self._paper_state_db_backup_at
+        if last is None:
+            return True
+        return (datetime.now(UTC) - last).total_seconds() >= interval
+
+    def _changed_audit_records(
+        self, table: str, records: list[dict[str, object]]
+    ) -> list[dict[str, object]]:
+        """Drop records the audit database already holds unchanged.
+
+        A terminal order never changes again, so re-sending it only refreshes
+        its `recorded_at` and blocks the retention window from ever pruning it.
+        """
+
+        return [
+            record
+            for record in records
+            if self._persisted_audit_fingerprints.get(f"{table}:{record['id']}")
+            != self._audit_fingerprint(record["payload"])
+        ]
+
+    @staticmethod
+    def _audit_fingerprint(payload: object) -> int:
+        return hash(json.dumps(payload, sort_keys=True, default=str))
+
+    def _remember_persisted_audit_records(self, batch: _PaperPersistenceBatch) -> None:
+        """Record what a *successful* save wrote, so it is not written again."""
+
+        if batch.state is not None and batch.mirror_state_to_db:
+            self._paper_state_db_backup_at = datetime.now(UTC)
+        for table, records in (
+            ("orders", batch.orders),
+            ("fills", batch.fills),
+        ):
+            for record in records:
+                key = f"{table}:{record['id']}"
+                self._persisted_audit_fingerprints[key] = self._audit_fingerprint(
+                    record["payload"]
+                )
 
     def _paper_checkpoint_payload(
         self,
@@ -3374,11 +3455,15 @@ class DiscoveryRuntime:
                     break
             batch = self._merge_persistence_batches(batches)
             retry_delay = 0.25
+            consecutive_failures = 0
             while True:
                 started = perf_counter()
                 try:
                     await self._paper_repository.save(
-                        state=batch.state,
+                        # Local checkpoint already took `state` unconditionally
+                        # in _enqueue_persistence; only the database mirror is
+                        # throttled.
+                        state=batch.state if batch.mirror_state_to_db else None,
                         signals=list(batch.signals),
                         orders=list(batch.orders),
                         positions=list(batch.positions),
@@ -3388,15 +3473,43 @@ class DiscoveryRuntime:
                     raise
                 except Exception as exc:
                     self._paper_persistence_error = type(exc).__name__
+                    consecutive_failures += 1
                     logger.warning(
                         "Paper persistence unavailable; retrying in %.2fs: %s",
                         retry_delay,
                         type(exc).__name__,
                     )
+                    # pool_pre_ping only discards a connection whose disconnect
+                    # exception its dialect recognizes as one; a Render-side
+                    # reset that surfaces as InvalidAuthorizationSpecification
+                    # Error is not on that list, so a poisoned pool keeps
+                    # handing back the same broken connections forever
+                    # otherwise -- this is what a manual service restart was
+                    # fixing every time, done automatically instead.
+                    if consecutive_failures % 3 == 0:
+                        try:
+                            await self._database.reset_pool()
+                        except Exception:
+                            logger.warning(
+                                "Connection pool reset failed; will keep retrying"
+                            )
                     await asyncio.sleep(retry_delay)
-                    retry_delay = min(retry_delay * 2, 60.0)
+                    # 2026-09-06: measured directly against the live DB (a
+                    # fresh, unpooled asyncpg.connect(), no app code involved)
+                    # -- Render's InvalidAuthorizationSpecificationError is a
+                    # RANDOM per-attempt rejection, not a sustained outage or a
+                    # poisoned pool: 3 of 4 back-to-back fresh connections
+                    # failed this way and the 4th succeeded immediately. A 60s
+                    # backoff cap was built for a real outage that needs
+                    # waiting out; it only makes a problem that resolves
+                    # within a handful of quick retries take far longer than
+                    # it has to. Capped low instead so a bad streak keeps
+                    # retrying every few seconds rather than settling into a
+                    # 60s wait for what usually clears on the next attempt.
+                    retry_delay = min(retry_delay * 2, 3.0)
                     continue
                 self._paper_persistence_error = None
+                self._remember_persisted_audit_records(batch)
                 persisted_at = datetime.now(UTC)
                 self._paper_last_persisted_at = persisted_at
                 self._paper_last_persistence_ms = (perf_counter() - started) * 1000
@@ -3476,9 +3589,30 @@ class DiscoveryRuntime:
             orders=merged_records("orders"),
             positions=merged_records("positions"),
             fills=merged_records("fills"),
+            # If any batch in the drain was due for the database mirror, the
+            # merged one is too -- the merge keeps only the newest state, so
+            # dropping the flag here would skip that mirror entirely.
+            mirror_state_to_db=any(batch.mirror_state_to_db for batch in batches),
         )
 
-    def _sync_paper_read_model(self) -> None:
+    # The read model only feeds the HTTP/dashboard view. Rebuilding it costs
+    # several full passes over every order ever created plus three sorts, and
+    # the market reactor was doing that on every coalesced book event -- the
+    # other half of the 96%-of-a-core saturation the profiler found on
+    # 2026-09-06. A second of staleness is invisible on a dashboard; a
+    # saturated event loop is not, because every book update then queues
+    # behind this work.
+    _READ_MODEL_MIN_INTERVAL_SECONDS = 1.0
+
+    def _sync_paper_read_model(self, *, throttled: bool = False) -> None:
+        if throttled:
+            now = perf_counter()
+            last = self._read_model_synced_at
+            if last is not None and now - last < self._READ_MODEL_MIN_INTERVAL_SECONDS:
+                return
+            self._read_model_synced_at = now
+        else:
+            self._read_model_synced_at = perf_counter()
         self._read_model.paper_account = self._paper.account()
         self._read_model.paper_orders = sorted(
             self._paper.orders.values(),
@@ -3814,238 +3948,6 @@ class DiscoveryRuntime:
         )
         self._telegram_summary_dates.add(summary_date)
 
-    def _telegram_pause(self, *, paused: bool) -> str:
-        """Operator kill switch: stop opening, never stop managing.
-
-        Stopping the service would also stop the exit machinery, leaving open
-        positions with no stop-loss and no 0.99 seller -- strictly worse than
-        holding them. This only gates entries, so it can never make the book
-        riskier than it already is, and it cannot enable anything.
-        """
-
-        now = datetime.now(UTC)
-        already = self._paper_entries_paused == paused
-        self._paper_entries_paused = paused
-        if paused:
-            if not already:
-                self._paper_entries_paused_at = now
-            held = (
-                _short_duration((now - self._paper_entries_paused_at).total_seconds())
-                if self._paper_entries_paused_at is not None
-                else "0s"
-            )
-            open_positions = len(self._paper.positions)
-            lines = [
-                "<b>⏸️ BOT PAUSADO</b>" + (f" · desde hace {held}" if already else ""),
-                "────────────────────",
-                "🚫 <b>No se abrirán nuevas entradas.</b>",
-                "🧹 Las órdenes de entrada pendientes se cancelan en el próximo ciclo.",
-                "",
-                (
-                    f"📦 <b>{open_positions}</b> posiciones abiertas <b>siguen gestionándose</b>"
-                    if open_positions
-                    else "📦 Sin posiciones abiertas."
-                ),
-                "🛡️ Stop-loss y salida a 0.99 continúan activos.",
-                "",
-                "▶️ Reanuda con <code>/reanudar</code>",
-                "⚠️ <i>La pausa NO sobrevive a un reinicio del servicio.</i>",
-            ]
-            return "\n".join(lines)
-        self._paper_entries_paused_at = None
-        return "\n".join(
-            (
-                "<b>▶️ BOT REANUDADO</b>",
-                "────────────────────",
-                (
-                    "✅ Vuelve a evaluar entradas en el próximo ciclo."
-                    if not already
-                    else "✅ El bot ya estaba operando."
-                ),
-                "🔒 <i>El envío de órdenes reales continúa deshabilitado.</i>",
-            )
-        )
-
-    def _telegram_performance(self) -> str:
-        """Cumulative record, with an explicit warning while the sample is thin.
-
-        A win rate over a handful of trades is noise, and presenting it without
-        that caveat is how a lucky streak gets mistaken for an edge.
-        """
-
-        trades = list(self._paper.closed_trades)
-        if not trades:
-            return "\n".join(
-                (
-                    "<b>📈 DESEMPEÑO ACUMULADO · PAPER</b>",
-                    "────────────────────",
-                    "🌙 Todavía no hay operaciones cerradas.",
-                )
-            )
-        wins = [item for item in trades if item.pnl > 0]
-        losses = [item for item in trades if item.pnl < 0]
-        total = sum((item.pnl for item in trades), Decimal(0))
-        win_rate = Decimal(len(wins)) / Decimal(len(trades)) * 100
-        holds = sorted(item.hold_seconds for item in trades)
-        median_hold = holds[len(holds) // 2]
-        average_hold = sum(holds, Decimal(0)) / Decimal(len(holds))
-        gross_win = sum((item.pnl for item in wins), Decimal(0))
-        gross_loss = -sum((item.pnl for item in losses), Decimal(0))
-
-        lines = [
-            "<b>📈 DESEMPEÑO ACUMULADO · PAPER</b>",
-            "<code>🧪 SHADOW MODE</code>",
-            "━━━━━━━━━━━━━━━━━━",
-            f"💰 <b>P&amp;L total</b>  <code>{_signed_money(total)}</code>",
-            f"🔁 <b>Cerradas</b>  {len(trades)}"
-            f"  ·  ✅ {len(wins)}  ·  🔴 {len(losses)}",
-            f"🎯 <b>Acierto</b>  <code>{win_rate:.1f}%</code>",
-        ]
-        if gross_loss > 0:
-            lines.append(
-                f"⚖️ <b>Ganado/perdido</b>  <code>${gross_win:.2f} / ${gross_loss:.2f}</code>"
-            )
-        lines.extend(
-            (
-                f"⏱️ <b>Retención</b>  mediana <code>{_short_duration(float(median_hold))}</code>"
-                f"  ·  media <code>{_short_duration(float(average_hold))}</code>",
-            )
-        )
-        # Below ~30 closes the win rate is dominated by luck. Saying so on the
-        # message itself is the only way the number cannot be misread.
-        if len(trades) < 30:
-            lines.extend(
-                (
-                    "",
-                    f"⚠️ <i>Sólo {len(trades)} operaciones: la muestra es demasiado "
-                    "pequeña para concluir nada sobre rentabilidad.</i>",
-                )
-            )
-
-        by_tier: dict[str, list[Decimal]] = {}
-        for trade in trades:
-            by_tier.setdefault(trade.first_mover_tier, []).append(trade.pnl)
-        lines.extend(("", "<b>🚦 Por carril de entrada</b>"))
-        tier_names = {
-            "none": "sin sello (pronóstico)",
-            "contractual": "fuente contractual",
-            "two_source": "dos fuentes",
-            "single_source": "una fuente",
-        }
-        for tier, pnls in sorted(by_tier.items(), key=lambda item: -len(item[1])):
-            tier_total = sum(pnls, Decimal(0))
-            tier_wins = sum(1 for value in pnls if value > 0)
-            lines.append(
-                f"  · {_telegram_text(tier_names.get(tier, tier))}"
-                f"  <code>{len(pnls)}</code> ops"
-                f"  ·  ✅ {tier_wins}"
-                f"  ·  <code>{_signed_money(tier_total)}</code>"
-            )
-
-        by_city: dict[str, Decimal] = {}
-        for trade in trades:
-            by_city[trade.city] = by_city.get(trade.city, Decimal(0)) + trade.pnl
-        ranked = sorted(by_city.items(), key=lambda item: item[1])
-        if len(ranked) > 1:
-            lines.extend(("", "<b>🏙️ Ciudades extremas</b>"))
-            worst_city, worst_pnl = ranked[0]
-            best_city, best_pnl = ranked[-1]
-            lines.append(
-                f"  🏆 {_telegram_text(best_city)}  <code>{_signed_money(best_pnl)}</code>"
-            )
-            lines.append(
-                f"  🧊 {_telegram_text(worst_city)}  "
-                f"<code>{_signed_money(worst_pnl)}</code>"
-            )
-        return "\n".join(lines)
-
-    def _telegram_why(self, argument: str) -> str | list[str]:
-        """Explain, for one city, which gates are blocking an entry right now.
-
-        `/diagnostico` aggregates rejection reasons across every market; this
-        answers the question an operator actually has, which is about the one
-        city they were expecting a trade in.
-        """
-
-        query = argument.strip().casefold()
-        if not query:
-            cities = sorted({signal.city for signal in self._paper.signals[-500:]})
-            sample = ", ".join(cities[:12]) or "todavía ninguna"
-            return "\n".join(
-                (
-                    "<b>🔍 ¿POR QUÉ NO ENTRÓ?</b>",
-                    "────────────────────",
-                    "Uso: <code>/porque Madrid</code>",
-                    "",
-                    f"<b>Ciudades con señales recientes</b>\n{_telegram_text(sample)}",
-                )
-            )
-        matches = [
-            signal
-            for signal in self._paper.signals[-2000:]
-            if query in signal.city.casefold()
-        ]
-        if not matches:
-            return "\n".join(
-                (
-                    "<b>🔍 ¿POR QUÉ NO ENTRÓ?</b>",
-                    "────────────────────",
-                    f"🤷 Sin señales recientes para <b>{_telegram_text(argument)}</b>.",
-                    "",
-                    "<i>Puede que el mercado no esté descubierto, que la estación "
-                    "no tenga dato contractual, o que la fecha no sea la de hoy.</i>",
-                    "Prueba <code>/porque</code> sin argumento para ver la lista.",
-                )
-            )
-        # One market can emit many signals per cycle; show the newest state of
-        # each distinct market rather than a flood of near-identical rows.
-        latest: dict[str, PaperSignal] = {}
-        for signal in matches:
-            latest[signal.market_id] = signal
-        selected = sorted(
-            latest.values(), key=lambda item: item.generated_at, reverse=True
-        )[:4]
-        header = [
-            "<b>🔍 ¿POR QUÉ NO ENTRÓ?</b>",
-            f"<code>{_telegram_text(argument)}</code>",
-            "━━━━━━━━━━━━━━━━━━",
-        ]
-        blocks: list[list[str]] = []
-        for signal in selected:
-            if signal.allowed:
-                verdict = "✅ <b>AUTORIZADA</b> · la entrada sí pasó todas las compuertas"
-            else:
-                verdict = f"❌ <b>Bloqueada</b> por {len(signal.reasons)} compuerta(s)"
-            block = [
-                f"<b>{_telegram_text(signal.city)}</b> · {signal.outcome}"
-                f"  ·  {_telegram_text(signal.target_date)}",
-                f"<i>{_telegram_text(signal.title)}</i>",
-                "",
-                verdict,
-            ]
-            for reason in signal.reasons[:6]:
-                block.append(f"  · {_telegram_text(_rejection_reason_text(reason))}")
-            block.extend(
-                (
-                    "",
-                    f"💵 Ask <code>{signal.ask_price:.2f}</code>"
-                    f"  ·  justo <code>{signal.fair_price:.2f}</code>"
-                    f"  ·  margen <code>{signal.net_edge:+.3f}</code>",
-                    f"🎲 Probabilidad <code>{signal.model_probability:.4f}</code>",
-                    f"🌡 Observado <code>{signal.observed_extreme:.1f}"
-                    f"{_telegram_text(signal.observed_unit)}</code>"
-                    f"  ·  dato de hace {_short_duration(signal.weather_age_seconds)}"
-                    + (
-                        f"  ·  {_telegram_text(signal.station_id)}"
-                        if signal.station_id
-                        else ""
-                    ),
-                    "━━━━━━━━━━━━━━━━━━",
-                )
-            )
-            blocks.append(block)
-        return _paginate_telegram_blocks(header, blocks)
-
     def _telegram_diagnostics(self) -> str:
         """Operator-facing health report: is the bot well, and if not, where.
 
@@ -4210,9 +4112,7 @@ class DiscoveryRuntime:
         return "\n".join(lines)
 
     async def _handle_telegram_command(self, raw_command: str) -> str | list[str]:
-        parts = raw_command.strip().split(maxsplit=1)
-        command = parts[0].casefold().split("@", 1)[0]
-        argument = parts[1].strip() if len(parts) > 1 else ""
+        command = raw_command.strip().split(maxsplit=1)[0].casefold().split("@", 1)[0]
         if command in {"/ayuda", "/help", "/start"}:
             return (
                 "<b>🤖 WEATHER TRADER · PAPER</b>\n"
@@ -4220,25 +4120,13 @@ class DiscoveryRuntime:
                 "<b>Comandos disponibles</b>\n"
                 "<code>/estado</code> · banca y P&amp;L\n"
                 "<code>/diagnostico</code> · salud del bot y por qué no opera\n"
-                "<code>/rendimiento</code> · desempeño acumulado\n"
-                "<code>/porque &lt;ciudad&gt;</code> · por qué no entró ahí\n"
                 "<code>/hoy</code> · operaciones cerradas\n"
                 "<code>/posiciones</code> · posiciones abiertas\n"
                 "<code>/ordenes</code> · órdenes abiertas\n"
-                "<code>/pausar</code> · dejar de abrir entradas\n"
-                "<code>/reanudar</code> · volver a operar\n"
                 "<code>/ayuda</code> · esta ayuda"
             )
         if command in {"/diagnostico", "/diagnóstico", "/salud"}:
             return self._telegram_diagnostics()
-        if command in {"/rendimiento", "/desempeno", "/desempeño"}:
-            return self._telegram_performance()
-        if command in {"/porque", "/porqué", "/por"}:
-            return self._telegram_why(argument)
-        if command == "/pausar":
-            return self._telegram_pause(paused=True)
-        if command in {"/reanudar", "/resumir"}:
-            return self._telegram_pause(paused=False)
         if command == "/estado":
             account = self._paper.account()
             readiness = self.execution_readiness()

@@ -97,3 +97,70 @@ journalctl -u weather-trader -n 100 --no-pager
 Un despliegue correcto debe devolver `execution: paper`, `discovery.status: ok` y una
 marca `last_success_at`. El proceso heredado que escucha en `127.0.0.1:8787` es independiente
 y no forma parte de esta unidad.
+
+## Diagnóstico remoto (cómo la IA ve el bot en vivo en el VPS)
+
+Todo lo de abajo es de solo lectura y no requiere el archivo `.env` — respeta la regla de
+secretos de `AGENTS.md`. Es el procedimiento usado el 2026-09-04 para diagnosticar por qué
+el bot llevaba horas sin cerrar operaciones.
+
+**1. Túnel a la API** (para health/`/v1/*` desde la máquina local, sin exponer el puerto):
+
+```powershell
+ssh -i "$env:USERPROFILE\.ssh\claude_weathertrader" -N -L 8080:127.0.0.1:8080 root@185.99.255.238
+```
+
+Con el túnel abierto: `curl http://127.0.0.1:8080/healthz` da el resumen completo del ciclo
+(`discovery.paper_last_cycle_at`, `paper_closed_trade_count`, `paper_entry_orders_open`,
+`paper_entry_order_expiry_reasons`, etc.). Es el primer lugar para confirmar que el proceso
+sigue vivo y cuándo corrió su último ciclo — pero **no** explica por qué una orden concreta no
+llena; para eso hace falta lo siguiente.
+
+**2. Comandos directos por SSH** (sin túnel, una sola conexión):
+
+```bash
+# Deploy y servicio: ¿el código corriendo es el que se cree que es?
+ssh -i ~/.ssh/claude_weathertrader root@185.99.255.238 "cd /opt/weather-trader/current/backend && stat -c '%y %n' src/weather_trader/paper/engine.py; systemctl show weather-trader -p ActiveState,SubState,ExecMainStartTimestamp"
+
+# Logs: fills reales y errores/tracebacks (no ruido de reconexiones normales)
+ssh -i ~/.ssh/claude_weathertrader root@185.99.255.238 "journalctl -u weather-trader --since '6 hours ago' --no-pager | grep -iE 'fill|error|exception|traceback'"
+
+# Estado real: cada orden abierta con su precio límite (más fiable que /healthz para
+# depurar una orden concreta, porque /healthz sólo agrega contadores)
+ssh -i ~/.ssh/claude_weathertrader root@185.99.255.238 "python3 -c \"
+import json
+d = json.load(open('/var/lib/weather-trader/paper-state.json'))
+for o in d.get('orders', []):
+    if o.get('status') == 'OPEN':
+        print(o.get('limit_price'), o.get('token_id'), o.get('title')[:50])
+\""
+```
+
+**3. Comparar contra el libro real de Polymarket** (público, sin autenticación, útil para
+confirmar si una orden que no llena es un problema de precio o de que simplemente no hay
+vendedor):
+
+```bash
+curl -s "https://clob.polymarket.com/book?token_id=<token_id>" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+print('mejor bid ajeno:', d.get('bids',[])[-1] if d.get('bids') else None)
+print('mejor ask:', d.get('asks',[])[0] if d.get('asks') else None)
+"
+```
+
+Esto fue justo lo que reveló el problema del 2026-09-04: 12/12 órdenes selladas abiertas
+tenían `limit_price` clavado en el techo estático `paper_max_entry_price` (0.985), mientras
+sus libros ya tenían otros bids ajenos en 0.99–0.999 y ningún ask — nuestra orden nunca
+llegaba al frente de la fila. El deploy y el servicio estaban sanos; el problema era de
+precio, no de infraestructura.
+
+**4. Gamma API pública** (metadata/imagen/slug de un mercado por su `market_id`, el mismo
+`id` numérico de Gamma — usado también por el panel en `frontend/src/lib/gamma.ts`):
+
+```bash
+curl -s "https://gamma-api.polymarket.com/markets/<market_id>"
+```
+
+Usa la ruta de recurso único (`/markets/{id}`), no el filtro de lista (`/markets?id=`) — este
+último descarta silenciosamente algunos mercados ya cerrados/liquidados.

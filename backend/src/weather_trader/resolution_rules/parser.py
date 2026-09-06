@@ -36,6 +36,7 @@ CITY_TIMEZONES = {
     "jeddah": "Asia/Riyadh",
     "karachi": "Asia/Karachi",
     "kuala lumpur": "Asia/Kuala_Lumpur",
+    "london": "Europe/London",
     "los angeles": "America/Los_Angeles",
     "lucknow": "Asia/Kolkata",
     "madrid": "Europe/Madrid",

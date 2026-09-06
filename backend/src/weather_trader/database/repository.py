@@ -33,19 +33,43 @@ class Database:
     def __init__(self, url: str) -> None:
         self.engine: AsyncEngine = create_async_engine(
             normalize_async_database_url(url),
-            pool_pre_ping=True,
             # The managed Postgres side (Render) silently drops idle
-            # connections; pool_pre_ping catches a dead one but the replaced
-            # connection can still land mid-handshake in a state Postgres
-            # reports as InvalidAuthorizationSpecificationError rather than a
-            # clean "connection closed". Recycling proactively, well inside
-            # that idle window, keeps the pool from ever offering a
-            # connection old enough to hit it.
-            pool_recycle=180,
+            # connections. pool_pre_ping is what actually covers that: it
+            # validates on checkout and transparently replaces a dead
+            # connection, at the cost of one cheap round trip.
+            pool_pre_ping=True,
+            # Was 180s, which also threw away connections that were in
+            # constant use -- `pool_recycle` ages connections out by wall
+            # clock, not by idleness, and the persistence worker drains its
+            # queue continuously. Measured 2026-09-06 from the VPS: opening a
+            # fresh connection to Render costs **p50 966ms, max 2.2s**, which
+            # is most of the ~1s floor the persistence round trip could never
+            # get under. Recycling every 3 minutes therefore bought nothing
+            # pre_ping was not already providing and paid ~1s for it each
+            # time, plus an extra roll of the dice on Render's intermittent
+            # connection rejections (measured in bursts: 75% in one sample,
+            # 0% in another 20-attempt sample minutes later).
+            pool_recycle=1800,
         )
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def close(self) -> None:
+        await self.engine.dispose()
+
+    async def reset_pool(self) -> None:
+        """Discard every pooled connection without closing the engine.
+
+        `pool_pre_ping` only catches disconnects its dialect recognizes as
+        such; a Render-side reset that surfaces as
+        `InvalidAuthorizationSpecificationError` (SSL required on a connection
+        that used to negotiate fine) is not one of those, so a poisoned pool
+        keeps handing out the same broken connections to every retry until
+        something forces it to reconnect from scratch. This is that force --
+        the async equivalent of `close()` but the engine stays usable
+        immediately afterward (SQLAlchemy opens fresh connections on the next
+        checkout), so callers do not need to reconstruct `Database`.
+        """
+
         await self.engine.dispose()
 
 

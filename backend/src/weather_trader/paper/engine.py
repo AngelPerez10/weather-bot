@@ -5,7 +5,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from weather_trader.config import Settings
@@ -94,10 +94,43 @@ class _PassiveBurstFeatures:
     sibling_moves: int = 0
 
 
+class _VersionedOrders(dict[str, "PaperOrder"]):
+    """Order book that counts its own mutations.
+
+    The engine never drops a terminal order, so this dict grows for the life
+    of the process (8,354 entries by 2026-09-06). `_reserved_for_orders` scans
+    all of it and is reached once per *candidate* via `_available_to_deploy`
+    inside `_signal` -- roughly 18M operations per full 2,156-candidate sweep,
+    which the profiler measured as the dominant cost on a process pegged at
+    96% of a core. Caching that scan is only safe if invalidation cannot be
+    forgotten, so the counter lives here, at the single point every write goes
+    through, rather than in seven separate call sites.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.version = 0
+
+    def __setitem__(self, key: str, value: "PaperOrder") -> None:
+        self.version += 1
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        self.version += 1
+        super().__delitem__(key)
+
+
 class PaperTradingEngine:
     """Stateful, deterministic paper/shadow portfolio. It cannot submit exchange orders."""
 
     model_version = "official-observation-cross-v6"
+
+    # Fixed per-share penalties charged in every SignalInput (see the
+    # `signal_input = SignalInput(...)` construction below) -- named here so
+    # `_sealed_maker_ceiling` can predict the same gate's net-edge margin
+    # instead of drifting from it.
+    _SIGNAL_ADVERSE_SELECTION_PENALTY = Decimal("0.001")
+    _SIGNAL_DATA_UNCERTAINTY_PENALTY = Decimal("0.002")
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -111,8 +144,29 @@ class PaperTradingEngine:
             min_edge=settings.paper_high_confidence_min_net_edge,
             max_weather_age_seconds=settings.paper_weather_max_age_seconds,
         )
+        # Every other lane waits for near-total certainty (99%+), which puts
+        # every fill in direct competition with patient capital in an
+        # already-decided book -- diagnosed on the VPS 2026-09-04: 12/12
+        # sealed orders pinned at their price ceiling for 10+ hours with zero
+        # fills, because other resting bids already sat above it. This gate
+        # is deliberately looser (default: 80% probability, 5% minimum edge,
+        # vs. 94%/2.5% general and 99%/1% near-certain) so the probabilistic
+        # lane can act on the forecast's speed advantage *before* the market
+        # has priced it in, instead of only confirming what everyone already
+        # agrees on. It trades win rate for edge per trade and volume; sized
+        # separately and smaller (paper_probabilistic_entry_max_order_notional)
+        # because it is a real bet, not a physical fact yet.
+        self._probabilistic_gate = EntrySignalGate(
+            min_probability=settings.paper_probabilistic_entry_min_probability,
+            min_edge=settings.paper_probabilistic_entry_min_net_edge,
+            max_weather_age_seconds=settings.paper_weather_max_age_seconds,
+        )
         self._intraday_model = IntradayMaximumNoModel()
-        self.orders: dict[str, PaperOrder] = {}
+        self.orders: _VersionedOrders = _VersionedOrders()
+        self._reserved_for_orders_cache: tuple[int, Decimal] | None = None
+        self._entered_markets_today_cache: (
+            tuple[tuple[int, date], set[str]] | None
+        ) = None
         self.positions: dict[str, PaperPosition] = {}
         self.closed_trades: list[PaperClosedTrade] = []
         self.signals: list[PaperSignal] = []
@@ -178,7 +232,12 @@ class PaperTradingEngine:
         self.wins = wins
         self.losses = losses
         self.fills_today = fills_today
-        self.orders = {item.order_id: item for item in orders}
+        self.orders = _VersionedOrders((item.order_id, item) for item in orders)
+        # dict.__init__ bypasses the overridden __setitem__, so the restored
+        # book starts back at version 0 -- the same version an empty book has.
+        # Anything cached against the previous book would look current.
+        self._reserved_for_orders_cache = None
+        self._entered_markets_today_cache = None
         # Positions are addressed by market throughout the engine. Restoring
         # them by position_id made an open position impossible to update or
         # close normally after a service restart.
@@ -872,37 +931,41 @@ class PaperTradingEngine:
         self.last_error = None
 
     def _portfolio_fingerprint(self) -> tuple[object, ...]:
+        # Only ever compared against another fingerprint taken inside the same
+        # call (see cycle/market_update), and dicts preserve insertion order,
+        # so the pairs already line up -- sorting them was pure cost. It ran
+        # twice per market-reactor event over every order ever created (8,354
+        # by 2026-09-06), which the profiler measured as one of the two
+        # dominant CPU consumers on a process already pegged at 96% of a core.
         return (
             self.cash,
             self.realized_pnl,
             tuple(
-                sorted(
-                    (order_id, order.status, order.remaining_shares)
-                    for order_id, order in self.orders.items()
-                )
+                (order_id, order.status, order.remaining_shares)
+                for order_id, order in self.orders.items()
             ),
             tuple(
-                sorted(
-                    (
-                        market_id,
-                        position.shares,
-                        position.cost_basis,
-                        position.exit_order_submitted_at,
-                        # _process_resting_exits shrinks this on its own, with no
-                        # other field moving. Omitting it reports "unchanged", so
-                        # the smaller queue is never checkpointed and a restart
-                        # reloads a longer queue than really sits ahead of us.
-                        position.exit_queue_ahead_shares,
-                    )
-                    for market_id, position in self.positions.items()
+                (
+                    market_id,
+                    position.shares,
+                    position.cost_basis,
+                    position.exit_order_submitted_at,
+                    # _process_resting_exits shrinks this on its own, with no
+                    # other field moving. Omitting it reports "unchanged", so
+                    # the smaller queue is never checkpointed and a restart
+                    # reloads a longer queue than really sits ahead of us.
+                    position.exit_queue_ahead_shares,
                 )
+                for market_id, position in self.positions.items()
             ),
             len(self.closed_trades),
         )
 
-    def _outcome_is_monotonic_for_extrema(
+    def _monotonic_verdicts(
         self, candidate: PaperCandidate, extrema: StationExtrema
-    ) -> bool:
+    ) -> tuple[bool, bool]:
+        """The (impossible, certain) verdicts for this candidate's "Yes" side."""
+
         impossible = yes_is_monotonically_impossible(
             candidate.represented,
             observed_maximum_celsius=extrema.maximum_celsius,
@@ -916,6 +979,12 @@ class PaperTradingEngine:
             observed_minimum_celsius=extrema.minimum_celsius,
             correction_buffer=self._settings.paper_monotonic_correction_buffer,
         )
+        return impossible, certain
+
+    def _outcome_is_monotonic_for_extrema(
+        self, candidate: PaperCandidate, extrema: StationExtrema
+    ) -> bool:
+        impossible, certain = self._monotonic_verdicts(candidate, extrema)
         return (candidate.outcome == "No" and impossible) or (
             candidate.outcome == "Yes" and certain
         )
@@ -941,6 +1010,28 @@ class PaperTradingEngine:
         if primary is not None and self._outcome_is_monotonic_for_extrema(candidate, primary):
             return True
         return self._outcome_is_monotonic_for_extrema(candidate, candidate.extrema)
+
+    def _position_data_contradicts_outcome(self, candidate: PaperCandidate) -> bool:
+        """Whether the station data now makes this position's outcome impossible.
+
+        The mirror image of `_position_data_still_supports_outcome`: that one
+        asks "has the reading confirmed we are right", this asks "has it
+        confirmed we are wrong". A forecast (non-sealed) position is exited on
+        THIS rather than on a price drawdown -- Beijing 2026-09-06 was cut at
+        -15.85% by a 12-point price stop while the observed maximum was 31C
+        against a 32C strike, i.e. the bet was still live and the market still
+        rated it ~75% to win; the price had moved, the weather had not.
+        """
+
+        for extrema in (candidate.primary_extrema, candidate.extrema):
+            if extrema is None:
+                continue
+            impossible, certain = self._monotonic_verdicts(candidate, extrema)
+            if (candidate.outcome == "No" and certain) or (
+                candidate.outcome == "Yes" and impossible
+            ):
+                return True
+        return False
 
     def _fresh_first_mover_extrema(self, extrema: StationExtrema, now: datetime) -> bool:
         return self._supporting_extrema_within(
@@ -1287,9 +1378,24 @@ class PaperTradingEngine:
                 )
             )
         )
+        # Two genuinely independent readings agreeing -- the contractual
+        # source plus a fast secondary confirming it, or two fast secondaries
+        # agreeing without the contractual source yet -- is stronger evidence
+        # than any single reading alone, including the contractual one by
+        # itself (which otherwise carries the same flat 0.999 as everything
+        # else via `probability_no`). This does not touch a bare primary-only
+        # or single-source call; those keep their existing, more conservative
+        # ceilings.
+        multi_source_corroborated = bool(
+            secondary_first_mover_tier == "two_source"
+            or (
+                primary_monotonic_confirmation
+                and (secondary_first_mover or secondary_monotonic_confirmation)
+            )
+        )
         raw_probability = (
-            self._settings.paper_first_mover_two_source_probability
-            if secondary_first_mover_tier == "two_source"
+            self._settings.paper_multi_source_corroboration_probability
+            if multi_source_corroborated
             else (
                 self._settings.paper_first_mover_single_source_probability
                 if secondary_first_mover_tier == "single_source"
@@ -1384,10 +1490,12 @@ class PaperTradingEngine:
             candidate, authoritative_extrema, now
         ):
             source_reasons.append("ensemble_sanity_veto_uncorroborated_reading")
+        min_edge = self._min_edge_for(probability)
+        sealed_maker_ceiling = self._sealed_maker_ceiling(probability, min_edge)
         maker_quote = self._maker_limit(
             candidate.book,
             candidate.tick_size,
-            self._maker_ceiling(monotonic_confirmation),
+            self._maker_ceiling(monotonic_confirmation, probability, min_edge),
         )
         anomaly_maker_quote = bool(
             monotonic_confirmation
@@ -1399,14 +1507,16 @@ class PaperTradingEngine:
         )
         # The same shape as the anomaly quote, in the band where the reference
         # trader actually works. Nobody is offering, so there is no ask to take
-        # and the only way in is the bid we would post.
+        # and the only way in is the bid we would post. The upper bound is the
+        # dynamic round-trip ceiling, not the flat paper_max_entry_price -- see
+        # _sealed_maker_ceiling.
         sealed_maker_quote = bool(
             self._settings.paper_sealed_maker_entry_enabled
             and monotonic_confirmation
             and maker_quote is not None
             and self._settings.paper_anomaly_entry_ceiling
             <= maker_quote
-            <= self._settings.paper_max_entry_price
+            <= sealed_maker_ceiling
             and (ask is None or ask >= self._settings.paper_exit_final)
         )
         # Once the station has irreversibly crossed the contract boundary, a
@@ -1533,42 +1643,46 @@ class PaperTradingEngine:
             if probabilistic_spread_candidate
             else self._settings.paper_max_entry_spread
         )
-        decision = gate.evaluate(
-            SignalInput(
-                model_probability=probability,
-                # Entry selection is evaluated at executable liquidity.
-                ask_price=reference_price,
-                fees=self._taker_fee_per_share(reference_price),
-                expected_slippage=Decimal(0),
-                adverse_selection_penalty=Decimal("0.001"),
-                data_uncertainty_penalty=Decimal("0.002"),
-                weather_data_age_seconds=weather_age,
-                resolution_confidence=(
-                    Decimal("0.98")
-                    if self._paper_spec_complete(candidate.spec)
-                    and station_matches
-                    and (
-                        not self._settings.paper_require_primary_source_confirmation
-                        or primary_ready
-                        or secondary_first_mover
-                    )
-                    else Decimal(0)
-                ),
-                exit_liquidity_satisfied=bid_depth >= candidate.min_order_size,
-                maximum_spread_satisfied=(
-                    spread is not None and spread <= effective_max_spread
+        signal_input = SignalInput(
+            model_probability=probability,
+            # Entry selection is evaluated at executable liquidity.
+            ask_price=reference_price,
+            fees=self._taker_fee_per_share(reference_price),
+            expected_slippage=Decimal(0),
+            adverse_selection_penalty=self._SIGNAL_ADVERSE_SELECTION_PENALTY,
+            data_uncertainty_penalty=self._SIGNAL_DATA_UNCERTAINTY_PENALTY,
+            weather_data_age_seconds=weather_age,
+            resolution_confidence=(
+                Decimal("0.98")
+                if self._paper_spec_complete(candidate.spec)
+                and station_matches
+                and (
+                    not self._settings.paper_require_primary_source_confirmation
+                    or primary_ready
+                    or secondary_first_mover
                 )
-                or anomaly_maker_quote
-                or sealed_maker_quote
-                or (ask is None and bid is not None),
-                daily_loss_limit_reached=self._daily_realized_pnl(now)
-                <= -(self._settings.paper_bankroll * Decimal("0.05")),
-                market_loss_limit_reached=False,
-                station_disagreement=source_disagreement and not secondary_first_mover,
-                rules_unchanged="rules_changed" not in candidate.market.no_trade_reasons,
-                orderbook_synchronized=candidate.book.synchronized and entry_book_fresh,
+                else Decimal(0)
+            ),
+            exit_liquidity_satisfied=bid_depth >= candidate.min_order_size,
+            maximum_spread_satisfied=(
+                spread is not None and spread <= effective_max_spread
             )
+            or anomaly_maker_quote
+            or sealed_maker_quote
+            or (ask is None and bid is not None),
+            daily_loss_limit_reached=self._daily_realized_pnl(now)
+            <= -(self._settings.paper_bankroll * Decimal("0.05")),
+            market_loss_limit_reached=False,
+            station_disagreement=source_disagreement and not secondary_first_mover,
+            rules_unchanged="rules_changed" not in candidate.market.no_trade_reasons,
+            orderbook_synchronized=candidate.book.synchronized and entry_book_fresh,
         )
+        decision = gate.evaluate(signal_input)
+        # Same signal, evaluated against the looser probabilistic thresholds.
+        # Unused unless `probabilistic_entry_ready` below actually waives the
+        # general gate with it -- computing it here (once, off the shared
+        # `signal_input`) avoids duplicating the net-edge/expected-value math.
+        probabilistic_decision = self._probabilistic_gate.evaluate(signal_input)
         forced_reasons = (*forced_reasons, *source_reasons)
         reasons = [*forced_reasons, *decision.reasons]
         if not station_matches:
@@ -1586,14 +1700,24 @@ class PaperTradingEngine:
             else self._settings.paper_forecast_min_local_hour_minimum
         )
         forecast_window_open = local_hour >= minimum_local_hour
-        forecast_confirmation = bool(
+        forecast_quality_ok = bool(
             candidate.forecast is not None
             and forecast_probability_yes is not None
             and forecast_window_open
             and candidate.forecast.member_count >= self._settings.paper_forecast_min_members
             and candidate.forecast.model_count >= self._settings.paper_forecast_min_models
             and forecast_age <= self._settings.paper_forecast_max_age_seconds
-            and probability >= self._settings.paper_forecast_min_probability
+        )
+        # Near-total confidence, for every lane except the probabilistic one.
+        forecast_confirmation = bool(
+            forecast_quality_ok and probability >= self._settings.paper_forecast_min_probability
+        )
+        # A real but lower bar (moderate default: 80%), for the probabilistic
+        # lane only -- the whole point of that lane is to act before the
+        # market has priced in what forecast_confirmation would require.
+        probabilistic_forecast_confirmation = bool(
+            forecast_quality_ok
+            and probability >= self._settings.paper_probabilistic_entry_min_probability
         )
         if candidate.forecast is not None and candidate.forecast.bias_capped:
             reasons.append("ensemble_bias_capped")
@@ -1606,10 +1730,13 @@ class PaperTradingEngine:
         # the model, not just discounting it) -- without reopening the full
         # forecast-only lane closed on 2026-08-31. Sized separately and far
         # smaller in _entry_order (paper_probabilistic_entry_max_order_notional)
-        # precisely because it is not a physical fact yet. Off by default.
+        # precisely because it is not a physical fact yet. Confirmation uses
+        # the lane's own, lower probability bar (`probabilistic_forecast_
+        # confirmation`) -- the strict 99.5% bar would defeat the point, since
+        # by then the market has usually already repriced.
         probabilistic_entry_ready = bool(
             self._settings.paper_probabilistic_entry_enabled
-            and forecast_confirmation
+            and probabilistic_forecast_confirmation
             and candidate.forecast is not None
             and not candidate.forecast.bias_capped
             and not monotonic_confirmation
@@ -1630,9 +1757,8 @@ class PaperTradingEngine:
             not value_entry
             or monotonic_confirmation
             or (
-                forecast_confirmation
-                and probability >= self._settings.paper_forecast_min_probability
-                and decision.expected_value > 0
+                probabilistic_forecast_confirmation
+                and probabilistic_decision.expected_value > 0
             )
         )
         if not value_confirmation_satisfied:
@@ -1674,6 +1800,19 @@ class PaperTradingEngine:
         round_trip_net = (
             self._settings.paper_exit_final
             - self._exit_fee_per_share(self._settings.paper_exit_final)
+            - reference_price
+            - self._taker_fee_per_share(reference_price)
+        )
+        # A sealed-maker quote is priced (via `_sealed_maker_ceiling`) against
+        # true settlement, not a forced 0.99 flip -- `reprice_and_exit` holds
+        # it to real settlement at 1.00 unless a 0.99 buyer shows up first.
+        # Judging it here by the flip-based round_trip_net would reject a
+        # price the ceiling itself just approved, the instant that price rose
+        # above 0.99 (settlement has no taker fee: `_exit_fee_per_share(1)`
+        # is 0 by construction).
+        round_trip_net_vs_settlement = (
+            Decimal(1)
+            - self._exit_fee_per_share(Decimal(1))
             - reference_price
             - self._taker_fee_per_share(reference_price)
         )
@@ -1738,7 +1877,9 @@ class PaperTradingEngine:
         if strict_price_entry and probability < self._settings.paper_strict_price_min_probability:
             reasons.append("strict_price_requires_probability_0.999")
             strict_price_criteria = False
-        if strict_price_entry and round_trip_net <= 0:
+        if strict_price_entry and (
+            round_trip_net_vs_settlement if sealed_maker_quote else round_trip_net
+        ) <= 0:
             reasons.append("entry_has_no_net_round_trip_profit")
             strict_price_criteria = False
         # A strict 0.99 exit is only useful for live-like short holds when the
@@ -2025,7 +2166,10 @@ class PaperTradingEngine:
                 )
             ),
             allowed=(
-                decision.allowed
+                (
+                    decision.allowed
+                    or (probabilistic_entry_ready and probabilistic_decision.allowed)
+                )
                 and not forced_reasons
                 and reference_price >= style_floor
                 and station_matches
@@ -2205,7 +2349,11 @@ class PaperTradingEngine:
         limit = self._maker_limit(
             candidate.book,
             candidate.tick_size,
-            self._maker_ceiling(signal.sealed_maker_entry),
+            self._maker_ceiling(
+                signal.sealed_maker_entry,
+                signal.model_probability,
+                self._min_edge_for(signal.model_probability),
+            ),
         )
         if limit is None or limit <= 0 or (ask is not None and limit >= ask):
             return None
@@ -2701,12 +2849,25 @@ class PaperTradingEngine:
         return True
 
     def _arm_exit_orders(self, books: dict[str, LocalOrderBook], now: datetime) -> None:
-        """Post a paper GTC SELL for 100% of every filled position at 0.99."""
+        """Post a paper GTC SELL for 100% of every filled position at 0.99 --
+        or higher, if the position itself was filled above 0.99.
 
-        target = self._settings.paper_exit_final
+        `_sealed_maker_ceiling` can now price an entry above the flat 0.99
+        (settlement-based economics, 2026-09-05), so a flat 0.99 exit target
+        would flip a position back out for LESS than it cost the moment any
+        bid reached 0.99 -- a guaranteed loss, not a profitable round trip.
+        The London two_source loss (entry 0.99095, exit 0.99, -$0.03) was
+        exactly this: `immediate_bid_ready` took the first 0.99 bid without
+        ever checking it against what the position actually paid.
+        """
+
         for market_id, position in list(self.positions.items()):
             if position.exit_order_submitted_at is not None:
                 continue
+            target = max(
+                self._settings.paper_exit_final,
+                position.average_entry + Decimal("0.001"),
+            )
             book = books.get(position.token_id)
             queue_ahead = (
                 book.ask_depth_at_price(target)
@@ -2727,10 +2888,12 @@ class PaperTradingEngine:
         now: datetime,
         trades: list[MarketTrade],
     ) -> int:
-        """Fill the full resting 0.99 exit only after auditable BUY flow."""
+        """Fill the full resting exit only after auditable BUY flow, at
+        whatever price that exit was actually armed at (see `_arm_exit_orders`
+        -- no longer always the flat 0.99, once an entry itself filled above
+        it)."""
 
         closed = 0
-        target = self._settings.paper_exit_final
         for market_id, position in list(self.positions.items()):
             submitted_at = position.exit_order_submitted_at
             if submitted_at is None:
@@ -2739,6 +2902,7 @@ class PaperTradingEngine:
                 now - position.opened_at
             ).total_seconds() < self._settings.paper_exit_confirmation_seconds:
                 continue
+            target = position.exit_order_price
             queue = position.exit_queue_ahead_shares
             executable = Decimal(0)
             for trade in trades:
@@ -2757,10 +2921,10 @@ class PaperTradingEngine:
                 # A cancellation ahead of our resting paper order shortens the
                 # real FIFO queue even when no trade event is emitted. Never
                 # increase the queue here: newly displayed asks arrived behind
-                # an already-posted 0.99 order.
+                # an already-posted exit order.
                 queue = min(
                     queue,
-                    book.ask_depth_at_price(position.exit_order_price),
+                    book.ask_depth_at_price(target),
                 )
             if executable >= position.shares:
                 self._close(
@@ -2960,10 +3124,34 @@ class PaperTradingEngine:
                 )
                 closed += 1
                 continue
-            # A position that did not enter on a seal is a forecast bet: bound
-            # a miss as a drawdown from the fill rather than waiting for the
-            # monotonic entry's deep absolute floor. Never rises above a
-            # winning position's mark, so it only ever cuts a real loss.
+            # A forecast (non-sealed) position is exited on the thermometer,
+            # not on the tape: if the station reading has actually made the
+            # outcome impossible, the bet is dead and there is nothing to wait
+            # for. Beijing 2026-09-06 is why -- a 12-point price drawdown cut
+            # it at -15.85% while the observed maximum was 31C against a 32C
+            # strike, so the position was still live (the market itself still
+            # rated it ~75%) and only the price had moved.
+            if (
+                not entered_on_seal
+                and candidate is not None
+                and self._position_data_contradicts_outcome(candidate)
+                and fresh_post_entry_book
+                and best_bid is not None
+                and confirmation_elapsed
+            ):
+                self._close(
+                    market_id,
+                    updated,
+                    updated.shares,
+                    best_bid,
+                    now,
+                    "forecast_invalidated_exit",
+                )
+                closed += 1
+                continue
+            # The price-based drawdown stop for forecast entries is opt-in now
+            # (`paper_probabilistic_entry_max_drawdown`, default 0 = off); the
+            # deep absolute floor below still backstops a genuine collapse.
             effective_stop_loss_price = self._settings.paper_stop_loss_price
             drawdown = self._settings.paper_probabilistic_entry_max_drawdown
             if not entered_on_seal and drawdown > 0:
@@ -3173,7 +3361,17 @@ class PaperTradingEngine:
         )
 
     def _reserved_for_orders(self) -> Decimal:
-        return sum(
+        # Only the handful of OPEN/PARTIAL orders contribute, but finding them
+        # means walking every order ever created. `_available_to_deploy` calls
+        # this once per candidate inside `_signal`, so the result is memoised
+        # against the order book's own mutation counter -- any write to
+        # `self.orders` bumps that counter and invalidates this by
+        # construction (see _VersionedOrders).
+        version = self.orders.version
+        cached = self._reserved_for_orders_cache
+        if cached is not None and cached[0] == version:
+            return cached[1]
+        reserved = sum(
             (
                 self._reserved_cost(order)
                 for order in self.orders.values()
@@ -3181,6 +3379,8 @@ class PaperTradingEngine:
             ),
             Decimal(0),
         )
+        self._reserved_for_orders_cache = (version, reserved)
+        return reserved
 
     def _daily_entry_count(self, now: datetime) -> int:
         timezone = ZoneInfo(self._settings.paper_trading_timezone)
@@ -3233,9 +3433,17 @@ class PaperTradingEngine:
         )
 
     def _entered_markets_today(self, now: datetime) -> set[str]:
+        # One `astimezone()` per order over the whole book: the profiler put
+        # this among the top costs on a saturated core purely because the book
+        # never shrinks. Memoised on the same order-book version counter as
+        # `_reserved_for_orders`, plus the operator date it is asking about.
         timezone = ZoneInfo(self._settings.paper_trading_timezone)
         target_date = now.astimezone(timezone).date()
-        return {
+        key = (self.orders.version, target_date)
+        cached = self._entered_markets_today_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        entered = {
             order.market_id
             for order in self.orders.values()
             if order.purpose == "ENTRY"
@@ -3245,6 +3453,8 @@ class PaperTradingEngine:
                 or order.remaining_shares < order.original_shares
             )
         }
+        self._entered_markets_today_cache = (key, entered)
+        return entered
 
     def _deploy_limit(self) -> Decimal:
         # Scale from current locked-in P&L, not the historical peak. A loss
@@ -3301,17 +3511,97 @@ class PaperTradingEngine:
             and spec.rounding_method.value != "unknown"
         )
 
-    def _maker_ceiling(self, sealed: bool) -> Decimal:
+    def _min_edge_for(self, probability: Decimal) -> Decimal:
+        """The `min_edge` `EntrySignalGate` will apply to this candidate.
+
+        Mirrors the `gate = (...)` selection later in `cycle` -- kept as a
+        single source so `_sealed_maker_ceiling` predicts the exact gate a
+        signal will be judged against instead of a second, drifting copy.
+        """
+
+        return (
+            self._settings.paper_high_confidence_min_net_edge
+            if probability >= self._settings.paper_high_confidence_min_probability
+            else self._settings.paper_min_edge
+        )
+
+    @staticmethod
+    def _solve_price_below_cost_target(target: Decimal) -> Decimal:
+        """Highest `p` with `p + 0.05*p*(1-p) <= target` (the taker-fee curve).
+
+        Solves the quadratic `0.05*p**2 - 1.05*p + target == 0` for its
+        smaller root.
+        """
+
+        a = Decimal("0.05")
+        b = Decimal("1.05")
+        discriminant = b * b - 4 * a * target
+        if discriminant <= 0:
+            return Decimal("0")
+        price = (b - discriminant.sqrt()) / (2 * a)
+        return min(max(price, Decimal("0")), Decimal("0.999"))
+
+    def _sealed_maker_ceiling(self, probability: Decimal, min_edge: Decimal) -> Decimal:
+        """Highest sealed maker bid that still clears on both applicable gates.
+
+        Computed live instead of the old flat 0.985 -- the point of making it
+        dynamic is to let a bid climb past that constant and still win a
+        queue whose resting best bid sits anywhere below true breakeven. Two
+        independent constraints both have to hold, so the ceiling is the
+        tighter of:
+        (1) the round-trip against TRUE SETTLEMENT (not the 0.99 flip) stays
+            above `paper_sealed_maker_min_net_edge` after the entry leg's
+            taker fee. `reprice_and_exit`'s `immediate_bid_ready` already
+            takes a 0.99 buyer opportunistically but otherwise holds a sealed
+            position to real settlement at 1.00 (see `entered_on_seal`) --
+            so 0.99 was never the actual floor this lane's economics should
+            have been measured against, only a conservative stand-in for it.
+            Settlement carries no CLOB taker fee (`_exit_fee_per_share(1)`
+            evaluates to 0 by construction: `0.05*p*(1-p)` at p=1).
+        (2) the model-probability net-edge gate this signal will actually be
+            judged on (`EntrySignalGate`, `high_confidence` or plain
+            depending on `probability`) still clears its own `min_edge`,
+            after the same fixed adverse-selection/data-uncertainty
+            penalties charged in `signal_input` below.
+        Both reduce to the same `price + taker_fee(price) <= target` shape,
+        so whichever `target` is smaller binds. Measured 2026-09-05: (2)
+        dominates in practice regardless of how (1) is computed, because its
+        fixed ~0.013 margin+cost haircut caps the ceiling near 0.986 even at
+        probability=1 -- so this fix is a real correction (the round-trip
+        floor is no longer artificially tighter than it should be) but not,
+        by itself, what would let a bid compete with a resting 0.995-0.999.
+        """
+
+        settlement_value = Decimal(1)
+        round_trip_target = (
+            settlement_value
+            - self._exit_fee_per_share(settlement_value)
+            - self._settings.paper_sealed_maker_min_net_edge
+        )
+        signal_gate_target = (
+            probability
+            - min_edge
+            - self._SIGNAL_ADVERSE_SELECTION_PENALTY
+            - self._SIGNAL_DATA_UNCERTAINTY_PENALTY
+        )
+        # A solved price that lands exactly on a gate's own boundary can come
+        # back on the wrong side of it once the gate re-derives net_edge from
+        # scratch (Decimal.sqrt() rounding vs. the gate's own arithmetic) --
+        # so leave one tick of real headroom rather than a knife's edge.
+        target = min(round_trip_target, signal_gate_target) - Decimal("0.0001")
+        return self._solve_price_below_cost_target(target)
+
+    def _maker_ceiling(self, sealed: bool, probability: Decimal, min_edge: Decimal) -> Decimal:
         """How high a resting bid may go.
 
-        A sealed outcome is a physical fact, so what should cap the bid is the
-        round-trip economics against the 0.99 exit -- already enforced by
-        `paper_max_entry_price` -- not a constant that sat one tick below where
-        the opportunities are.
+        A sealed outcome is a physical fact, so what should cap the bid is
+        the round-trip economics against the 0.99 exit and the entry gate's
+        own net-edge requirement, computed live by `_sealed_maker_ceiling` --
+        not a constant that sat one tick below where the opportunities are.
         """
 
         if sealed and self._settings.paper_sealed_maker_entry_enabled:
-            return self._settings.paper_max_entry_price
+            return self._sealed_maker_ceiling(probability, min_edge)
         return self._settings.paper_reference_target_entry
 
     @staticmethod
@@ -3326,6 +3616,18 @@ class PaperTradingEngine:
         every other caller keeps the old value.
         """
 
+        # `ceiling` now comes from `_sealed_maker_ceiling`, which solves a
+        # quadratic and so returns full Decimal precision (0.990951677...).
+        # When it binds, that lands the limit between real tick levels: the
+        # book has no such price, so `book.bids.get(limit)` in _entry_order
+        # reads 0 queue-ahead and the fill model believes it is alone at the
+        # front of a level that does not exist -- and a real CLOB would reject
+        # the price outright. Snap down to the tick before comparing.
+        ceiling = (
+            (ceiling / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
+            if tick_size > 0
+            else ceiling
+        )
         bid, ask = book.best_bid, book.best_ask
         if bid is None:
             return (

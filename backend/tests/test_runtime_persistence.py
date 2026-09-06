@@ -53,6 +53,7 @@ async def test_persistence_worker_merges_queued_batches_and_keeps_latest_state()
     runtime._paper_last_persisted_at = None
     runtime._paper_last_persistence_ms = None
     runtime._paper_last_persisted_signals = 0
+    runtime._persisted_audit_fingerprints = {}
     runtime._paper_persistence_queue.put_nowait(
         _PaperPersistenceBatch(
             state={"cash": "300"},
@@ -60,6 +61,7 @@ async def test_persistence_worker_merges_queued_batches_and_keeps_latest_state()
             orders=(),
             positions=(),
             fills=(),
+            mirror_state_to_db=True,
         )
     )
     runtime._paper_persistence_queue.put_nowait(
@@ -72,6 +74,7 @@ async def test_persistence_worker_merges_queued_batches_and_keeps_latest_state()
             orders=({"id": "order-1", "payload": {"status": "FILLED"}},),
             positions=(),
             fills=(),
+            mirror_state_to_db=True,
         )
     )
 
@@ -116,6 +119,7 @@ async def test_persistence_worker_drains_a_backlog_larger_than_the_old_cap() -> 
     runtime._paper_last_persisted_at = None
     runtime._paper_last_persistence_ms = None
     runtime._paper_last_persisted_signals = 0
+    runtime._persisted_audit_fingerprints = {}
     for index in range(backlog):
         runtime._paper_persistence_queue.put_nowait(
             _PaperPersistenceBatch(
@@ -124,6 +128,7 @@ async def test_persistence_worker_drains_a_backlog_larger_than_the_old_cap() -> 
                 orders=(),
                 positions=(),
                 fills=(),
+                mirror_state_to_db=True,
             )
         )
 
@@ -197,6 +202,114 @@ def test_actionable_signal_gets_bounded_timeline_record() -> None:
         "paper-latest-no-token",
         "paper-event-signal-at-20-31-19",
     }
+
+
+def test_local_checkpoint_is_never_skipped_by_the_database_throttle() -> None:
+    """`state` must stay populated on every portfolio change.
+
+    `_enqueue_persistence` writes the LOCAL checkpoint -- the primary
+    crash-recovery source -- only when `batch.state is not None`. Throttling
+    `state` itself to slow the 2.78MB database mirror therefore also stopped
+    the local file from tracking fills, which would silently lose up to
+    `paper_state_db_backup_seconds` of trading state on any restart. Only
+    `mirror_state_to_db` may be throttled.
+    """
+
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(
+        execution_mode="paper", paper_state_db_backup_seconds=60
+    )
+    runtime._persisted_audit_fingerprints = {}
+    runtime._paper_state_db_backup_at = datetime.now(UTC)  # mirror NOT due
+    runtime._paper = PaperTradingEngine(Settings(execution_mode="paper"))
+
+    class _ForecastStub:
+        def usage_snapshot(self) -> dict[str, object]:
+            return {}
+
+    runtime._forecast = _ForecastStub()
+
+    batch = runtime._paper_persistence_batch((), include_state=True)
+
+    assert batch is not None
+    assert batch.state is not None, "local checkpoint would be skipped"
+    assert batch.mirror_state_to_db is False, "database mirror should be throttled"
+
+
+def test_unchanged_audit_rows_are_not_rewritten_on_every_batch() -> None:
+    """A terminal order must not be re-sent once the database already has it.
+
+    Re-sending refreshes `recorded_at` to now(), which made
+    `prune_paper_history`'s `recorded_at < before` match nothing -- measured on
+    the live database 2026-09-06: 8,330 order rows sharing ONE distinct
+    timestamp, 95MB, growing regardless of the configured retention window.
+    """
+
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._persisted_audit_fingerprints = {}
+    expired = [{"id": "order-1", "payload": {"status": "EXPIRED"}}]
+
+    first = runtime._changed_audit_records("orders", list(expired))
+    assert first == expired, "an unseen order must be written"
+
+    runtime._remember_persisted_audit_records(
+        _PaperPersistenceBatch(
+            state=None, signals=(), orders=tuple(first), positions=(), fills=()
+        )
+    )
+
+    assert runtime._changed_audit_records("orders", list(expired)) == []
+
+    # The same id with a changed payload is a real update and must go through.
+    filled = [{"id": "order-1", "payload": {"status": "FILLED"}}]
+    assert runtime._changed_audit_records("orders", list(filled)) == filled
+
+
+def test_state_blob_is_mirrored_to_the_database_on_a_slow_cadence() -> None:
+    """The 2.78MB aggregate blob is a *backup* of the local checkpoint file.
+
+    `_restore_paper` reads the local file first and only falls back to this
+    row, yet it used to be rewritten on every batch -- the single reason a
+    persistence round trip took 1-6s and the queue overflowed into dropped
+    batches.
+    """
+
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._settings = Settings(
+        execution_mode="paper", paper_state_db_backup_seconds=60
+    )
+    runtime._paper_state_db_backup_at = None
+    runtime._persisted_audit_fingerprints = {}
+
+    assert runtime._state_db_backup_due() is True
+
+    runtime._remember_persisted_audit_records(
+        _PaperPersistenceBatch(
+            state={"cash": "300"},
+            signals=(),
+            orders=(),
+            positions=(),
+            fills=(),
+            mirror_state_to_db=True,
+        )
+    )
+
+    assert runtime._state_db_backup_due() is False
+
+    runtime._paper_state_db_backup_at = datetime.now(UTC) - timedelta(seconds=61)
+    assert runtime._state_db_backup_due() is True
+
+
+def test_failed_save_leaves_audit_rows_queued_for_the_next_attempt() -> None:
+    """Fingerprints are only recorded after a save actually succeeds."""
+
+    runtime = object.__new__(DiscoveryRuntime)
+    runtime._persisted_audit_fingerprints = {}
+    records = [{"id": "order-1", "payload": {"status": "OPEN"}}]
+
+    assert runtime._changed_audit_records("orders", list(records)) == records
+    # No _remember_persisted_audit_records call: the write failed.
+    assert runtime._changed_audit_records("orders", list(records)) == records
 
 
 def test_actionable_signal_event_is_disabled_by_default() -> None:

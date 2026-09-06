@@ -23,12 +23,14 @@ El wallet de referencia:
 
 se utiliza exclusivamente para estudiar patrones generales de precios, horarios y duración. Sus operaciones **nunca** son una señal de entrada y no existe copytrading.
 
-### Estado operativo (2026-08-31)
+### Estado operativo (2026-09-06)
 
 - Las métricas paper se reiniciaron a cero el 2026-08-31 ~21:56 UTC con todos los arreglos de pérdida activos. El estado previo está archivado en `/var/lib/weather-trader/reset-archive-20260831T215548Z/` del VPS.
-- `paper_require_monotonic_confirmation=true`: el carril de entrada por ensemble/pronóstico está **cerrado**; toda entrada exige extremo diario irreversible.
+- Resultados de la corrida limpia: **18 cerradas, 16 ganadas**. Las dos pérdidas fueron causadas por defectos propios, ya corregidos (Londres −$0.03 por una venta armada bajo coste; Beijing −$0.79 por la banda de drawdown de 12 puntos). Ninguna pérdida por clima hasta la fecha.
+- `paper_require_monotonic_confirmation=true` para los carriles clásicos: toda entrada exige extremo diario irreversible. El carril **probabilístico** (`paper_probabilistic_entry_*`, umbrales propios 0.80 / 0.05) es la excepción deliberada y está activo desde 2026-09-04.
 - Gates de corroboración simétricos (20 s cada uno) para lecturas de fuente única.
-- Stop-loss a 50¢ tras 45 s, con bypass si la estación sigue confirmando monotónicamente la entrada.
+- Stop-loss por precio a 50¢ tras 45 s, con bypass si la estación sigue confirmando monotónicamente la entrada.
+- **Salida por clima para posiciones de pronóstico (2026-09-06):** `forecast_invalidated_exit` cierra en cuanto la lectura de la estación hace imposible el resultado. La banda de drawdown por precio (`paper_probabilistic_entry_max_drawdown`) quedó en **0/apagada**; el único respaldo por precio es el piso profundo de 50¢.
 - Filtro `hourly_data_only` para mercados que resuelven con la tabla horaria oficial (no lecturas de 5 minutos).
 
 ## 2. Vista general de arquitectura
@@ -179,6 +181,9 @@ Definición en `frontend/package.json`.
 - API enlazada a `127.0.0.1:8080` (acceso vía túnel SSH)
 - Despliegue: `backend/deploy/deploy-shadow-live.ps1`
 - Config producción: `backend/deploy/weather-trader-checkpoint.conf`
+- Diagnóstico en vivo (cómo la IA inspecciona el bot corriendo: túnel + `/healthz`, logs por
+  SSH, órdenes reales en `paper-state.json`, libro público de Polymarket): ver
+  `backend/docs/operations.md` → "Diagnóstico remoto"
 
 ## 5. Estructura principal del backend
 

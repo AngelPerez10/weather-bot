@@ -129,6 +129,33 @@ def test_reference_city_timezones_are_supported() -> None:
         assert spec.trade_allowed is True
 
 
+def test_london_timezone_is_supported() -> None:
+    """London had a live 66-market tier (same size as Paris/Madrid) sitting
+    entirely NO_TRADE'd on `timezone_ambiguous` -- `london` was simply
+    missing from CITY_TIMEZONES, not a real rules ambiguity: station_id
+    (EGLC) already resolved cleanly, only the timezone lookup failed.
+    """
+
+    spec = ResolutionRulesParser().parse(
+        market_id="london",
+        question="Will the lowest temperature in London be 12°C or below on September 4?",
+        rules=(
+            "This market will resolve to the temperature range that contains the "
+            "lowest temperature recorded by NOAA at the London City Airport "
+            "Station in degrees Celsius on 4 Sep '26, available here: "
+            "https://www.weather.gov/wrh/timeseries?site=eglc. The source "
+            "reports whole degrees Celsius."
+        ),
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=eglc",
+        primary_source_accessible=True,
+    )
+
+    assert spec.station_id == "EGLC"
+    assert spec.timezone == "Europe/London"
+    assert spec.ambiguities == ()
+    assert spec.trade_allowed is True
+
+
 def test_hourly_data_clause_is_detected_and_absent_by_default() -> None:
     parser = ResolutionRulesParser({"www.weather.gov"})
     hourly_rules = (

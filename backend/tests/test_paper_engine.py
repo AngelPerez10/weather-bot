@@ -355,6 +355,55 @@ def test_websocket_market_update_enters_and_exits_without_rest_cycle() -> None:
     assert engine.closed_trades[0].pnl > Decimal("3.00")
 
 
+def test_exit_target_never_sells_below_what_a_position_paid() -> None:
+    """2026-09-05 London loss: entry 0.99095, exit 0.99, -$0.03.
+
+    `_arm_exit_orders` used to arm every position's exit at the flat
+    `paper_exit_final` (0.99) regardless of what it actually paid -- fine
+    while every entry was priced below 0.99, but `_sealed_maker_ceiling` can
+    now price an entry above it (settlement-based economics, same day). The
+    first 0.99 bid then flipped the position out for LESS than its own cost.
+    The armed target must never sit below what the position paid.
+    """
+
+    opened_at = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    call_time = opened_at + timedelta(seconds=5)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_exit_confirmation_seconds=0)
+    )
+    position = PaperPosition(
+        position_id="p1",
+        market_id="market-1",
+        token_id="no",
+        title="Will the highest temperature in London be 22C on September 5?",
+        city="London",
+        target_date=date(2026, 9, 5),
+        outcome="No",
+        opened_at=opened_at,
+        shares=Decimal(10),
+        average_entry=Decimal("0.99095"),
+        cost_basis=Decimal("9.9095"),
+        mark_price=Decimal("0.99095"),
+        unrealized_pnl=Decimal(0),
+    )
+    engine.positions[position.market_id] = position
+    book = _one_sided_candidate(call_time, "0.99").book
+
+    engine._arm_exit_orders({"no": book}, call_time)
+
+    armed = engine.positions["market-1"]
+    assert armed.exit_order_price > Decimal("0.99")
+    assert armed.exit_order_price > position.average_entry
+
+    # The exact scenario that caused the real loss: a bid arrives at the OLD
+    # flat target (0.99), which is below what the position paid. It must not
+    # be enough to close the position.
+    closed = engine._mark_and_exit({"no": book}, call_time)
+    assert closed == 0
+    assert "market-1" in engine.positions
+    assert not engine.closed_trades
+
+
 def test_entry_immediately_arms_full_gtc_exit_and_real_buy_fills_it() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     candidate = _candidate(
@@ -1220,6 +1269,55 @@ def test_contractual_source_disagreement_blocks_false_monotonic_certainty() -> N
     assert engine.signals[-1].recent_buy_flow_shares == 0
 
 
+def test_primary_plus_one_secondary_agreeing_gets_the_corroboration_probability() -> None:
+    """Contractual source + one fast secondary independently agreeing is
+    stronger evidence than either alone -- including a bare primary-only
+    call, which otherwise carries the same flat 0.999 as everything else.
+    Sizing/pacing still follow the `single_source` tier's own rules (only
+    one fast secondary is present); it is specifically the *probability*
+    that reflects the extra, independent contractual confirmation.
+    """
+
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
+    secondary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now - timedelta(seconds=600),
+        latest_received_at=now,
+        latest_source="noaa_aviation_weather",
+    )
+    candidate = replace(
+        candidate,
+        extrema=secondary,
+        secondary_extrema=(secondary,),
+        # Same crossing as the secondary -- the contractual source agrees
+        # independently, unlike the disagreement fixture above.
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(25)),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_primary_source_confirmation=True,
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_flash_entry=True,
+            paper_require_rapid_exit_book=True,
+            paper_first_mover_secondary_enabled=True,
+            paper_first_mover_single_source_enabled=True,
+            paper_first_mover_single_source_max_order_notional=Decimal(5),
+            paper_first_mover_single_source_confirmation_seconds=0,
+            paper_quarantined_station_ids="",
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.first_mover_tier == "single_source"
+    assert signal.model_probability == Decimal("0.9995")
+
+
 def test_fresh_single_secondary_source_uses_bounded_first_mover_lane() -> None:
     now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
     candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
@@ -1262,6 +1360,54 @@ def test_fresh_single_secondary_source_uses_bounded_first_mover_lane() -> None:
     assert signal.model_probability == Decimal("0.997")
     assert engine.account(now).open_positions == 1
     assert engine.account(now).deployed <= Decimal(5)
+
+
+def test_first_mover_default_observation_lag_tolerates_realistic_reporting_cadence() -> None:
+    """The default used to be 90s -- tight enough that the tier fired zero
+    times in the bot's entire history, because most stations are hourly
+    METAR whose real observed-at-to-received-at lag runs 500-1900s even on
+    the fast feeds. This is the same scenario as
+    `test_fresh_single_secondary_source_uses_bounded_first_mover_lane`, but
+    without passing `paper_first_mover_max_observation_lag_seconds` at all --
+    proving the raised default (1800s) is what actually matters in
+    production, not just a test-only override.
+    """
+
+    now = datetime(2026, 8, 20, 17, 10, 40, tzinfo=UTC)
+    candidate = _candidate(now, ".91", ".92", bid_size="100", ask_size="100")
+    secondary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now - timedelta(seconds=600),
+        latest_received_at=now,
+        latest_source="noaa_aviation_weather",
+    )
+    candidate = replace(
+        candidate,
+        extrema=secondary,
+        secondary_extrema=(secondary,),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_primary_source_confirmation=True,
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_flash_entry=True,
+            paper_require_rapid_exit_book=True,
+            paper_first_mover_secondary_enabled=True,
+            paper_first_mover_single_source_enabled=True,
+            paper_first_mover_single_source_max_order_notional=Decimal(5),
+            paper_first_mover_single_source_confirmation_seconds=0,
+            paper_quarantined_station_ids="",
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.first_mover_tier == "single_source"
 
 
 def test_lone_single_source_reading_waits_for_corroboration_before_firing() -> None:
@@ -1518,7 +1664,10 @@ def test_two_secondary_sources_restore_normal_first_mover_sizing() -> None:
         "noaa_aviation_weather",
         "twc_currents_on_demand",
     )
-    assert signal.model_probability == Decimal("0.999")
+    # Two independent sources agreeing is stronger evidence than either one
+    # alone, including a bare primary-only call -- gets the higher
+    # multi-source-corroboration probability, not the older flat 0.999.
+    assert signal.model_probability == Decimal("0.9995")
     assert engine.account(now).open_positions == 1
     assert Decimal(5) < engine.account(now).deployed <= Decimal(20)
 
@@ -2656,6 +2805,85 @@ def test_probabilistic_entry_lane_enters_capped_when_enabled() -> None:
     assert engine.signals[-1].probabilistic_entry is True
 
 
+def test_probabilistic_entry_lane_fires_at_moderate_confidence_not_near_certainty() -> None:
+    """2026-09-04: every other lane requires ~99%+ before it acts, which means
+    every fill only ever happens once the market already agrees -- diagnosed
+    the same day as a resting bid pinned at its own price ceiling for 10+
+    hours with zero fills, competing against patient capital in an
+    already-decided book. This lane exists to act earlier, on the forecast's
+    own speed advantage, before the market has repriced. At the moderate
+    default (80% probability floor, 5% minimum edge) a genuinely uncertain
+    82%-confidence forecast at a 70c ask -- which the strict 99.5% lanes
+    would refuse outright -- must be authorized.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".67", ".70", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 150 + (Decimal(26),) * 32,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_require_rapid_exit_book=True,
+            paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_entry_max_order_notional=Decimal(10),
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    # The moderate confidence band this lane exists for -- nowhere near the
+    # 99.5% every other lane requires.
+    assert Decimal("0.80") <= signal.model_probability < Decimal("0.90")
+    assert signal.probabilistic_entry is True
+    assert signal.allowed is True
+
+    # The same candidate, with the general/strict gates' 99%+ style floor,
+    # must stay refused -- proving this is the probabilistic lane's own,
+    # deliberately lower bar doing the work, not an accidental loosening of
+    # the shared gates every other lane still relies on.
+    strict_engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_require_rapid_exit_book=True,
+            paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_entry_max_order_notional=Decimal(10),
+            paper_probabilistic_entry_min_probability=Decimal("0.90"),
+        )
+    )
+    strict_engine.cycle([candidate], now)
+    assert strict_engine.signals[-1].allowed is False
+
+
 def test_probabilistic_entry_lane_fires_despite_the_mandatory_monotonic_gate() -> None:
     """The 2026-09-01 case: paper_require_monotonic_confirmation defaults to
     True (closing the general forecast-only lane), but the reference trader
@@ -2747,6 +2975,117 @@ def _wide_book_probabilistic_candidate(now, bid=".955", ask=".965"):
             bias_celsius=Decimal("0.2"),
         ),
     )
+
+
+def _forecast_yes_candidate(
+    now: datetime, bid: str, ask: str, *, observed_maximum: int = 20
+) -> PaperCandidate:
+    """A forecast (unsealed) position on the "Yes" side of "23C or below".
+
+    Nothing about the reading seals it -- the day's maximum can still climb
+    past 23C -- so it can only enter through the probabilistic lane, which is
+    exactly the population the weather-driven exit governs.
+    """
+
+    candidate = _candidate(now, bid, ask, bid_size="20", ask_size="20")
+    book = LocalOrderBook("yes")
+    book.apply(
+        {
+            "event_type": "book",
+            "asset_id": "yes",
+            "bids": [{"price": bid, "size": "20"}],
+            "asks": [{"price": ask, "size": "20"}],
+            "hash": f"yes-{bid}-{ask}",
+            "timestamp": int(now.timestamp() * 1000),
+        }
+    )
+    extrema = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(observed_maximum),
+        latest_received_at=now,
+    )
+    return replace(
+        candidate,
+        outcome="Yes",
+        token_id="yes",
+        book=book,
+        extrema=extrema,
+        primary_extrema=extrema,
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(20),) * 182,
+            member_minima_celsius=(Decimal(12),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+
+
+def _forecast_exit_settings() -> Settings:
+    return Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_max_order_notional=Decimal(10),
+        paper_exit_confirmation_seconds=3,
+        paper_stop_loss_enabled=True,
+        paper_stop_loss_price=Decimal("0.50"),
+        paper_stop_loss_confirmation_seconds=10,
+    )
+
+
+def test_a_forecast_position_is_not_cut_by_price_while_the_weather_still_allows_it() -> None:
+    """Beijing 2026-09-06: the 12-point drawdown stop cut a winning bet.
+
+    Entry 0.904, exit 0.77 at -15.85%, while the observed maximum was 31C
+    against a 32C strike -- the outcome was still perfectly reachable and the
+    book itself still priced it around 0.745. `paper_probabilistic_entry_max_
+    drawdown` now defaults to 0 so ordinary price swings no longer realise a
+    loss on a live thesis; only the deep absolute floor remains.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(_forecast_exit_settings())
+
+    engine.cycle([_forecast_yes_candidate(now, ".955", ".965")], now)
+    assert engine.account(now).open_positions == 1
+    assert engine.signals[-1].probabilistic_entry is True
+
+    # A 19-point slide -- far past the retired 12-point band -- with the
+    # station reading unchanged and the outcome still reachable.
+    for offset in (4, 20, 60):
+        later = now + timedelta(seconds=offset)
+        engine.cycle([_forecast_yes_candidate(later, ".77", ".78")], later)
+
+    assert engine.account(now).open_positions == 1
+    assert not engine.closed_trades
+
+
+def test_a_forecast_position_is_closed_once_the_reading_kills_the_outcome() -> None:
+    """The replacement for the price stop: exit on the thermometer.
+
+    Once the station has recorded a maximum above the strike, "23C or below"
+    can never come back, so there is nothing left to hold for.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(_forecast_exit_settings())
+
+    engine.cycle([_forecast_yes_candidate(now, ".955", ".965")], now)
+    assert engine.account(now).open_positions == 1
+
+    # 25C recorded: the question is now unreachable, whatever the book says.
+    later = now + timedelta(seconds=30)
+    engine.cycle(
+        [_forecast_yes_candidate(later, ".90", ".91", observed_maximum=25)], later
+    )
+
+    assert engine.account(later).open_positions == 0
+    assert engine.closed_trades[-1].reason == "forecast_invalidated_exit"
+    assert engine.closed_trades[-1].exit_price == Decimal("0.90")
 
 
 def test_probabilistic_lane_waives_book_speed_gates_like_the_reference_trader() -> None:
@@ -3691,8 +4030,74 @@ def test_sealed_maker_bid_may_exceed_the_old_hardcoded_096_cap() -> None:
     assert _open_entry_order(engine).limit_price == Decimal("0.98")
 
 
-def test_sealed_maker_bid_still_stops_at_the_max_entry_price() -> None:
-    """The round-trip against the 0.99 exit is what caps the bid, and it does."""
+def test_reserved_capital_is_recomputed_whenever_the_order_book_changes() -> None:
+    """`_reserved_for_orders` is memoised against the order book's version.
+
+    It is reached once per candidate through `_available_to_deploy` inside
+    `_signal`, so it is cached -- but a stale value would let the engine
+    believe capital is free when it is still committed. Any write to
+    `engine.orders` must invalidate it.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+        )
+    )
+    engine.cycle([_one_sided_candidate(now, "0.96")], now)
+    order = _open_entry_order(engine)
+
+    assert engine._reserved_for_orders() > Decimal(0)
+
+    engine.orders[order.order_id] = order.model_copy(update={"status": "EXPIRED"})
+
+    assert engine._reserved_for_orders() == Decimal(0)
+
+
+def test_sealed_maker_ceiling_wins_a_queue_the_old_flat_cap_would_lose() -> None:
+    """2026-09-04: 8 resting bids capped at the flat 0.985 sat BEHIND other
+    bidders already resting just above it, so they never reached the front
+    of the queue and expired `maker_ttl_expired` on repeat. A best bid still
+    inside the real round-trip breakeven should be matchable/beatable rather
+    than refused outright by a flat constant.
+
+    The margin is genuinely thin here -- the entry gate's own net-edge floor
+    (`paper_high_confidence_min_net_edge` + the fixed adverse-selection/
+    data-uncertainty penalties) binds before the round-trip-vs-exit economics
+    do, so the dynamic ceiling only clears the old 0.985 by a few hundredths
+    of a cent at a realistic ~0.999 monotonic probability -- not enough to
+    reach the 0.995-0.999 range other bidders were actually resting at on
+    2026-09-04. That gap is a separate, deliberate risk/margin setting, not a
+    ceiling-formula bug.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+        )
+    )
+
+    engine.cycle([_one_sided_candidate(now, "0.9848")], now)
+
+    order = _open_entry_order(engine)
+    assert order.limit_price > Decimal("0.9848")  # jumps ahead of the resting bid
+    assert order.limit_price > Decimal("0.985")  # past the old flat cap
+
+
+def test_sealed_maker_bid_still_stops_at_the_round_trip_ceiling() -> None:
+    """The round-trip against the 0.99 exit is what caps the bid, and it does.
+
+    The ceiling is computed live (`_sealed_maker_ceiling`), not the flat
+    0.985 `paper_max_entry_price` -- so a resting best bid between 0.985
+    and true breakeven can still be matched/beaten, which is the point of
+    making it dynamic.
+    """
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(
@@ -3705,12 +4110,17 @@ def test_sealed_maker_bid_still_stops_at_the_max_entry_price() -> None:
 
     engine.cycle([_one_sided_candidate(now, "0.99")], now)
 
+    signal = engine.signals[-1]
+    ceiling = engine._sealed_maker_ceiling(
+        signal.model_probability, engine._min_edge_for(signal.model_probability)
+    )
+    assert ceiling > Decimal("0.985")  # dynamic ceiling floats above the old flat cap
     resting = [
         order
         for order in engine.orders.values()
         if order.purpose == "ENTRY" and order.status in {"OPEN", "PARTIAL"}
     ]
-    assert all(order.limit_price <= Decimal("0.985") for order in resting)
+    assert all(order.limit_price <= ceiling for order in resting)
 
 
 def test_sealed_maker_lane_is_bounded_by_its_own_notional_cap() -> None:

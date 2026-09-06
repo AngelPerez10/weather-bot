@@ -191,7 +191,20 @@ class Settings(BaseSettings):
     paper_data_loop_seconds: float = Field(default=1, ge=0.5, le=30)
     paper_signal_audit_heartbeat_seconds: int = Field(default=300, ge=60, le=3600)
     paper_signal_event_retention_hours: int = Field(default=72, ge=24, le=720)
-    paper_audit_retention_hours: int = Field(default=72, ge=24, le=720)
+    # 2026-09-06: 72 -> 24. The pruning itself (`PaperRepository.prune_paper_history`,
+    # runs hourly from runtime.py) was always working correctly -- the DB that
+    # filled its free 1GB Render disk did so because 72h of orders/signals/fills
+    # at today's volume (first-mover firing again, London added, a lower entry
+    # margin generating more attempts) is itself large: `orders` alone was
+    # ~376MB of the ~806MB that filled the disk, and it scales with the
+    # retention window, not with total lifetime. Lowering to the schema floor
+    # (24h) cuts that portion to roughly a third while still keeping a full
+    # day of audit history to diagnose against. The two tables that do NOT
+    # shrink with this knob (`resolution_specs`, `rule_versions` -- one row
+    # per distinct market/rule-version, not time-windowed) will keep growing
+    # slowly as new markets are discovered; revisit if the DB approaches its
+    # cap again with this at the floor.
+    paper_audit_retention_hours: int = Field(default=24, ge=24, le=720)
     # PostgreSQL is an audit sink, not a dependency of the trading hot path.
     # The local aggregate checkpoint keeps the portfolio recoverable while a
     # hosted database is suspended, and the bounded queue prevents an OOM.
@@ -205,6 +218,17 @@ class Settings(BaseSettings):
     # PostgreSQL is an audit sink. Briefly coalescing latest-state updates
     # avoids one network round trip for every order-book micro-update.
     paper_persistence_coalesce_ms: int = Field(default=500, ge=0, le=5000)
+    # How often the aggregate state blob is mirrored into the audit database.
+    # `_restore_paper` reads the LOCAL checkpoint file first and only falls back
+    # to this row when that file is missing, so this is a secondary backup --
+    # yet it was being rewritten on every persistence batch. Measured
+    # 2026-09-06: the blob is 2.78MB (it carries every order, position and
+    # closed trade), which is what made a single persistence round trip take
+    # 1-6s, back the queue up to its 16-batch cap and drop batches outright.
+    # The local checkpoint keeps its own (frequent) cadence; losing up to this
+    # many seconds of freshness only matters in the case where the VPS file is
+    # lost too, where staleness is the least of the problems.
+    paper_state_db_backup_seconds: int = Field(default=60, ge=0, le=3600)
     paper_store_actionable_signal_events: bool = False
     paper_weather_refresh_seconds: int = Field(default=10, ge=3, le=900)
     # Keep a small, dynamically ranked set of stations on a faster official
@@ -486,7 +510,18 @@ class Settings(BaseSettings):
     # breach but do not require BUY flow to have appeared before our entry.
     paper_first_mover_enabled: bool = True
     paper_first_mover_max_arrival_age_seconds: int = Field(default=20, ge=1, le=120)
-    paper_first_mover_max_observation_lag_seconds: int = Field(default=90, ge=10, le=1800)
+    # This is a staleness check ("is the report still describing the current
+    # extreme"), not the race-timing gate -- `max_arrival_age_seconds` above
+    # already enforces that we processed it within 20s of our own ingestion.
+    # 90s assumed near-instant reporting; most of the 49 stations are hourly
+    # METAR, whose real observed-at-to-received-at lag runs 500-1900s even on
+    # the fast feeds (measured live 2026-09-04/05). At 90s the first-mover
+    # tier could essentially never qualify regardless of how fast the rest of
+    # the pipeline reacted -- and indeed it fired zero times in the bot's
+    # entire history. Raised to the schema ceiling, matching what nearly every
+    # test in test_paper_engine.py already had to override to (900) to
+    # exercise this path at all.
+    paper_first_mover_max_observation_lag_seconds: int = Field(default=1800, ge=10, le=1800)
     # "Am I first?" and "is the outcome already sealed?" are different questions.
     # Arrival age answers the first: it decides the first-mover tier and its
     # sizing. Monotonic confirmation answers the second, and a report proving
@@ -562,6 +597,20 @@ class Settings(BaseSettings):
     paper_first_mover_two_source_probability: Decimal = Field(
         default=Decimal("0.999"), ge=0, le=1
     )
+    # A monotonic call backed by genuinely independent agreement -- the
+    # contractual source PLUS a fast secondary confirming it, or two fast
+    # secondaries agreeing without the contractual source yet -- is better
+    # evidence than any single reading alone, including the contractual one
+    # by itself (which still carries this same 0.999 ceiling). This only
+    # widens `_sealed_maker_ceiling`'s signal-gate-margin bound by a few
+    # hundredths of a cent (2026-09-05 measurement: 0.9853 -> 0.9863 at the
+    # default paper_high_confidence_min_net_edge=0.01) -- the fixed net-edge
+    # requirement dominates that math regardless of how close to 1 the
+    # probability gets, so this is a real but small correction, not the fix
+    # for competing with resting bids at 0.995-0.999.
+    paper_multi_source_corroboration_probability: Decimal = Field(
+        default=Decimal("0.9995"), ge=0, le=1
+    )
     # nws_tgftp_metar is the fast lane's own provider (see TgftpObservationProvider
     # in runtime.py) -- measured 5s behind NOAA's own receipt time and ahead of
     # both alternatives on the same reports -- yet it was missing from both
@@ -588,6 +637,25 @@ class Settings(BaseSettings):
     paper_probabilistic_entry_enabled: bool = True
     paper_probabilistic_entry_max_order_notional: Decimal = Field(
         default=Decimal(60), gt=0
+    )
+    # 2026-09-04: every other lane requires ~99%+ modeled probability before
+    # it will act, which means every fill only ever happens once the market
+    # already agrees with us too -- diagnosed the same day as a resting bid
+    # pinned at its price ceiling for 10+ hours with zero fills, competing
+    # against patient capital in an already-decided book. This lane is the
+    # deliberate trade-off: act on the forecast's speed advantage while the
+    # market has *not yet* repriced, at a real (not near-certain) confidence
+    # floor, in exchange for a real (not 1%) minimum edge and a win rate
+    # meaningfully below 100%. "Moderate" default: ~75-85% expected accuracy
+    # in exchange for a much larger edge per trade (formerly ~1%, now capped
+    # only by this floor). Raise both together to trade volume for win rate,
+    # or lower both to trade win rate for volume -- moving only one warps the
+    # lane's own risk/reward instead of just its size.
+    paper_probabilistic_entry_min_probability: Decimal = Field(
+        default=Decimal("0.80"), ge=0, le=1
+    )
+    paper_probabilistic_entry_min_net_edge: Decimal = Field(
+        default=Decimal("0.05"), ge=0, le=1
     )
     # Below this ask, the market is not pricing "a bit uncertain" -- it is
     # pricing outright disagreement with the model's confidence claim. The
@@ -625,15 +693,23 @@ class Settings(BaseSettings):
     paper_probabilistic_entry_max_spread: Decimal = Field(
         default=Decimal("0.05"), ge=0, le=1
     )
-    # A probabilistic position is a forecast bet, not a sealed fact. Rather
-    # than the monotonic entry's deep absolute floor (paper_stop_loss_price),
-    # bound a lane miss as a drawdown from the fill: exit once the best bid is
-    # this far below average entry, so a wrong forecast costs a bounded slice
-    # of the stake at any entry price and a winning position is never dumped.
-    # 0 disables (falls back to the absolute floor). Applied to any position
-    # that did not enter on a seal / first-mover confirmation.
+    # 2026-09-06: DISABLED by default (was 0.12) at the user's explicit
+    # request -- "que dependa del clima no del precio". A forecast position is
+    # now exited when the station reading makes the outcome impossible
+    # (`_position_data_contradicts_outcome`), not when the price wanders.
+    # Beijing 2026-09-06 is the case that settled it: this stop cut the
+    # position at -15.85% (entry 0.904, exit 0.77) while the observed maximum
+    # was 31C against a 32C strike -- the bet was still live and the market
+    # itself still rated it ~75% to win. At entries near 0.90 these markets
+    # routinely swing 10-20 points before the weather decides anything, so a
+    # 12-point band converts ordinary noise into realised losses.
+    # TRADE-OFF, deliberately accepted: a genuinely wrong forecast can now
+    # ride further down than 12 points before `paper_stop_loss_price` (the
+    # deep absolute floor) catches it -- rarer but larger losses instead of
+    # frequent small ones. Bounded by the lane's own notional cap. Set > 0 to
+    # bring the drawdown band back.
     paper_probabilistic_entry_max_drawdown: Decimal = Field(
-        default=Decimal("0.12"), ge=0, lt=1
+        default=Decimal(0), ge=0, lt=1
     )
     # An authorised probabilistic signal posted as a passive maker bid below a
     # thin overnight ask just expires unfilled. The reference trader crosses
@@ -688,6 +764,18 @@ class Settings(BaseSettings):
     # hold-to-resolution lane. Set enabled=False to restore the old refusal.
     paper_sealed_maker_entry_enabled: bool = True
     paper_sealed_maker_max_order_notional: Decimal = Field(default=Decimal(25), gt=0)
+    # The sealed maker ceiling used to be the flat paper_max_entry_price
+    # (0.985) -- an approximation of "one tick below where the round trip
+    # against the 0.99 exit stops paying". That approximation loses every
+    # queue whose existing best bid already sits between 0.985 and the real
+    # breakeven (~0.989): our bid caps at 0.985, below their resting bid, and
+    # never reaches the front. This edge is the actual margin required past
+    # breakeven, so the ceiling is computed live from paper_exit_final and
+    # the maker/taker fee curve (see PaperTradingEngine._sealed_maker_ceiling)
+    # and can float with either.
+    paper_sealed_maker_min_net_edge: Decimal = Field(
+        default=Decimal("0.001"), ge=0, le=1
+    )
     # A resting entry bid should live as long as the evidence behind it, not on
     # an arbitrary clock. `expires_at` is already `min(ttl, weather_deadline)`,
     # so `paper_weather_max_age_seconds` bounds the order the moment the
@@ -725,7 +813,21 @@ class Settings(BaseSettings):
         default=Decimal("0.997"), ge=0, le=1
     )
     paper_high_confidence_min_probability: Decimal = Field(default=Decimal("0.99"), ge=0, le=1)
-    paper_high_confidence_min_net_edge: Decimal = Field(default=Decimal("0.01"), ge=0, le=1)
+    # 2026-09-05: lowered 0.01 -> 0.005 (user's explicit call, delegated to
+    # "leave it as you see best" after the algebra below was shown and
+    # understood). This is the one parameter proven -- not guessed -- to cap
+    # `_sealed_maker_ceiling` regardless of model confidence: at 0.01 the
+    # ceiling maxes out at 0.9863 even at probability=1; at 0.005 it reaches
+    # ~0.9916, which starts to overlap the low end of where the Asian/European
+    # sealed-market crowd has consistently been resting (0.993-0.999,
+    # confirmed across 3 separate nights). Deliberately NOT taken to 0.001
+    # (~0.9958) -- that would erode the margin to almost nothing on a lane
+    # whose downside (a wrongly-sealed station reading) has real precedent
+    # (Seattle, Austin, Houston, NYC). Every lane's own notional cap
+    # (paper_sealed_maker_max_order_notional, the first-mover caps, etc.) is
+    # untouched, so a miss on this lower margin still costs a small, bounded
+    # amount, not the account.
+    paper_high_confidence_min_net_edge: Decimal = Field(default=Decimal("0.005"), ge=0, le=1)
     # Some station feeds publish hourly. A fresh ensemble can be calibrated
     # against the latest valid observation for up to one hour; older data still
     # fails closed instead of silently becoming an entry signal.
