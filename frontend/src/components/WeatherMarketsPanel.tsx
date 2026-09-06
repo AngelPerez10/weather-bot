@@ -157,7 +157,7 @@ export function WeatherMarketsPanel({
           </div>
 
           <div
-            className="flex shrink-0 rounded-full border border-ink/12 p-0.5 dark:border-white/12"
+            className="flex shrink-0 rounded-md border border-ink/12 p-0.5 dark:border-white/12"
             role="group"
             aria-label="Filtrar por tipo de contrato"
           >
@@ -182,7 +182,7 @@ export function WeatherMarketsPanel({
           </div>
         </div>
 
-        <label className="mt-3 flex min-w-0 items-center gap-2 rounded-xl border border-ink/10 bg-white/50 px-3 py-2.5 transition-all duration-200 focus-within:border-cold/40 focus-within:shadow-[0_0_0_3px_rgba(47,111,159,0.12)] dark:border-white/10 dark:bg-white/[0.04] dark:focus-within:border-cold-dark/40 dark:focus-within:shadow-[0_0_0_3px_rgba(109,179,232,0.14)]">
+        <label className="mt-3 flex min-w-0 items-center gap-2 rounded-md border border-ink/10 bg-white/50 px-3 py-2.5 transition-all duration-200 focus-within:border-cold/40 focus-within:shadow-[0_0_0_3px_rgba(47,111,159,0.12)] dark:border-white/10 dark:bg-white/[0.04] dark:focus-within:border-cold-dark/40 dark:focus-within:shadow-[0_0_0_3px_rgba(109,179,232,0.14)]">
           <Search size={15} className="icon-muted shrink-0" aria-hidden />
           <span className="sr-only">Buscar mercado</span>
           <input
@@ -226,7 +226,7 @@ export function WeatherMarketsPanel({
               >
                 {/* Observed reading — the station's own number, not the contract's. */}
                 <span
-                  className={`font-tape text-right text-2xl leading-none tabular-nums sm:text-3xl ${toneClass}`}
+                  className={`font-tape text-right text-base leading-none tabular-nums sm:text-lg ${toneClass}`}
                   title={
                     signal
                       ? `Lectura observada en ${signal.station_id}`
@@ -237,7 +237,7 @@ export function WeatherMarketsPanel({
                 </span>
 
                 <div className="min-w-0">
-                  <p className="m-0 truncate text-lg leading-tight">
+                  <p className="m-0 truncate text-sm font-semibold leading-tight">
                     {spec?.city || "Ciudad desconocida"}
                   </p>
                   <p className="meta m-0 truncate" title={market.question}>
@@ -251,7 +251,7 @@ export function WeatherMarketsPanel({
                 </div>
 
                 <div className="hidden text-right sm:block">
-                  <p className="m-0 font-tape text-xl leading-none tabular-nums">
+                  <p className="m-0 font-tape text-sm leading-none tabular-nums">
                     {formatCents(signal?.ask_price)}
                   </p>
                   <p className="label-mono m-0 mt-1">{signal?.outcome ?? "—"}</p>

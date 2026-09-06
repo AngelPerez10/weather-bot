@@ -60,7 +60,7 @@ export function BotControls({
                 {phaseLabel}
               </span>
             </div>
-            <p className="font-tape m-0 mt-2 text-2xl sm:text-3xl">
+            <p className="font-tape m-0 mt-2 text-lg sm:text-xl">
               {health?.execution === "paper" ? "Paper / shadow" : "Solo lectura"}
             </p>
             <p className="plain m-0 mt-2">{phaseHint}</p>

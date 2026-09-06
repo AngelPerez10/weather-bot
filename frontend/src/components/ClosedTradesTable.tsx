@@ -1,6 +1,8 @@
 import { useMemo } from "react";
-import { ListChecks } from "lucide-react";
+import { ExternalLink, ListChecks } from "lucide-react";
 import { IconBadge } from "@/components/IconBadge";
+import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
+import { polymarketEventHref } from "@/lib/polymarketLinks";
 import type { PaperClosedTrade } from "@/lib/types";
 
 function formatCents(price: number): string {
@@ -18,6 +20,8 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
         .slice(0, 10),
     [trades],
   );
+
+  const metaByMarket = useGammaMarketMeta(recent.map((t) => t.market_id));
 
   return (
     <section
@@ -57,6 +61,8 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
               const shares = Number(trade.shares);
               const entry = Number(trade.entry_average);
               const invested = shares * entry;
+              const meta = metaByMarket[trade.market_id];
+              const href = polymarketEventHref(meta?.eventSlug, meta?.slug);
               return (
                 <tr
                   key={trade.trade_id}
@@ -73,7 +79,38 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
                   >
                     {win ? "Ganada" : "Perdida"}
                   </td>
-                  <td className="max-w-md px-4 py-3 font-medium sm:px-5">{trade.title}</td>
+                  <td className="max-w-md px-4 py-3 font-medium sm:px-5">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {meta?.image ? (
+                        <img
+                          src={meta.image}
+                          alt=""
+                          width={24}
+                          height={24}
+                          loading="lazy"
+                          className="h-6 w-6 shrink-0 border border-ink/10 object-cover dark:border-white/10"
+                        />
+                      ) : (
+                        <span
+                          className="h-6 w-6 shrink-0 border border-ink/10 bg-ink/5 dark:border-white/10 dark:bg-white/5"
+                          aria-hidden
+                        />
+                      )}
+                      {href ? (
+                        <a
+                          href={href}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex min-w-0 items-center gap-1 underline decoration-current/25 underline-offset-2 hover:decoration-current"
+                        >
+                          <span className="truncate">{trade.title}</span>
+                          <ExternalLink size={11} strokeWidth={2} className="icon-muted shrink-0" aria-hidden />
+                        </a>
+                      ) : (
+                        <span className="truncate">{trade.title}</span>
+                      )}
+                    </div>
+                  </td>
                   <td className="px-4 py-3">{trade.outcome}</td>
                   <td className="px-4 py-3 tabular-nums" title={`${shares.toFixed(2)} acciones`}>
                     ${invested.toFixed(2)}

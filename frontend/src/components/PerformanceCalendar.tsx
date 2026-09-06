@@ -84,7 +84,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
         <div className="flex flex-col items-start gap-2 min-[360px]:flex-row min-[360px]:justify-between">
           <div className="min-w-0">
             <p className="label-mono m-0">Calendario</p>
-            <p className="font-tape m-0 mt-0.5 text-2xl leading-none">
+            <p className="font-tape m-0 mt-0.5 text-lg leading-none">
               Rendimiento
             </p>
             <p className="plain m-0 mt-1.5 truncate text-sm">
@@ -94,7 +94,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
             </p>
           </div>
           <p
-            className={`shrink-0 font-tape text-2xl tabular-nums leading-none min-[360px]:text-3xl ${
+            className={`shrink-0 font-tape text-lg tabular-nums leading-none min-[360px]:text-xl ${
               monthPnl > 0
                 ? "text-edge dark:text-edge-dark"
                 : monthPnl < 0
@@ -110,7 +110,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
           <button
             type="button"
             onClick={() => shiftMonth(-1)}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-none border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10"
             aria-label="Mes anterior"
           >
             <ChevronLeft size={15} strokeWidth={1.75} />
@@ -121,7 +121,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
           <button
             type="button"
             onClick={() => shiftMonth(1)}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-none border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10"
             aria-label="Mes siguiente"
           >
             <ChevronRight size={15} strokeWidth={1.75} />
@@ -162,7 +162,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
                 onMouseLeave={() => setHoverIso(null)}
                 onFocus={() => setHoverIso(cell.iso)}
                 onBlur={() => setHoverIso(null)}
-                className={`flex min-h-10 min-w-0 flex-col items-center justify-center gap-0.5 rounded-md px-0.5 py-1 transition min-[390px]:rounded-lg ${heatClass(
+                className={`flex min-h-10 min-w-0 flex-col items-center justify-center gap-0.5 rounded-none px-0.5 py-1 transition ${heatClass(
                   pnl,
                   cell.iso === todayIso,
                 )}`}

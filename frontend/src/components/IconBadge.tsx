@@ -1,8 +1,8 @@
 import type { LucideIcon } from "lucide-react";
 
 /**
- * Instrument badge for section labels.
- * Day: cold blue on frosted white. Night: lighter cold on navy frost.
+ * Flat inline glyph for section labels — no colored chip, just a muted
+ * icon next to plain uppercase text (the reference has no icon boxes at all).
  */
 export function IconBadge({
   icon: Icon,
@@ -12,11 +12,8 @@ export function IconBadge({
   className?: string;
 }) {
   return (
-    <span
-      className={`icon-badge ${className}`}
-      aria-hidden
-    >
-      <Icon size={14} strokeWidth={2} className="icon-accent" />
+    <span className={`icon-badge ${className}`} aria-hidden>
+      <Icon size={13} strokeWidth={1.75} />
     </span>
   );
 }

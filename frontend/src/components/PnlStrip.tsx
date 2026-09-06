@@ -117,12 +117,12 @@ export function PnlStrip({ account }: { account: PaperAccount | null }) {
               : ""
           } ${i < 3 ? "md:border-r md:border-ink/8 md:dark:border-white/8" : ""}`}
         >
-          <div className="mb-3 flex items-center gap-2">
+          <div className="mb-2 flex items-center gap-1.5">
             <IconBadge icon={c.icon} />
             <p className="label-mono m-0">{c.label}</p>
           </div>
           <p
-            className={`m-0 break-words font-tape text-[1.75rem] leading-none tabular-nums min-[390px]:text-[2rem] sm:text-[2.5rem] md:text-[3rem] ${c.tone ?? ""}`}
+            className={`m-0 break-words font-tape text-lg leading-none tabular-nums sm:text-xl ${c.tone ?? ""}`}
           >
             {c.value}
           </p>

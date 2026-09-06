@@ -142,7 +142,7 @@ export function PositionsPanel({
                       >
                         {yes ? "SÍ" : "NO"}
                       </span>
-                      <span className="truncate font-tape text-lg leading-tight">
+                      <span className="truncate font-tape text-base leading-tight">
                         {position.city || "Ciudad"}
                       </span>
                       {position.target_date ? (
@@ -152,7 +152,7 @@ export function PositionsPanel({
                       ) : null}
                     </div>
                     <p
-                      className={`m-0 shrink-0 font-tape text-2xl tabular-nums ${
+                      className={`m-0 shrink-0 font-tape text-base tabular-nums ${
                         pnl > 0
                           ? "text-edge dark:text-edge-dark"
                           : pnl < 0

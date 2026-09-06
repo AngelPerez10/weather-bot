@@ -3,35 +3,35 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  /* Modern desk: Calistoga (warm serif display) for brand/headings — a real
-     departure from the grotesque-sans headline everyone ships — Hanken
-     Grotesk for body copy, Fira Code for tabular figures (built for dense
-     dashboards, per the fintech/analytics pairing this desk actually is). */
-  --font-mono: "Fira Code", "SFMono-Regular", Menlo, monospace;
-  --font-display: "Calistoga", "Hanken Grotesk", serif;
-  --font-sans: "Hanken Grotesk", "Helvetica Neue", Arial, sans-serif;
+  /* Terminal desk: one monospace face end to end (JetBrains Mono), the same
+     family a trading terminal like Parity ships — body copy, headings and
+     tabular figures all read as one console rather than a display/body split. */
+  --font-mono: "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
+  --font-display: "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
+  --font-sans: "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
 
-  /* Day / night sky (meteorological station) — fonts unchanged */
-  --color-sky-day-top: #cfe6f7;
-  --color-sky-day-mid: #9ec9e8;
-  --color-sky-day-bot: #7eb0d6;
-  --color-sky-night-top: #060914;
-  --color-sky-night-mid: #0e1628;
-  --color-sky-night-bot: #15233a;
+  /* Flat terminal surface, light/dark only — no decorative sky, matching
+     the reference's solid page + one-step-lighter card. */
+  --color-sky-day-top: #f6f7f8;
+  --color-sky-day-mid: #f6f7f8;
+  --color-sky-day-bot: #f6f7f8;
+  --color-sky-night-top: #0b0c0e;
+  --color-sky-night-mid: #0b0c0e;
+  --color-sky-night-bot: #0b0c0e;
 
-  --color-ink: #14324a;
-  --color-ink-inv: #e8f1fa;
-  --color-muted: #5a7388;
-  --color-muted-inv: #93a9bd;
-  --color-frost: #f4f9fc;
-  --color-frost-dark: #111a2b;
+  --color-ink: #1a1a1a;
+  --color-ink-inv: #ededed;
+  --color-muted: #63666b;
+  --color-muted-inv: #9a9da2;
+  --color-frost: #ffffff;
+  --color-frost-dark: #18191c;
 
   --color-cold: #2f6f9f;
   --color-cold-dark: #6db3e8;
   --color-warm: #d66a2e;
   --color-warm-dark: #f0a06a;
-  --color-edge: #1f8a5a;
-  --color-edge-dark: #4ad69a;
+  --color-edge: #4f7d3a;
+  --color-edge-dark: #b8d18a;
   --color-star: #eef4ff;
 
   --animate-twinkle: twinkle 2.8s ease-in-out infinite;
@@ -181,7 +181,7 @@
     min-width: 0;
     overflow-x: hidden;
     font-family: var(--font-sans);
-    font-size: clamp(1rem, 0.97rem + 0.15vw, 1.0625rem);
+    font-size: clamp(0.8125rem, 0.79rem + 0.1vw, 0.875rem);
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     color: var(--color-ink);
@@ -227,56 +227,41 @@
 @layer utilities {
   .font-display {
     font-family: var(--font-display);
-    font-weight: 400;
-    letter-spacing: -0.005em;
+    font-weight: 700;
+    letter-spacing: -0.01em;
     line-height: 1.15;
     word-break: break-word;
   }
   .font-tape {
     font-family: var(--font-mono);
     font-weight: 500;
-    letter-spacing: -0.01em;
+    letter-spacing: 0;
     line-height: 1.15;
     font-variant-numeric: tabular-nums;
   }
-  /* Frosted glass card: sits over the sky, readable in both themes, soft elevation. */
+  /* Terminal card: flat surface, hairline border, square corners — no glass, no float. */
   .station-panel {
-    @apply relative min-w-0 max-w-full overflow-hidden rounded-2xl border border-ink/10 bg-frost/80 shadow-[0_1px_2px_rgba(20,50,74,0.06),0_10px_28px_-12px_rgba(20,50,74,0.22)] backdrop-blur-xl dark:border-white/10 dark:bg-frost-dark/70 dark:shadow-[0_1px_2px_rgba(0,0,0,0.3),0_16px_32px_-14px_rgba(0,0,0,0.55)];
+    @apply relative min-w-0 max-w-full overflow-hidden rounded-none border border-ink/12 bg-frost dark:border-white/12 dark:bg-frost-dark;
     transition:
-      transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
-      box-shadow 220ms cubic-bezier(0.16, 1, 0.3, 1),
-      border-color 220ms ease;
+      border-color 160ms ease,
+      background-color 160ms ease;
   }
-  /* A hairline gradient accent that blooms in on hover — the "alive" cue every card shares. */
+  /* A hairline accent bar that lights up on hover — the terminal's "focused pane" cue. */
   .station-panel::before {
     content: "";
     position: absolute;
     inset: 0 0 auto 0;
     height: 2px;
-    background: linear-gradient(
-      90deg,
-      transparent,
-      var(--color-cold) 20%,
-      var(--color-edge) 50%,
-      var(--color-warm) 80%,
-      transparent
-    );
+    background: var(--color-edge);
     opacity: 0;
     transform: scaleX(0.6);
     transform-origin: center;
     transition:
-      opacity 320ms ease,
-      transform 320ms cubic-bezier(0.16, 1, 0.3, 1);
+      opacity 200ms ease,
+      transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
   }
   html.dark .station-panel::before {
-    background: linear-gradient(
-      90deg,
-      transparent,
-      var(--color-cold-dark) 20%,
-      var(--color-edge-dark) 50%,
-      var(--color-warm-dark) 80%,
-      transparent
-    );
+    background: var(--color-edge-dark);
   }
   @media (hover: hover) {
     .station-panel:hover::before {
@@ -284,20 +269,13 @@
       transform: scaleX(1);
     }
   }
-  /* Panels lift softly on hover instead of the old hard pixel offset. */
+  /* Panels stay put on hover — only the border sharpens, terminal-pane style. */
   @media (hover: hover) {
     .station-panel:hover {
-      transform: translateY(-3px) scale(1.004);
-      box-shadow:
-        0 1px 2px rgba(20, 50, 74, 0.08),
-        0 20px 40px -16px rgba(20, 50, 74, 0.3);
-      border-color: rgba(20, 50, 74, 0.16);
+      border-color: rgba(20, 50, 74, 0.3);
     }
     html.dark .station-panel:hover {
-      box-shadow:
-        0 1px 2px rgba(0, 0, 0, 0.35),
-        0 24px 44px -16px rgba(0, 0, 0, 0.65);
-      border-color: rgba(255, 255, 255, 0.18);
+      border-color: rgba(255, 255, 255, 0.28);
     }
   }
   /* Rows highlight in the cold accent rather than a flat grey. */
@@ -316,13 +294,10 @@
   .icon-muted {
     @apply text-muted dark:text-muted-inv;
   }
+  /* Flat inline icon — no colored chip/box. Matches the reference's plain
+     uppercase labels with no decorative badge in front of them. */
   .icon-badge {
-    @apply inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-cold/20 bg-cold/10 text-cold shadow-[0_0_0_1px_rgba(47,111,159,0.05),0_4px_10px_-4px_rgba(47,111,159,0.35)] transition-transform duration-300 dark:border-cold-dark/25 dark:bg-cold-dark/12 dark:text-cold-dark dark:shadow-[0_0_0_1px_rgba(109,179,232,0.06),0_4px_10px_-4px_rgba(109,179,232,0.3)];
-  }
-  @media (hover: hover) {
-    .station-panel:hover .icon-badge {
-      transform: scale(1.08) rotate(-4deg);
-    }
+    @apply inline-flex h-4 w-4 shrink-0 items-center justify-center text-muted dark:text-muted-inv;
   }
   /* Live status dot: a soft radar ping instead of a flat blink. */
   .live-dot {
@@ -339,17 +314,9 @@
   html.dark .live-dot::after {
     background: var(--color-edge-dark);
   }
-  /* Gradient figures for the headline wordmark and standout positive numbers. */
+  /* Solid brand ink for the wordmark and standout positive figures — flat, terminal-style. */
   .text-gradient-edge {
-    background: linear-gradient(120deg, var(--color-edge), var(--color-cold) 130%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-  }
-  html.dark .text-gradient-edge {
-    background: linear-gradient(120deg, var(--color-edge-dark), var(--color-cold-dark) 130%);
-    -webkit-background-clip: text;
-    background-clip: text;
+    @apply text-ink dark:text-ink-inv;
   }
   .desk-shell {
     width: 100%;
@@ -387,15 +354,16 @@
   }
   .section-title {
     font-family: var(--font-display);
-    font-weight: 400;
-    letter-spacing: -0.005em;
-    @apply m-0 text-lg leading-tight sm:text-xl;
+    font-weight: 700;
+    letter-spacing: 0;
+    text-transform: uppercase;
+    @apply m-0 text-sm leading-tight sm:text-base;
   }
   .chip {
-    @apply rounded-full text-[0.75rem] font-semibold uppercase tracking-[0.06em] sm:text-[0.8rem];
+    @apply rounded-none text-[0.75rem] font-semibold uppercase tracking-[0.06em] sm:text-[0.8rem];
   }
   .pixel-btn-rail {
-    @apply grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-ink/12 bg-ink/12 min-[360px]:grid-cols-2 dark:border-white/12 dark:bg-white/10;
+    @apply grid grid-cols-1 gap-px overflow-hidden rounded-none border border-ink/12 bg-ink/12 min-[360px]:grid-cols-2 dark:border-white/12 dark:bg-white/10;
   }
   .goal-confetti {
     @apply pointer-events-none absolute inset-0 z-10 overflow-hidden;

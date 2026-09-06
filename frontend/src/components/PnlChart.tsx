@@ -244,7 +244,7 @@ export function PnlChart({
             Beneficio / pérdida
           </p>
           <p
-            className={`m-0 mt-2 text-[2rem] font-semibold tabular-nums leading-none tracking-tight sm:text-[2.35rem] ${
+            className={`font-tape m-0 mt-1.5 text-xl leading-none sm:text-2xl ${
               up
                 ? "text-edge dark:text-edge-dark"
                 : down
@@ -288,7 +288,7 @@ export function PnlChart({
                 role="tab"
                 aria-selected={on}
                 onClick={() => setRange(r.id)}
-                className={`min-h-8 rounded-full px-2.5 text-sm font-semibold tracking-wide transition ${
+                className={`min-h-8 rounded-sm px-2.5 text-sm font-semibold uppercase tracking-wide transition ${
                   on
                     ? "bg-cold/15 text-cold dark:bg-[#1a3a6e] dark:text-[#5b9fff]"
                     : "text-muted hover:text-ink dark:text-muted-inv dark:hover:text-ink-inv"
