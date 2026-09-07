@@ -2276,12 +2276,16 @@ def test_ensemble_entry_waits_for_market_local_window() -> None:
 
 def test_maximum_ensemble_entry_opens_at_reference_local_hour() -> None:
     # 08:00 UTC is 10:00 in Paris: the maximum-market reference window opens.
+    # A 2-point band, not an exact-equality bucket, so this exercises only
+    # the general forecast-window gate under test, not the later, stricter
+    # exact-bucket floor added 2026-09-07 (see
+    # test_exact_bucket_probabilistic_entry_waits_for_the_extreme_window).
     now = datetime(2026, 8, 7, 8, tzinfo=UTC)
     candidate = _candidate(now, ".94", ".96")
     candidate = replace(
         candidate,
         represented=QuestionTemperatureRange(
-            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+            lower=Decimal(26), upper=Decimal(27), unit="C", kind="maximum"
         ),
         extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
         primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
@@ -2327,13 +2331,17 @@ def test_city_local_peak_window_is_a_ranking_bonus_not_an_entry_gate() -> None:
 
 
 def test_minimum_ensemble_entry_uses_early_reference_local_hour() -> None:
-    # 00:00 UTC is 02:00 in Paris: minimum markets use the earlier clock.
+    # 00:00 UTC is 02:00 in Paris: minimum markets use the earlier clock. A
+    # 2-point band, not an exact-equality bucket, so this exercises only the
+    # general forecast-window gate under test, not the later, stricter
+    # exact-bucket floor added 2026-09-07 (see
+    # test_exact_bucket_probabilistic_entry_waits_for_the_extreme_window).
     now = datetime(2026, 8, 7, 0, tzinfo=UTC)
     candidate = _candidate(now, ".94", ".96")
     candidate = replace(
         candidate,
         represented=QuestionTemperatureRange(
-            lower=Decimal(12), upper=Decimal(12), unit="C", kind="minimum"
+            lower=Decimal(12), upper=Decimal(13), unit="C", kind="minimum"
         ),
         extrema=replace(candidate.extrema, minimum_celsius=Decimal(15)),
         forecast=EnsembleExtremeForecast(
@@ -4387,3 +4395,63 @@ def test_a_band_position_still_stops_out_while_the_cold_window_is_still_open() -
 
     assert engine.account(now).open_positions == 0
     assert engine.closed_trades[-1].reason == "stop_loss_protective_exit"
+
+
+def test_exact_bucket_probabilistic_entry_waits_for_the_extreme_window() -> None:
+    """Seoul, Beijing, Qingdao (x2), Moscow, London and Munich (2026-09-07)
+    all lost the same way the day the probabilistic lane's capital was
+    raised: an exact-equality bucket ("exactly N degrees") entered mid-
+    morning/midday, well before the day's real extreme, on the lane's
+    moderate 80% forecast bar -- a band only needs the day headed the right
+    direction, but an exact bucket needs the extreme to land on one specific
+    number. The general forecast-window gate (10:00 local for "maximum")
+    was already open, so it alone cannot prevent this -- an exact bucket
+    needs its own, later floor.
+    """
+
+    now = datetime(2026, 8, 7, 8, tzinfo=UTC)  # 10:00 in Paris
+    candidate = _candidate(now, ".94", ".96")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 119,
+            member_minima_celsius=(Decimal(15),) * 119,
+            model_count=3,
+            bias_celsius=Decimal("0.4"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_forecast_flash_entry=False,
+        )
+    )
+
+    engine.cycle([candidate], now)
+    assert engine.account(now).open_orders == 0
+    assert "exact_bucket_extreme_window_not_open" in engine.signals[-1].reasons
+
+    # Past the exact-bucket floor (15:00 local for "maximum"), the identical
+    # candidate (with fresh weather/forecast timestamps) is authorized.
+    later = now + timedelta(hours=7)  # 17:00 in Paris
+    fresh_extrema = replace(
+        candidate.extrema, latest_received_at=later, latest_observed_at=later
+    )
+    later_candidate = replace(
+        candidate,
+        book=_candidate(later, ".94", ".96").book,
+        extrema=fresh_extrema,
+        primary_extrema=fresh_extrema,
+        forecast=replace(candidate.forecast, generated_at=later),
+    )
+    engine.cycle([later_candidate], later)
+    assert engine.account(later).open_orders == 1

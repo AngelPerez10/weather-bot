@@ -1810,6 +1810,31 @@ class PaperTradingEngine:
         )
         if candidate.forecast is not None and candidate.forecast.bias_capped:
             reasons.append("ensemble_bias_capped")
+        # An exact-equality bucket ("exactly N degrees") is not the same risk
+        # as a threshold/band: a band only needs the day headed the right
+        # direction, but an exact bucket needs the extreme to land on one
+        # specific number, and the moderate 80% forecast bar cannot tell
+        # "close but still moving" from "will land exactly here." Seoul,
+        # Beijing, Qingdao (x2), Moscow, London and Munich (2026-09-07) all
+        # lost this exact way the day this lane's capital was raised. Gated
+        # separately from the general forecast window above, on its own
+        # (later) local-hour floor.
+        exact_bucket = bool(
+            candidate.represented.lower is not None
+            and candidate.represented.upper is not None
+            and candidate.represented.lower == candidate.represented.upper
+        )
+        exact_bucket_window_open = bool(
+            not exact_bucket
+            or local_hour
+            >= (
+                self._settings.paper_probabilistic_entry_exact_bucket_min_local_hour_maximum
+                if candidate.represented.kind == "maximum"
+                else self._settings.paper_probabilistic_entry_exact_bucket_min_local_hour_minimum
+            )
+        )
+        if exact_bucket and not exact_bucket_window_open:
+            reasons.append("exact_bucket_extreme_window_not_open")
         # The reference trader keeps trading through this exact monotonic
         # requirement: their real fills run 93-99c on a forecast that has not
         # physically sealed yet, not only on already-recorded extremes. This
@@ -1831,6 +1856,7 @@ class PaperTradingEngine:
             and not monotonic_confirmation
             and ask is not None
             and ask >= self._settings.paper_probabilistic_entry_min_ask_price
+            and exact_bucket_window_open
         )
         confirmation_satisfied = monotonic_confirmation or probabilistic_entry_ready or (
             not self._settings.paper_require_monotonic_confirmation

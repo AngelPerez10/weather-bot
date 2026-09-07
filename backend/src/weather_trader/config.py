@@ -412,6 +412,25 @@ class Settings(BaseSettings):
     # the overnight cooling minimum being set in real time.
     paper_forecast_min_local_hour_maximum: int = Field(default=10, ge=0, le=23)
     paper_forecast_min_local_hour_minimum: int = Field(default=0, ge=0, le=23)
+    # 2026-09-07: an exact-equality bucket ("exactly N degrees") stays live
+    # for the whole extreme-forming window, unlike a threshold/band, where
+    # clearing the general forecast window above is enough -- a band only
+    # needs the day to be plausibly headed the right direction, while an
+    # exact bucket needs the extreme to actually land on one specific
+    # number, which the "moderate" 80% forecast bar cannot tell from "close
+    # but will keep moving." Seoul, Beijing, Qingdao (x2), Moscow, London and
+    # Munich all lost the same way the same day this lane's capital was
+    # raised: entered mid-morning/midday, well before the real daily
+    # extreme, on that same bar. Requiring the local hour to be past the
+    # typical extreme-forming window before the probabilistic lane will act
+    # on an exact bucket costs some early entries but removes the population
+    # that lost 8/8.
+    paper_probabilistic_entry_exact_bucket_min_local_hour_maximum: int = Field(
+        default=15, ge=0, le=23
+    )
+    paper_probabilistic_entry_exact_bucket_min_local_hour_minimum: int = Field(
+        default=9, ge=0, le=23
+    )
     # --- Ensemble as an advisory-only aid. Neither setting below can authorize
     # an entry; the monotonic/primary/corroboration/edge/book gates are
     # untouched. They only change polling priority and can *withhold* an
