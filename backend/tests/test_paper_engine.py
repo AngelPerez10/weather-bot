@@ -4455,3 +4455,81 @@ def test_exact_bucket_probabilistic_entry_waits_for_the_extreme_window() -> None
     )
     engine.cycle([later_candidate], later)
     assert engine.account(later).open_orders == 1
+
+
+def test_edge_scaled_sizing_interpolates_between_floor_and_full_cap() -> None:
+    """2026-09-07, explicit user request: personalize order size to how good
+    THIS bet's own edge is, not just which lane it came from. A signal right
+    at its lane's own minimum required edge sizes at the configured floor
+    (0.40 default); a signal at 2x that minimum or more sizes at the full
+    cap; in between, it is a straight line.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".94", ".96")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(27), unit="C", kind="maximum"
+        ),
+        extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 119,
+            member_minima_celsius=(Decimal(15),) * 119,
+            model_count=3,
+            bias_celsius=Decimal("0.4"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_forecast_flash_entry=False,
+        )
+    )
+    engine.cycle([candidate], now)
+    base_signal = engine.signals[-1]
+    assert not base_signal.hold_to_resolution_entry
+    assert not base_signal.sealed_maker_entry
+    reference = engine._min_edge_reference(base_signal)
+
+    at_floor = base_signal.model_copy(update={"net_edge": reference})
+    assert engine._edge_scaled_budget_fraction(at_floor) == Decimal("0.40")
+
+    at_double = base_signal.model_copy(update={"net_edge": reference * 2})
+    assert engine._edge_scaled_budget_fraction(at_double) == Decimal("1.00")
+
+    at_150_percent = base_signal.model_copy(update={"net_edge": reference * Decimal("1.5")})
+    assert engine._edge_scaled_budget_fraction(at_150_percent) == Decimal("0.70")
+
+    # Never rewarded for an edge below the lane's own minimum -- clamped to
+    # the floor, not extrapolated below it.
+    below_floor = base_signal.model_copy(update={"net_edge": reference / 2})
+    assert engine._edge_scaled_budget_fraction(below_floor) == Decimal("0.40")
+
+    # Never scaled beyond the full cap for an outsized edge.
+    way_above = base_signal.model_copy(update={"net_edge": reference * 10})
+    assert engine._edge_scaled_budget_fraction(way_above) == Decimal("1.00")
+
+
+def test_edge_scaled_sizing_skips_settlement_priced_lanes() -> None:
+    """Sealed-maker, hold-to-resolution and first-mover entries price
+    against true settlement or a corroboration race, not the generic
+    fair_price-minus-ask edge this scales -- they always size at the full
+    (their own, separately-capped) budget regardless of net_edge.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+    candidate = _candidate(now, ".80", ".82")
+    engine.cycle([candidate], now)
+    weak_edge_signal = engine.signals[-1].model_copy(
+        update={"net_edge": Decimal("0.0001"), "sealed_maker_entry": True}
+    )
+    assert engine._edge_scaled_budget_fraction(weak_edge_signal) == Decimal("1.00")

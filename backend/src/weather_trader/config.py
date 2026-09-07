@@ -300,6 +300,16 @@ class Settings(BaseSettings):
     paper_profit_deploy_share: Decimal = Field(default=Decimal("1.00"), ge=0, le=1)
     paper_profit_reserve_share: Decimal = Field(default=Decimal("0.00"), ge=0, le=1)
     paper_profit_order_share: Decimal = Field(default=Decimal("0.10"), ge=0, le=1)
+    # 2026-09-07 (explicit user request): size each order by how good ITS OWN
+    # edge is, not just by which lane it came from -- every signal in a lane
+    # used to size to that lane's flat cap regardless of whether its net
+    # edge barely cleared the lane's own minimum or cleared it several times
+    # over. Linear interpolation only, floor to ceiling: a signal right at
+    # the lane's own minimum required edge (`_min_edge_reference`) sizes at
+    # this floor fraction of the lane's cap; a signal at 2x that minimum (or
+    # more) sizes at the full cap. Set to 1.00 to disable (every signal sizes
+    # at the full cap again, the pre-2026-09-07 behaviour).
+    paper_edge_scaled_sizing_floor: Decimal = Field(default=Decimal("0.40"), ge=0, le=1)
     paper_max_order_notional: Decimal = Field(default=Decimal(12), gt=0)
     paper_min_order_notional: Decimal = Field(default=Decimal(10), gt=0)
     # Different temperature strikes in the same city are separate contracts;

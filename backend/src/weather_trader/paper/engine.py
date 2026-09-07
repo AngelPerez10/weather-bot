@@ -2569,6 +2569,22 @@ class PaperTradingEngine:
                 self._settings.paper_max_city_date_notional - city_date_deployed,
             ),
         )
+        # Personalize within that ceiling by how good THIS bet's own edge is
+        # (see `_edge_scaled_budget_fraction`) -- every per-lane cap above is
+        # a ceiling different signals can approach differently, not a flat
+        # size every signal in the lane should reach. Floored at whatever it
+        # costs to clear this candidate's own minimum order size (never above
+        # what was available before scaling) so a merely-adequate edge
+        # shrinks the position instead of silently erasing an otherwise
+        # authorized trade below the exchange's own minimum.
+        sizing_reference_price = ask if ask is not None else self._settings.paper_max_entry_price
+        min_tradeable_notional = candidate.min_order_size * (
+            sizing_reference_price + self._taker_fee_per_share(sizing_reference_price)
+        )
+        budget = max(
+            budget * self._edge_scaled_budget_fraction(signal),
+            min(budget, min_tradeable_notional),
+        )
         exit_depth = candidate.book.bid_depth_at_or_above(self._settings.paper_exit_final)
         entry_depth = candidate.book.ask_depth_between(
             style_floor, self._settings.paper_max_entry_price
@@ -3617,6 +3633,68 @@ class PaperTradingEngine:
             self._settings.paper_max_order_notional
             + max(self.realized_pnl, Decimal(0)) * self._settings.paper_profit_order_share
         )
+
+    def _min_edge_reference(self, signal: PaperSignal) -> Decimal:
+        """The minimum net edge THIS signal's own lane required to authorize
+        it at all -- the "at the floor" reference point for edge-scaled
+        sizing.
+
+        `net_edge` is shared between the general gate and the probabilistic
+        one (same `SignalInput`, same formula -- only their `min_edge`
+        differs), and `signal.probabilistic_entry` only records that the
+        probabilistic lane's *confirmation* criteria (probability, ask
+        floor, exact-bucket window) were met, not which gate's edge check
+        actually admitted the trade -- a signal can clear the probabilistic
+        lane's confirmation yet still get admitted through the general
+        gate's looser edge minimum. Using the smaller of the two applicable
+        minimums as the reference avoids treating a trade that only needed
+        to clear the general gate's edge as if it were scraping by against
+        the probabilistic lane's stricter 0.05 floor.
+        """
+
+        general_reference = self._min_edge_for(signal.model_probability)
+        if not signal.probabilistic_entry:
+            return general_reference
+        return min(general_reference, self._settings.paper_probabilistic_entry_min_net_edge)
+
+    def _edge_scaled_budget_fraction(self, signal: PaperSignal) -> Decimal:
+        """Personalize order size to how good THIS bet's own edge is, not
+        just which lane it came from -- 2026-09-07, explicit user request.
+        Before this, every signal in a lane sized to that lane's flat cap
+        regardless of whether its net edge barely cleared the lane's own
+        minimum or cleared it several times over.
+
+        Linear interpolation only: a signal right at its lane's own minimum
+        required edge sizes at `paper_edge_scaled_sizing_floor` (0.40
+        default) of the lane's cap; a signal at 2x that minimum edge or more
+        sizes at the full cap. Never below the floor, never above 1.0.
+        Falls back to the full cap (1.0) when the reference edge is 0 or
+        negative to avoid a division by zero -- that lane's own gate has
+        already established a real minimum in every ordinary case.
+        """
+
+        # Sealed-maker, hold-to-resolution and first-mover single-source
+        # entries price against true settlement or a corroboration race, not
+        # the generic fair_price-minus-ask `net_edge` this scales -- their
+        # sizing already has its own, purpose-built cap and economics.
+        # Scaling them by a `net_edge` figure that does not represent what
+        # actually admitted them would corrupt tuned behaviour, not
+        # personalize it. Only the general and probabilistic lanes -- where
+        # `net_edge` genuinely is the admitting criterion -- are scaled.
+        if (
+            signal.sealed_maker_entry
+            or signal.hold_to_resolution_entry
+            or signal.single_source_monotonic_entry
+            or signal.first_mover_tier != "none"
+        ):
+            return Decimal("1.00")
+        floor = self._settings.paper_edge_scaled_sizing_floor
+        reference = self._min_edge_reference(signal)
+        if reference <= 0:
+            return Decimal("1.00")
+        excess_over_minimum = (signal.net_edge - reference) / reference
+        fraction = floor + (Decimal("1.00") - floor) * excess_over_minimum
+        return max(floor, min(Decimal("1.00"), fraction))
 
     def _reserve(self) -> Decimal:
         return (
