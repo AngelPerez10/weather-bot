@@ -2275,12 +2275,13 @@ def test_ensemble_entry_waits_for_market_local_window() -> None:
 
 
 def test_maximum_ensemble_entry_opens_at_reference_local_hour() -> None:
-    # 08:00 UTC is 10:00 in Paris: the maximum-market reference window opens.
-    # A 2-point band, not an exact-equality bucket, so this exercises only
-    # the general forecast-window gate under test, not the later, stricter
-    # exact-bucket floor added 2026-09-07 (see
+    # 12:00 UTC is 14:00 in Paris: the maximum-market reference window opens
+    # (raised 10 -> 14 local 2026-09-08, see paper_forecast_min_local_hour_
+    # maximum's docstring). A 2-point band, not an exact-equality bucket, so
+    # this exercises only the general forecast-window gate under test, not
+    # the later, stricter exact-bucket floor added 2026-09-07 (see
     # test_exact_bucket_probabilistic_entry_waits_for_the_extreme_window).
-    now = datetime(2026, 8, 7, 8, tzinfo=UTC)
+    now = datetime(2026, 8, 7, 12, tzinfo=UTC)
     candidate = _candidate(now, ".94", ".96")
     candidate = replace(
         candidate,
@@ -3317,7 +3318,11 @@ def test_maximum_forecast_entry_stays_closed_before_local_midmorning() -> None:
     assert blocked.allowed is False
     assert "ensemble_local_entry_window_not_open" in blocked.reasons
 
-    later = now.replace(hour=10, minute=30)  # 12:30 Europe/Madrid
+    # 15:30 Europe/Madrid: past both the general window (raised 10 -> 14
+    # local 2026-09-08) and this exact-equality bucket's own, later floor
+    # (15:00 local, see paper_probabilistic_entry_exact_bucket_min_local_
+    # hour_maximum).
+    later = now.replace(hour=13, minute=30)
     candidate_afternoon = replace(
         candidate,
         extrema=replace(candidate.extrema, latest_received_at=later - timedelta(minutes=5)),

@@ -420,7 +420,17 @@ class Settings(BaseSettings):
     # while every hour from 01:00-07:00 totals 9 entries combined. "lowest"
     # markets need no floor -- 87% of those 341 buys already land 00:00-06:00,
     # the overnight cooling minimum being set in real time.
-    paper_forecast_min_local_hour_maximum: int = Field(default=10, ge=0, le=23)
+    # 2026-09-08: raised 10 -> 14 (explicit user request) after Mexico City
+    # (`4287098`, "25C or higher") entered "No" at 0.724/95.9% confidence at
+    # 12:23 local with the reading at 21C and climbing ~1-2C every 30-60min
+    # -- 4 degrees and a couple of hours from a threshold the reference data
+    # above says the trader itself waits through 10-16 local to size up on.
+    # 10:00 sits inside that window but too early for a fast-warming
+    # afternoon still climbing toward a nearby strike; 14:00 leaves most of
+    # the reference trader's own 10-16 window intact while cutting the early
+    # portion of it out, trading some legitimate early entries for fewer
+    # losses like this one.
+    paper_forecast_min_local_hour_maximum: int = Field(default=14, ge=0, le=23)
     paper_forecast_min_local_hour_minimum: int = Field(default=0, ge=0, le=23)
     # 2026-09-07: an exact-equality bucket ("exactly N degrees") stays live
     # for the whole extreme-forming window, unlike a threshold/band, where
