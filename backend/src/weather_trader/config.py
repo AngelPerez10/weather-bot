@@ -906,13 +906,32 @@ class Settings(BaseSettings):
     # 0.99). At the old 0.05 threshold, a single loss could cost 75-90c/share
     # -- 4-5x a typical win -- because a wrong position was allowed to ride
     # almost all the way to a total loss before anything cut it. Raised to
-    # 0.50 so a bad trade is cut at roughly half its entry value instead:
-    # about 2x a typical win in the worst case, not 4-5x. This does mean some
-    # positions that would have recovered get sold at a smaller loss instead
-    # -- the trade-off is deliberate, made explicit after the KAUS single-
-    # source loss made the old asymmetry visible in real numbers.
+    # 0.50 (KAUS single-source loss) so a bad trade would be cut at roughly
+    # half its entry value instead.
+    # 2026-09-08: lowered back to 0.20 -- 0.50 sits too close to normal
+    # trading noise on these thin books, so a brief whipsaw crosses it
+    # constantly. Traced 15 losses across two days to their eventual
+    # settlement: 9 of them (Beijing, London, Qingdao x2, Seoul(28C),
+    # Amsterdam, Shanghai, Miami, Buenos Aires -- most already covered by the
+    # band-lock/forecast bridges, several not) never traded much below where
+    # the 0.50 stop sold them (troughs 0.28-0.60) before settling near 1.00 --
+    # pure noise, not a real reversal. The 6 genuine losses (Moscow x2,
+    # Munich, Seoul(27C), Mexico City, Paris) all settled near 0 regardless
+    # of where they were cut -- two of them even faked a partial bounce
+    # (Mexico City to 0.71, Paris to 0.34) before resuming the fall to zero,
+    # so the 45s sustained-below-floor requirement (unchanged) is what
+    # actually separates the two groups, not the floor's exact depth. A
+    # lower floor lets the sustained-fall confirmation keep working on a
+    # genuine loss (it will cross 0.20 too, just later in the decline) while
+    # giving whipsaws -- which never got that deep -- room to recover
+    # instead of forcing the sale. Does not change the entry gates or how
+    # many positions open, only how deep a real loss is allowed to run
+    # before this backstop (not the weather-based exits, which fire first
+    # when applicable) cuts it -- a worse loss on the trades that were
+    # always going to lose, in exchange for far fewer forced losses on
+    # trades that would have recovered.
     paper_stop_loss_enabled: bool = True
-    paper_stop_loss_price: Decimal = Field(default=Decimal("0.50"), gt=0, lt=1)
+    paper_stop_loss_price: Decimal = Field(default=Decimal("0.20"), gt=0, lt=1)
     # The KLGA NYC loss showed the old 180s window let the real best bid keep
     # falling well past the 0.50 trigger before the position actually sold --
     # the exit fills at whatever the bid is *when the window closes*, not at
