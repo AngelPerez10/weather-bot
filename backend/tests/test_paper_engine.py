@@ -4538,3 +4538,116 @@ def test_edge_scaled_sizing_skips_settlement_priced_lanes() -> None:
         update={"net_edge": Decimal("0.0001"), "sealed_maker_entry": True}
     )
     assert engine._edge_scaled_budget_fraction(weak_edge_signal) == Decimal("1.00")
+
+
+def test_fresh_day_primary_only_seal_caps_the_sealed_monotonic_lane() -> None:
+    """Milan 2026-09-09 (`4321887`, "24C exactly" No): a monotonic seal
+    asserted by the PRIMARY source alone, in the first hour after local
+    midnight, with no secondary corroboration and no track record yet that
+    day, sized to $20.48 -- more than double the $10 cap -- because a
+    primary-confirmed seal is normally trusted uncapped. That is right once
+    the day is established, but not in its first hour with zero
+    corroboration: a transient day-boundary artifact in the upstream feed's
+    own "recent window" query is uniquely possible right then. This mirrors
+    the Houston KHOU shape (one uncorroborated source, full-size exposure to
+    whatever it got wrong) just on the primary side instead of the
+    secondary side.
+    """
+
+    now = datetime(2026, 8, 6, 22, tzinfo=UTC)  # 00:00 in Paris on Aug 7
+    candidate = _candidate(now, ".94", ".96", bid_size="2000", ask_size="2000")
+    fresh_day_primary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now,
+        latest_received_at=now,
+    )
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(24), upper=Decimal(24), unit="C", kind="maximum"
+        ),
+        extrema=fresh_day_primary,
+        primary_extrema=fresh_day_primary,
+        secondary_extrema=(),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(30),) * 182,
+            member_minima_celsius=(Decimal(10),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    settings = Settings(
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_primary_source_confirmation=True,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_monotonic_single_source_max_order_notional=Decimal(10),
+        paper_quarantined_station_ids="",
+    )
+    engine = PaperTradingEngine(settings)
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.single_source_monotonic_entry is True
+    assert engine.account(now).open_positions == 1
+    assert engine.account(now).deployed <= Decimal(10) + Decimal("0.01")
+
+
+def test_established_day_primary_only_seal_is_not_capped() -> None:
+    """The new fresh-day cap above must not widen to primary-confirmed
+    entries generally: the same seal, hours into an established day instead
+    of its first hour, keeps the full general-purpose budget.
+    """
+
+    now = datetime(2026, 8, 7, 12, tzinfo=UTC)  # 14:00 in Paris
+    candidate = _candidate(now, ".94", ".96", bid_size="2000", ask_size="2000")
+    established_day_primary = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(25),
+        latest_observed_at=now,
+        latest_received_at=now,
+    )
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(24), upper=Decimal(24), unit="C", kind="maximum"
+        ),
+        extrema=established_day_primary,
+        primary_extrema=established_day_primary,
+        secondary_extrema=(),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(30),) * 182,
+            member_minima_celsius=(Decimal(10),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    settings = Settings(
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_primary_source_confirmation=True,
+        paper_require_monotonic_confirmation=True,
+        paper_monotonic_flash_entry=True,
+        paper_require_rapid_exit_book=True,
+        paper_monotonic_single_source_max_order_notional=Decimal(10),
+        paper_max_order_notional=Decimal(20),
+        paper_quarantined_station_ids="",
+    )
+    engine = PaperTradingEngine(settings)
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is True
+    assert signal.single_source_monotonic_entry is False
+    assert engine.account(now).open_positions == 1
+    assert engine.account(now).deployed > Decimal(10)

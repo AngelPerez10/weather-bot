@@ -1554,17 +1554,31 @@ class PaperTradingEngine:
             not self._settings.paper_require_primary_source_confirmation
             and ((candidate.outcome == "No" and impossible) or (candidate.outcome == "Yes" and certain))
         )
-        # True only when nothing but one unconfirmed, up-to-30-minutes-old
-        # station report is doing the work: the primary contractual source
-        # didn't confirm it, and it didn't qualify for the (separately
-        # tracked, separately capped) first-mover tiers either. This is the
-        # exact shape of the Houston KHOU case that established the cap in
+        # True only when nothing but one unconfirmed source is doing the
+        # work: no independent second reading backs it up. This is the exact
+        # shape of the Houston KHOU case that established the cap in
         # _entry_order -- one source, no corroboration, full-size exposure to
-        # whatever that source got wrong.
+        # whatever that source got wrong. Originally this meant only "the
+        # primary contractual source didn't confirm it" (a lone secondary
+        # reading). Milan 2026-09-09 (`4321887`, "24C exactly", $20.48 sized
+        # on nothing but a fresh-day primary reading) showed the mirror image
+        # is exactly as exposed: a monotonic seal asserted by the PRIMARY
+        # source alone, in the first hour after local midnight, with no
+        # secondary corroboration and no track record yet that day, is
+        # uniquely vulnerable to a transient day-boundary artifact in the
+        # upstream feed's own "recent window" query -- the position sized to
+        # $20.48 (more than double this cap) because a primary-confirmed
+        # seal is normally trusted uncapped, which is right once the day is
+        # established but not in its first hour with zero corroboration.
+        # Never widens the cap to primary-confirmed entries generally --
+        # only this narrow, freshly-started-day-with-no-corroboration shape.
         single_source_monotonic_entry = bool(
             monotonic_confirmation
-            and not primary_monotonic_confirmation
             and not secondary_first_mover
+            and (
+                not primary_monotonic_confirmation
+                or (local_hour == 0 and not secondary_monotonic_confirmation)
+            )
         )
         # Advisory ensemble check -- can only withhold, never grant. If the
         # only thing carrying this entry is one uncorroborated station reading
