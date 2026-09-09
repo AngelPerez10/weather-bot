@@ -4651,3 +4651,97 @@ def test_established_day_primary_only_seal_is_not_capped() -> None:
     assert signal.single_source_monotonic_entry is False
     assert engine.account(now).open_positions == 1
     assert engine.account(now).deployed > Decimal(10)
+
+
+def test_min_edge_reference_uses_probabilistic_floor_for_the_lanes_own_population() -> None:
+    """2026-09-09 code-review finding: `min(general_reference, 0.05)` was
+    dead code for the probabilistic lane's own real population -- a signal
+    below the general gate's own probability floor (0.94) structurally
+    cannot have been admitted by it, so only the probabilistic gate's 0.05
+    edge minimum ever applied, but general_reference (0.005-0.025) is always
+    smaller than 0.05, so `min()` silently substituted the wrong, far looser
+    reference for essentially every real probabilistic-lane trade.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+    candidate = _candidate(now, ".80", ".82")
+    engine.cycle([candidate], now)
+    base_signal = engine.signals[-1]
+
+    below_general_floor = base_signal.model_copy(
+        update={"probabilistic_entry": True, "model_probability": Decimal("0.85")}
+    )
+    assert below_general_floor.model_probability < engine._settings.paper_min_probability
+    assert engine._min_edge_reference(
+        below_general_floor
+    ) == engine._settings.paper_probabilistic_entry_min_net_edge
+
+    # Above both floors: genuinely ambiguous which gate admitted it, so the
+    # smaller (more generous) of the two applies, as before.
+    above_general_floor = base_signal.model_copy(
+        update={"probabilistic_entry": True, "model_probability": Decimal("0.995")}
+    )
+    assert engine._min_edge_reference(above_general_floor) == min(
+        engine._min_edge_for(Decimal("0.995")),
+        engine._settings.paper_probabilistic_entry_min_net_edge,
+    )
+
+
+def test_edge_scaled_budget_never_drops_below_the_exchange_minimum_notional() -> None:
+    """2026-09-09 code-review finding: scaling a general-lane signal down by
+    edge could shrink the budget below paper_min_order_notional (the dollar
+    floor `_entry_order` actually enforces) even though it stayed above
+    `min_order_size` in shares -- `allowed=True` on the signal, yet zero
+    shares actually trade because the immediate-entry path's own minimum-
+    notional check silently rejects it.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    settings = Settings(
+        execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
+        paper_min_order_notional=Decimal(10),
+        paper_max_order_notional=Decimal(12),
+        paper_edge_scaled_sizing_floor=Decimal("0.40"),
+    )
+    engine = PaperTradingEngine(settings)
+    candidate = _candidate(now, ".80", ".82")
+    engine.cycle([candidate], now)
+    base_signal = engine.signals[-1]
+    assert not base_signal.probabilistic_entry
+
+    # A weak-but-authorized edge right at the lane's own minimum would scale
+    # a $12 cap to $4.80 (0.40 floor) without the fix -- well under the $10
+    # exchange notional minimum, silently erasing an otherwise-authorized
+    # trade. Forces the general-lane shape explicitly (this candidate is
+    # otherwise a sealed/contractual entry, exempt from edge-scaling on
+    # purpose) to isolate the min-notional floor being tested.
+    reference = engine._min_edge_reference(base_signal)
+    weak_edge_signal = base_signal.model_copy(
+        update={
+            "allowed": True,
+            "net_edge": reference,
+            "reasons": (),
+            "hold_to_resolution_entry": False,
+            "sealed_maker_entry": False,
+            "first_mover_tier": "none",
+        }
+    )
+    fraction = engine._edge_scaled_budget_fraction(weak_edge_signal)
+    assert fraction == Decimal("0.40")
+
+    order = engine._entry_order(candidate, weak_edge_signal, now)
+    assert order is not None
+    # A resting order sizes shares against the conservative worst-case
+    # all-in price (paper_max_entry_price + fee), not its own (cheaper)
+    # limit_price -- mirror that here to check the actual invariant that
+    # matters: the exchange's minimum-notional check downstream uses this
+    # same multiplication.
+    sizing_price = settings.paper_max_entry_price
+    worst_case_all_in = sizing_price + engine._taker_fee_per_share(sizing_price)
+    # Allow the same 0.0001-share ROUND_DOWN quantization the code itself
+    # applies -- the floored budget was ~$10, not the ~$4.80 the bug would
+    # have produced (shares would round down to ~4.87, not ~10.14).
+    assert order.original_shares * worst_case_all_in >= Decimal("9.99")

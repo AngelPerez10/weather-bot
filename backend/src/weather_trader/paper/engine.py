@@ -15,6 +15,7 @@ from weather_trader.signals.gate import EntrySignalGate, SignalInput
 from weather_trader.signals.intraday_model import IntradayMaximumNoModel
 from weather_trader.signals.temperature_market import (
     QuestionTemperatureRange,
+    _effective_buffer,
     celsius_to_unit,
     yes_is_monotonically_certain,
     yes_is_monotonically_impossible,
@@ -1101,7 +1102,19 @@ class PaperTradingEngine:
             return False
         if candidate.outcome != "Yes":
             return False
-        buffer = self._settings.paper_monotonic_correction_buffer
+        # A 1-2 degree band needs the same wider, band-specific buffer every
+        # other two-sided-band certainty check in this codebase uses (the
+        # Seattle 2026-09-02 case: ordinary C-to-F conversion/rounding noise
+        # on a single reading manufactured a false crossing at the plain
+        # 0.5-degree buffer). Reusing only `paper_monotonic_correction_buffer`
+        # here would reopen that exact false-certainty failure mode in the
+        # opposite direction -- a noisy reading "locking" a band that a real
+        # reversal has not actually settled.
+        buffer = _effective_buffer(
+            represented,
+            self._settings.paper_monotonic_correction_buffer,
+            self._settings.paper_bounded_monotonic_buffer,
+        )
         for extrema in (candidate.primary_extrema, candidate.extrema):
             if extrema is None or extrema.latest_temperature_celsius is None:
                 continue
@@ -1572,12 +1585,18 @@ class PaperTradingEngine:
         # established but not in its first hour with zero corroboration.
         # Never widens the cap to primary-confirmed entries generally --
         # only this narrow, freshly-started-day-with-no-corroboration shape.
+        # `local_hour < 2` (not `== 0`): a primary-only seal first appearing
+        # at, say, 01:30 local -- a slower feed's first read of the day, or
+        # one that simply arrived a bit later -- has exactly as little track
+        # record and corroboration as one at 00:05, so capping only the
+        # literal top of the hour would have left it reproducing the same
+        # >$20 exposure just outside the window anyone tested.
         single_source_monotonic_entry = bool(
             monotonic_confirmation
             and not secondary_first_mover
             and (
                 not primary_monotonic_confirmation
-                or (local_hour == 0 and not secondary_monotonic_confirmation)
+                or (local_hour < 2 and not secondary_monotonic_confirmation)
             )
         )
         # Advisory ensemble check -- can only withhold, never grant. If the
@@ -1876,6 +1895,15 @@ class PaperTradingEngine:
             not self._settings.paper_require_monotonic_confirmation
             and self._settings.paper_allow_ensemble_confirmation
             and forecast_confirmation
+            # `exact_bucket_window_open` is a no-op (True) for anything that
+            # isn't a genuine exact-equality bucket -- wired in here too so
+            # this fallback path (only reachable when
+            # paper_require_monotonic_confirmation=False, a real, supported
+            # config other tests toggle) can't admit an exact-equality-bucket
+            # trade a full hour before the floor the 2026-09-07 Seoul/
+            # Beijing/Qingdao/Moscow/London/Munich postmortem added -- it was
+            # previously wired only into `probabilistic_entry_ready`.
+            and exact_bucket_window_open
         )
         # Forecast-only entries remain eligible across the complete valid CLOB
         # price domain when the ensemble is fresh, unanimous enough and the
@@ -2591,12 +2619,47 @@ class PaperTradingEngine:
         # what was available before scaling) so a merely-adequate edge
         # shrinks the position instead of silently erasing an otherwise
         # authorized trade below the exchange's own minimum.
-        sizing_reference_price = ask if ask is not None else self._settings.paper_max_entry_price
-        min_tradeable_notional = candidate.min_order_size * (
-            sizing_reference_price + self._taker_fee_per_share(sizing_reference_price)
+        # An anomaly entry rests a maker `limit` deep inside a thin book --
+        # `ask` is None or sits at/above paper_exit_final for this lane by
+        # construction, nothing like the price it actually pays. Using it
+        # here would inflate the floor to several times the true per-share
+        # cost (paper_max_entry_price ~0.99 vs a real anomaly limit that can
+        # sit far below it), forcing the budget toward the full cap
+        # regardless of edge-scaling. `limit` mirrors `sizing_price` below.
+        sizing_reference_price = (
+            limit
+            if anomaly_entry
+            else (ask if ask is not None else self._settings.paper_max_entry_price)
+        )
+        # Mirrors the minimum-notional check the immediate-entry path applies
+        # below (paper_min_order_notional, waived only for a probabilistic or
+        # first-mover single-source signal) -- without it, scaling down a
+        # general-lane signal with a merely-adequate edge could shrink the
+        # budget past its own share-count floor but still under the exchange
+        # notional floor, so `allowed=True` yet zero shares actually trade.
+        applicable_min_notional = (
+            Decimal(0)
+            if signal.first_mover_tier == "single_source" or signal.probabilistic_entry
+            else self._settings.paper_min_order_notional
+        )
+        min_tradeable_notional = max(
+            applicable_min_notional,
+            candidate.min_order_size
+            * (sizing_reference_price + self._taker_fee_per_share(sizing_reference_price)),
+        )
+        # An anomaly entry prices against a resting maker `limit`, not the
+        # generic fair_price-minus-ask `net_edge` edge-scaling reads -- same
+        # reasoning as the sealed-maker/hold-to-resolution exclusion already
+        # in `_edge_scaled_budget_fraction`, just computed here since
+        # `anomaly_entry` is a local to this function, not a PaperSignal
+        # field (reusing the same local `limit`/`anomaly_entry` this
+        # function already computes, rather than duplicating that maker-
+        # price logic into signal generation, keeps one source of truth).
+        edge_scaled_fraction = (
+            Decimal("1.00") if anomaly_entry else self._edge_scaled_budget_fraction(signal)
         )
         budget = max(
-            budget * self._edge_scaled_budget_fraction(signal),
+            budget * edge_scaled_fraction,
             min(budget, min_tradeable_notional),
         )
         exit_depth = candidate.book.bid_depth_at_or_above(self._settings.paper_exit_final)
@@ -3669,6 +3732,25 @@ class PaperTradingEngine:
         general_reference = self._min_edge_for(signal.model_probability)
         if not signal.probabilistic_entry:
             return general_reference
+        if signal.model_probability < self._settings.paper_min_probability:
+            # Below the general gate's own probability floor -- `decision`
+            # (the general/high-confidence gate) structurally could not have
+            # admitted this trade (its own model_probability check would
+            # refuse it), so only the probabilistic gate's edge minimum ever
+            # applied. This is the common case: the probabilistic lane's own
+            # target population (paper_probabilistic_entry_min_probability,
+            # 0.80 default) sits well below paper_min_probability (0.94), so
+            # `min(general_reference, ...)` below was dead code for it --
+            # general_reference (0.005-0.025) is always smaller than 0.05,
+            # so it was silently substituting the wrong, far looser
+            # reference for essentially every real probabilistic-lane trade,
+            # sizing them at the full cap almost regardless of their actual
+            # edge -- exactly the risky lane this feature most needed to
+            # scale down when the edge was merely adequate.
+            return self._settings.paper_probabilistic_entry_min_net_edge
+        # High enough to structurally clear both gates' probability floors --
+        # genuinely ambiguous which one admitted it, so use the smaller (more
+        # generous) of the two as before.
         return min(general_reference, self._settings.paper_probabilistic_entry_min_net_edge)
 
     def _edge_scaled_budget_fraction(self, signal: PaperSignal) -> Decimal:
@@ -3687,14 +3769,16 @@ class PaperTradingEngine:
         already established a real minimum in every ordinary case.
         """
 
-        # Sealed-maker, hold-to-resolution and first-mover single-source
-        # entries price against true settlement or a corroboration race, not
-        # the generic fair_price-minus-ask `net_edge` this scales -- their
-        # sizing already has its own, purpose-built cap and economics.
-        # Scaling them by a `net_edge` figure that does not represent what
-        # actually admitted them would corrupt tuned behaviour, not
-        # personalize it. Only the general and probabilistic lanes -- where
-        # `net_edge` genuinely is the admitting criterion -- are scaled.
+        # Sealed-maker, hold-to-resolution and ANY first-mover tier (both
+        # single_source and two_source, not only single_source despite the
+        # narrower name of the settings/cap this mirrors) price against true
+        # settlement or a corroboration race, not the generic
+        # fair_price-minus-ask `net_edge` this scales -- their sizing already
+        # has its own, purpose-built cap and economics. Scaling them by a
+        # `net_edge` figure that does not represent what actually admitted
+        # them would corrupt tuned behaviour, not personalize it. Only the
+        # general and probabilistic lanes -- where `net_edge` genuinely is
+        # the admitting criterion -- are scaled.
         if (
             signal.sealed_maker_entry
             or signal.hold_to_resolution_entry
