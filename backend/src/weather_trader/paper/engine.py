@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -119,6 +120,9 @@ class _VersionedOrders(dict[str, "PaperOrder"]):
     def __delitem__(self, key: str) -> None:
         self.version += 1
         super().__delitem__(key)
+
+
+logger = logging.getLogger(__name__)
 
 
 class PaperTradingEngine:
@@ -2288,6 +2292,84 @@ class PaperTradingEngine:
             if candidate.represented.kind == "maximum"
             else celsius_to_unit(authoritative_extrema.minimum_celsius, candidate.represented.unit)
         )
+        signal_allowed = bool(
+            (
+                decision.allowed
+                or (probabilistic_entry_ready and probabilistic_decision.allowed)
+            )
+            and not forced_reasons
+            and reference_price >= style_floor
+            and station_matches
+            and confirmation_satisfied
+            and value_confirmation_satisfied
+            and (not prefilled_exit_required or fast_exit_ready)
+            and strict_price_criteria
+            and (
+                not self._settings.paper_require_fast_exit_path
+                or fast_path_ready
+                or hold_to_resolution_entry
+                or probabilistic_book_waiver
+            )
+            and (
+                not self._settings.paper_require_rapid_exit_book
+                or rapid_exit_gate_ready
+                or hold_to_resolution_entry
+                or probabilistic_book_waiver
+                # Must mirror the waiver on the `reasons` block above. When
+                # the two disagree the signal comes back refused with an
+                # EMPTY reasons list, which is the least diagnosable state
+                # the engine can produce -- `/porque` has nothing to show.
+                or sealed_maker_quote
+            )
+            and (
+                not self._settings.paper_require_passive_burst
+                or passive_burst_ready
+            )
+        )
+        # 2026-09-09: Denver (4324364, "80-81F" No) and Austin (4325361,
+        # "100-101F" No) both entered at 11:55-12:21 local -- well before
+        # paper_forecast_min_local_hour_maximum (14:00 local), which every
+        # non-monotonic "highest temperature" entry is supposed to clear.
+        # Exhaustive static review (settings dump on the live process,
+        # timezone verified against resolution_specs in Postgres, every
+        # admission path traced) could not find how confirmation_satisfied
+        # was satisfied without either monotonic_confirmation (physically
+        # false -- the station reading was nowhere near the band at entry)
+        # or forecast_window_open (false at that hour). Logs the exact gate
+        # state the next time this shape recurs instead of trying to
+        # reconstruct it after the fact again.
+        if (
+            signal_allowed
+            and not monotonic_confirmation
+            and not forecast_window_open
+            and candidate.represented.lower is not None
+            and candidate.represented.upper is not None
+        ):
+            logger.warning(
+                "Entry authorized before the local-hour floor opened: "
+                "market=%s city=%s kind=%s lower=%s upper=%s local_hour=%s "
+                "minimum_local_hour=%s monotonic_confirmation=%s "
+                "probabilistic_entry_ready=%s forecast_confirmation=%s "
+                "confirmation_satisfied=%s decision_allowed=%s "
+                "forecast_present=%s forecast_probability_yes=%s "
+                "probability=%s model_version=%s",
+                candidate.market.market_id,
+                candidate.spec.city,
+                candidate.represented.kind,
+                candidate.represented.lower,
+                candidate.represented.upper,
+                local_hour,
+                minimum_local_hour,
+                monotonic_confirmation,
+                probabilistic_entry_ready,
+                forecast_confirmation,
+                confirmation_satisfied,
+                decision.allowed,
+                candidate.forecast is not None,
+                forecast_probability_yes,
+                probability,
+                self.model_version if monotonic_confirmation else self._intraday_model.version,
+            )
         return PaperSignal(
             signal_id=signal_id,
             market_id=candidate.market.market_id,
@@ -2322,40 +2404,7 @@ class PaperTradingEngine:
                     )
                 )
             ),
-            allowed=(
-                (
-                    decision.allowed
-                    or (probabilistic_entry_ready and probabilistic_decision.allowed)
-                )
-                and not forced_reasons
-                and reference_price >= style_floor
-                and station_matches
-                and confirmation_satisfied
-                and value_confirmation_satisfied
-                and (not prefilled_exit_required or fast_exit_ready)
-                and strict_price_criteria
-                and (
-                    not self._settings.paper_require_fast_exit_path
-                    or fast_path_ready
-                    or hold_to_resolution_entry
-                    or probabilistic_book_waiver
-                )
-                and (
-                    not self._settings.paper_require_rapid_exit_book
-                    or rapid_exit_gate_ready
-                    or hold_to_resolution_entry
-                    or probabilistic_book_waiver
-                    # Must mirror the waiver on the `reasons` block above. When
-                    # the two disagree the signal comes back refused with an
-                    # EMPTY reasons list, which is the least diagnosable state
-                    # the engine can produce -- `/porque` has nothing to show.
-                    or sealed_maker_quote
-                )
-                and (
-                    not self._settings.paper_require_passive_burst
-                    or passive_burst_ready
-                )
-            ),
+            allowed=signal_allowed,
             reasons=tuple(sorted(set(reasons))),
             station_id=station_id,
             raw_model_probability=raw_probability,
