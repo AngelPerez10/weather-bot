@@ -153,6 +153,7 @@ def _position(
     tier: str = "none",
     sources: tuple[str, ...] = (),
     stop_since: datetime | None = None,
+    best_bid: str | None = None,
 ) -> PaperPosition:
     return PaperPosition(
         position_id=f"pos-{index}",
@@ -168,7 +169,7 @@ def _position(
         cost_basis=Decimal("10.19"),
         mark_price=Decimal("0.96"),
         unrealized_pnl=Decimal(unrealized),
-        best_bid=Decimal("0.96"),
+        best_bid=Decimal(best_bid) if best_bid is not None else Decimal("0.96"),
         best_ask=Decimal("0.98"),
         first_mover_tier=tier,  # type: ignore[arg-type]
         confirming_sources=sources,
@@ -237,6 +238,47 @@ async def test_positions_surface_an_active_stop_loss_countdown() -> None:
 
     assert "Stop-loss contando" in combined
     assert "stop activo" in combined
+
+
+async def test_positions_show_the_real_market_probability_not_just_a_gap() -> None:
+    """2026-09-09, explicit user request: the panel used to say "objetivo
+    0.99 · faltan 0.48", a bare subtraction that reads like a simple
+    countdown to a sale that is not actually progressing -- and never
+    surfaced the market's own current probability, which had to be looked
+    up by hand on Polymarket every time. `best_bid` already is that price;
+    this only relabels it.
+    """
+
+    now = datetime(2026, 8, 30, 12, tzinfo=UTC)
+    runtime = _positions_runtime(
+        {"far": _position(1, now, best_bid="0.51")}
+    )
+
+    reply = await runtime._handle_telegram_command("/posiciones")
+    combined = reply if isinstance(reply, str) else "\n".join(reply)
+
+    assert "Probabilidad de mercado" in combined
+    assert "51% ahora" in combined
+    assert "entró en 97%" in combined
+    assert "🔻" in combined
+    # The old bare-subtraction wording must be gone.
+    assert "faltan" not in combined
+    assert "objetivo 0.99" not in combined
+    # A buyer nowhere near the resting 0.99 ask is named plainly.
+    assert "sin comprador real cerca todavía" in combined
+
+
+async def test_positions_note_a_buyer_closing_in_on_the_ask() -> None:
+    now = datetime(2026, 8, 30, 12, tzinfo=UTC)
+    runtime = _positions_runtime(
+        {"close": _position(1, now, best_bid="0.95")}
+    )
+
+    reply = await runtime._handle_telegram_command("/posiciones")
+    combined = reply if isinstance(reply, str) else "\n".join(reply)
+
+    assert "comprador acercándose" in combined
+    assert "🔻" in combined  # 0.95 < 0.97 entry, still moved against us
 
 
 @pytest.mark.parametrize("command", ["/posiciones", "/diagnostico"])

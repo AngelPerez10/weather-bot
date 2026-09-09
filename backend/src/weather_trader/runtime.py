@@ -270,6 +270,38 @@ def _position_is_sealed(position: PaperPosition) -> bool:
     return position.first_mover_tier != "none" or bool(position.confirming_sources)
 
 
+def _position_market_probability_line(position: PaperPosition) -> str:
+    """The market's own current price for this exact bet, reframed as a
+    probability -- the number that otherwise has to be looked up by hand on
+    Polymarket every time.
+
+    `best_bid` is what a real seller could get RIGHT NOW by crossing the
+    book -- not something the bot computes, the same executable price
+    Polymarket's own displayed odds come from. Compared against the price
+    paid at entry so a reader sees whether the bet has moved for or against
+    them, independent of whether the exit order resting at 0.99 has found a
+    buyer yet (a separate question -- see the order-book line below).
+    """
+
+    entry_pct = position.average_entry * 100
+    if position.best_bid is None:
+        return (
+            f"🎯 <b>Probabilidad de mercado</b>  entró en {entry_pct:.0f}%"
+            "  ·  sin cotización real ahora"
+        )
+    now_pct = position.best_bid * 100
+    if position.best_bid > position.average_entry:
+        arrow = "🔺"
+    elif position.best_bid < position.average_entry:
+        arrow = "🔻"
+    else:
+        arrow = "➖"
+    return (
+        f"🎯 <b>Probabilidad de mercado</b>  {now_pct:.0f}% ahora {arrow}"
+        f"  (entró en {entry_pct:.0f}%)"
+    )
+
+
 def _position_risk_line(position: PaperPosition, now: datetime) -> str:
     """One line naming what actually protects (or threatens) the position."""
 
@@ -4251,7 +4283,6 @@ class DiscoveryRuntime:
             blocks: list[list[str]] = []
             for index, position in enumerate(positions, start=1):
                 best_bid = f"{position.best_bid:.2f}" if position.best_bid is not None else "—"
-                best_ask = f"{position.best_ask:.2f}" if position.best_ask is not None else "—"
                 pnl_icon = "🟢" if position.unrealized_pnl >= 0 else "🔴"
                 # Dollars alone do not say whether a move is material: the same
                 # -$2 is noise on a $60 position and a rout on a $5 one.
@@ -4260,15 +4291,21 @@ class DiscoveryRuntime:
                     if position.cost_basis > 0
                     else Decimal(0)
                 )
-                gap = (
-                    f"  ·  faltan {position.exit_order_price - position.best_bid:.2f}"
-                    if position.best_bid is not None
-                    else ""
+                # A real buyer has not necessarily shown up anywhere near the
+                # 0.99 we are asking -- naming that plainly beats a bare
+                # subtraction ("faltan 0.48"), which reads like a simple
+                # countdown to a sale that is not actually progressing.
+                buyer_status = (
+                    "sin comprador real cerca todavía"
+                    if position.best_bid is None
+                    or position.exit_order_price - position.best_bid > Decimal("0.10")
+                    else "comprador acercándose"
                 )
-                # Grouped as one line per topic (dinero, clima, libro, estado)
-                # with a blank line to separate the question from the facts,
-                # rather than one emoji-labeled line per individual field --
-                # the same numbers, but scannable instead of a wall of icons.
+                # Grouped as one line per topic (dinero, probabilidad, clima,
+                # libro, estado) with a blank line to separate the question
+                # from the facts, rather than one emoji-labeled line per
+                # individual field -- the same numbers, but scannable instead
+                # of a wall of icons.
                 blocks.append(
                     [
                         f"<b>{index}. {_telegram_text(position.city)}</b> · {position.outcome}",
@@ -4276,11 +4313,12 @@ class DiscoveryRuntime:
                         "",
                         f"{pnl_icon} <b>{position.unrealized_pnl:+.2f}</b>"
                         f" (<code>{pnl_pct:+.1f}%</code>)"
-                        f"  ·  {position.shares:.2f} acciones @ {position.average_entry:.2f}"
-                        f" → objetivo {position.exit_order_price:.2f}{gap}",
+                        f"  ·  {position.shares:.2f} acciones @ {position.average_entry:.2f}",
+                        _position_market_probability_line(position),
                         _position_risk_line(position, now),
                         *self._cached_position_observation_text(position, now),
-                        f"📊 Compra {best_bid} / Venta {best_ask}"
+                        f"📤 Vendiendo a {position.exit_order_price:.2f}"
+                        f"  ·  comprador real ahora {best_bid} ({buyer_status})"
                         f"  ·  cola delante {position.exit_queue_ahead_shares:.2f}",
                         f"⏱ {_short_duration((now - position.opened_at).total_seconds())}"
                         f"  ·  {_telegram_text(_position_exit_status(position.exit_status))}",
