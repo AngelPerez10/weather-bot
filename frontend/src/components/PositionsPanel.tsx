@@ -115,8 +115,17 @@ export function PositionsPanel({
               const paid = Number(position.cost_basis);
               const shares = Number(position.shares);
               const entry = Number(position.average_entry);
-              const payout = shares;
-              const profit = Math.max(0, payout - paid);
+              // "Si acierta" as a range, not a promise: the high end is a
+              // clean settlement at $1.00; the low end is the bot selling to
+              // its resting exit bid (~0.99) before resolution, which is what
+              // usually happens once the outcome is physically sealed. The
+              // 0.99 leg also pays the taker-fee curve 0.05*p*(1-p)/share.
+              const exitLeg = Number(position.exit_order_price ?? 0.99);
+              const profitBest = Math.max(0, shares * 1 - paid);
+              const profitTypical = Math.max(
+                0,
+                shares * exitLeg - 0.05 * exitLeg * (1 - exitLeg) * shares - paid,
+              );
               const cents = Math.round(entry * 100);
               const yes = position.outcome === "Yes";
               const bestBid = position.best_bid == null ? null : Number(position.best_bid);
@@ -178,10 +187,12 @@ export function PositionsPanel({
                       Arriesgó{" "}
                       <strong className="font-tape text-ink dark:text-ink-inv">{formatUsd(paid)}</strong>
                     </span>
-                    <span>
+                    <span title="Rango entre vender al 0.99 antes de que resuelva y liquidar a $1.00">
                       Si acierta{" "}
                       <strong className="font-tape text-edge dark:text-edge-dark">
-                        {formatUsd(profit, true)}
+                        {formatUsd(profitTypical, true) === formatUsd(profitBest, true)
+                          ? formatUsd(profitBest, true)
+                          : `${formatUsd(profitTypical, true)} – ${formatUsd(profitBest)}`}
                       </strong>
                     </span>
                     <span className="ml-auto inline-flex shrink-0 items-center gap-1.5">
