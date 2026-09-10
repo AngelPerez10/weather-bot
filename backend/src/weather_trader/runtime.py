@@ -3507,9 +3507,10 @@ class DiscoveryRuntime:
                     self._paper_persistence_error = type(exc).__name__
                     consecutive_failures += 1
                     logger.warning(
-                        "Paper persistence unavailable; retrying in %.2fs: %s",
+                        "Paper persistence unavailable; retrying in %.2fs: %s: %s",
                         retry_delay,
                         type(exc).__name__,
+                        str(exc)[:400],
                     )
                     # pool_pre_ping only discards a connection whose disconnect
                     # exception its dialect recognizes as one; a Render-side

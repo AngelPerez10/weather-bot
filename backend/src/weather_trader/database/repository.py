@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ssl
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -27,12 +28,35 @@ def normalize_async_database_url(url: str) -> str:
     return url
 
 
+def _asyncpg_connect_args(async_url: str) -> dict[str, object]:
+    """SSL settings asyncpg needs for a managed Postgres that mandates TLS.
+
+    Unlike libpq (psycopg2), asyncpg does **not** negotiate SSL by default and
+    ignores an `sslmode=` query parameter. Render flipped this database to
+    *require* TLS on 2026-09-10, which surfaced as every connection failing with
+    `InvalidAuthorizationSpecificationError: SSL/TLS required` until this was
+    added. We encrypt but do not verify the certificate chain: Render fronts the
+    database with an internal hostname and rotates the leaf cert, so
+    `verify-full` would break on the next rotation for no security gain on a
+    connection that is already inside their network.
+    """
+
+    if not async_url.startswith("postgresql+asyncpg://"):
+        return {}
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return {"ssl": context}
+
+
 class Database:
     """Owns the async SQLAlchemy 2 engine used by the control-plane repositories."""
 
     def __init__(self, url: str) -> None:
+        async_url = normalize_async_database_url(url)
         self.engine: AsyncEngine = create_async_engine(
-            normalize_async_database_url(url),
+            async_url,
+            connect_args=_asyncpg_connect_args(async_url),
             # The managed Postgres side (Render) silently drops idle
             # connections. pool_pre_ping is what actually covers that: it
             # validates on checkout and transparently replaces a dead
