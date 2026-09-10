@@ -815,6 +815,23 @@ class Settings(BaseSettings):
     paper_sealed_maker_min_net_edge: Decimal = Field(
         default=Decimal("0.001"), ge=0, le=1
     )
+    # Sealed-settlement taker: when a physically sealed outcome's only offer
+    # sits at ~0.99, resting a maker bid below it just expires unfilled (nobody
+    # sells a sealed winner cheap -- this is the dominant `maker_ttl_expired`
+    # case). Settlement at 1.00 carries no exit fee, so taking a 0.99 ask and
+    # holding still clears a small positive edge (buy 0.99 + ~0.0005 taker fee,
+    # settle 1.00 -> ~+0.0095/share). Sealed-only, so this is locked capital,
+    # not directional risk; a wrongly-sealed reading is still caught by the
+    # active price stop-loss, and size stays under
+    # paper_sealed_maker_max_order_notional. Set enabled=False to keep the
+    # maker-only behaviour.
+    paper_sealed_settlement_taker_enabled: bool = True
+    paper_sealed_settlement_max_ask: Decimal = Field(
+        default=Decimal("0.995"), gt=0, lt=1
+    )
+    paper_sealed_settlement_min_net_edge: Decimal = Field(
+        default=Decimal("0.004"), ge=0, le=1
+    )
     # A resting entry bid should live as long as the evidence behind it, not on
     # an arbitrary clock. `expires_at` is already `min(ttl, weather_deadline)`,
     # so `paper_weather_max_age_seconds` bounds the order the moment the

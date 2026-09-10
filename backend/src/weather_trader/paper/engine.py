@@ -2765,15 +2765,54 @@ class PaperTradingEngine:
             and entry_depth >= candidate.min_order_size
             and forecast_round_trip_net > 0
         )
+        # A physically sealed outcome whose only offer sits at ~0.99: the
+        # sealed-maker lane rests a bid below it and almost always expires
+        # unfilled. Settlement at 1.00 has no exit fee, so take the ask and
+        # hold -- buy `ask` + taker fee, settle 1.00. Sealed + top-confidence
+        # only; the outcome is already decided, so the risk is locked capital,
+        # not a wrong call, and the price stop-loss still covers a bad seal.
+        # This is the one immediate-entry path allowed to pay above
+        # paper_max_entry_price (see the order's max_entry_price below), so it
+        # is bounded instead by paper_sealed_settlement_max_ask and by the
+        # settlement round-trip clearing paper_sealed_settlement_min_net_edge.
+        settlement_round_trip_net = (
+            Decimal(1)
+            - self._exit_fee_per_share(Decimal(1))
+            - (ask if ask is not None else Decimal(1))
+            - self._taker_fee_per_share(ask if ask is not None else Decimal(1))
+        )
+        # `entry_depth` above stops at paper_max_entry_price (~0.985); this lane
+        # deliberately reaches past it to the ~0.99 offer it intends to take.
+        settlement_entry_depth = candidate.book.ask_depth_between(
+            style_floor, self._settings.paper_sealed_settlement_max_ask
+        )
+        sealed_settlement_taker = bool(
+            self._settings.paper_sealed_settlement_taker_enabled
+            and signal.sealed_maker_entry
+            and signal.model_probability
+            >= self._settings.paper_strict_price_min_probability
+            and ask is not None
+            and style_floor <= ask <= self._settings.paper_sealed_settlement_max_ask
+            and settlement_entry_depth >= candidate.min_order_size
+            and settlement_round_trip_net
+            >= self._settings.paper_sealed_settlement_min_net_edge
+        )
         immediate_entry = (
             fast_exit_ready
             or monotonic_flash_ready
             or forecast_flash_ready
             or probabilistic_taker
+            or sealed_settlement_taker
         )
         if immediate_entry and ask is not None:
             entry_all_in_price = ask + self._taker_fee_per_share(ask)
-            executable_capacity = fast_capacity if fast_exit_ready else entry_depth
+            executable_capacity = (
+                fast_capacity
+                if fast_exit_ready
+                else settlement_entry_depth
+                if sealed_settlement_taker
+                else entry_depth
+            )
             shares = min(budget / entry_all_in_price, executable_capacity).quantize(
                 Decimal("0.0001"), rounding=ROUND_DOWN
             )
@@ -2854,7 +2893,11 @@ class PaperTradingEngine:
             ),
             model_probability=signal.model_probability,
             minimum_entry_price=style_floor,
-            max_entry_price=(limit if anomaly_entry else self._settings.paper_max_entry_price),
+            max_entry_price=(
+                limit
+                if (anomaly_entry or sealed_settlement_taker)
+                else self._settings.paper_max_entry_price
+            ),
             expiry_reason=expiry_reason,
             book_hash_at_submit=candidate.book.snapshot_hash,
             last_level_size=candidate.book.bids.get(limit, Decimal(0)),

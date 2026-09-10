@@ -4112,6 +4112,73 @@ def test_sealed_maker_bid_may_exceed_the_old_hardcoded_096_cap() -> None:
     assert _open_entry_order(engine).limit_price == Decimal("0.98")
 
 
+def test_a_sealed_outcome_takes_a_099_ask_instead_of_resting_a_doomed_bid() -> None:
+    """A physically sealed outcome whose only offer is at 0.99 used to rest a
+    maker bid one tick below it and expire unfilled (nobody sells a sealed
+    winner cheap). Settlement at 1.00 has no exit fee, so taking the 0.99 ask
+    and holding still clears a small positive edge -- and it actually fills.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+        )
+    )
+
+    engine.cycle([_candidate(now, "0.98", "0.99", ask_size="40")], now)
+
+    signal = engine.signals[-1]
+    assert signal.sealed_maker_entry is True
+    assert signal.allowed is True
+    (order,) = [o for o in engine.orders.values() if o.purpose == "ENTRY"]
+    # Takes the visible 0.99 ask, not a 0.98 maker bid.
+    assert order.limit_price == Decimal("0.99")
+    # The one immediate-entry path allowed to price above paper_max_entry_price.
+    assert order.max_entry_price == Decimal("0.99")
+    # Aggressive from the first tick -- a taker, not a resting bid.
+    assert order.aggressive_after == now
+    # And it actually crosses: a position opens in the same cycle rather than
+    # a bid sitting until maker_ttl_expired.
+    assert engine.account(now).open_positions == 1
+
+
+def test_the_sealed_settlement_taker_can_be_switched_off() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+            paper_sealed_settlement_taker_enabled=False,
+        )
+    )
+
+    engine.cycle([_candidate(now, "0.98", "0.99", ask_size="40")], now)
+
+    # Falls back to the resting maker bid below the ask.
+    assert _open_entry_order(engine).limit_price == Decimal("0.98")
+
+
+def test_the_sealed_settlement_taker_needs_the_settlement_round_trip_to_pay() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+            # 0.99 -> settlement clears only ~0.0095; demand more than that.
+            paper_sealed_settlement_min_net_edge=Decimal("0.02"),
+        )
+    )
+
+    engine.cycle([_candidate(now, "0.98", "0.99", ask_size="40")], now)
+
+    assert _open_entry_order(engine).limit_price == Decimal("0.98")
+
+
 def test_reserved_capital_is_recomputed_whenever_the_order_book_changes() -> None:
     """`_reserved_for_orders` is memoised against the order book's version.
 
