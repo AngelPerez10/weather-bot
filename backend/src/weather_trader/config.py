@@ -379,8 +379,12 @@ class Settings(BaseSettings):
     paper_hold_to_resolution_min_net_edge: Decimal = Field(
         default=Decimal("0.02"), ge=0, le=1
     )
+    # 2026-09-10: 25 -> 45 (user's explicit "bet more" call, "moderado" tier).
+    # This lane only opens on a monotonic seal (physical fact) and, for
+    # hourly-settled markets, the contractual source -- the risk is a data
+    # error, not a wrong call, so it sizes with the corroborated-seal lanes.
     paper_hold_to_resolution_max_order_notional: Decimal = Field(
-        default=Decimal("25"), gt=0
+        default=Decimal("45"), gt=0
     )
     # Safety cap for a sealed position that never found a 99c buyer. A held
     # sealed outcome is a physical fact and normally rides to settlement at
@@ -597,8 +601,12 @@ class Settings(BaseSettings):
     # position -- $136.79 against a market pricing that side near zero -- sat
     # entirely on that one unconfirmed reading. A second source is what
     # this bot cannot substitute for with a longer wait.
+    # 2026-09-10: 10 -> 15 (user's explicit "bet more" call, "moderado" tier).
+    # Still the second-smallest cap in the engine, deliberately below the
+    # corroborated-seal lanes -- one late unconfirmed reading is exactly the
+    # KHOU shape above, so this one only moved a little.
     paper_monotonic_single_source_max_order_notional: Decimal = Field(
-        default=Decimal(10), gt=0
+        default=Decimal(15), gt=0
     )
     paper_first_mover_single_source_probability: Decimal = Field(
         default=Decimal("0.997"), ge=0, le=1
@@ -802,7 +810,10 @@ class Settings(BaseSettings):
     # same reasoning (and the same bounded notional) as the
     # hold-to-resolution lane. Set enabled=False to restore the old refusal.
     paper_sealed_maker_entry_enabled: bool = True
-    paper_sealed_maker_max_order_notional: Decimal = Field(default=Decimal(25), gt=0)
+    # 2026-09-10: 25 -> 45 (user's explicit "bet more" call, "moderado" tier).
+    # Only ever opens on a monotonic seal, so the same reasoning (and the same
+    # size band) as the hold-to-resolution lane.
+    paper_sealed_maker_max_order_notional: Decimal = Field(default=Decimal(45), gt=0)
     # The sealed maker ceiling used to be the flat paper_max_entry_price
     # (0.985) -- an approximation of "one tick below where the round trip
     # against the 0.99 exit stops paying". That approximation loses every
