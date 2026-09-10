@@ -357,20 +357,32 @@ class PaperRepository:
                     conditions.append(~table.c.id.in_(tuple(keep_ids)))
                 await session.execute(delete(table).where(*conditions))
 
-    @staticmethod
+    # Each upsert row binds 3 parameters (id, recorded_at, payload) and
+    # PostgreSQL's wire protocol caps a single statement at 32767 bound
+    # parameters. A normal coalesced batch is tiny, but a backlog that built up
+    # while the database was unreachable is merged into one flush -- on
+    # 2026-09-10 the first flush after a 15h outage carried well over 10k rows
+    # in one table and every retry died with "the number of query arguments
+    # cannot exceed 32767", wedging the worker permanently. Chunk below the
+    # limit with headroom.
+    _UPSERT_CHUNK_ROWS = 5000
+
+    @classmethod
     async def _upsert(
-        session: AsyncSession, table_name: str, values: list[dict[str, object]]
+        cls, session: AsyncSession, table_name: str, values: list[dict[str, object]]
     ) -> None:
         if not values:
             return
         table = audit_metadata.tables[table_name]
-        statement = postgres_insert(table).values(values)
-        await session.execute(
-            statement.on_conflict_do_update(
-                index_elements=[table.c.id],
-                set_={
-                    "recorded_at": statement.excluded.recorded_at,
-                    "payload": statement.excluded.payload,
-                },
+        for start in range(0, len(values), cls._UPSERT_CHUNK_ROWS):
+            chunk = values[start : start + cls._UPSERT_CHUNK_ROWS]
+            statement = postgres_insert(table).values(chunk)
+            await session.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[table.c.id],
+                    set_={
+                        "recorded_at": statement.excluded.recorded_at,
+                        "payload": statement.excluded.payload,
+                    },
+                )
             )
-        )

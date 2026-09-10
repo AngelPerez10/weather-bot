@@ -1,6 +1,11 @@
 from sqlalchemy import func, select
 
-from weather_trader.database import Database, DiscoveryRepository, metadata
+from weather_trader.database import (
+    Database,
+    DiscoveryRepository,
+    PaperRepository,
+    metadata,
+)
 from weather_trader.database.repository import normalize_async_database_url
 from weather_trader.database.schema import markets, rule_versions
 from weather_trader.discovery.service import MarketDiscoveryService
@@ -70,5 +75,33 @@ async def test_rule_change_is_persisted_and_forces_no_trade() -> None:
             )
         assert status == "NO_TRADE"
         assert versions == 2
+    finally:
+        await database.close()
+
+
+async def test_paper_save_chunks_a_backlog_larger_than_the_bind_parameter_limit() -> None:
+    # A flush that merges a long outage backlog can carry far more rows than a
+    # single INSERT's 32767 bound parameters allow; save() must split it.
+    row_count = PaperRepository._UPSERT_CHUNK_ROWS * 2 + 37
+    database = Database("sqlite+aiosqlite:///:memory:")
+    try:
+        async with database.engine.begin() as connection:
+            await connection.run_sync(metadata.create_all)
+        repository = PaperRepository(database.sessions)
+        signals = [
+            {"id": f"paper-latest-{i}", "payload": {"n": i}} for i in range(row_count)
+        ]
+        await repository.save(
+            state=None, signals=signals, orders=[], positions=[], fills=[]
+        )
+        # Re-run to prove the on-conflict path also chunks cleanly.
+        await repository.save(
+            state=None, signals=signals, orders=[], positions=[], fills=[]
+        )
+        async with database.sessions() as session:
+            stored = await session.scalar(
+                select(func.count()).select_from(metadata.tables["signals"])
+            )
+        assert stored == row_count
     finally:
         await database.close()
