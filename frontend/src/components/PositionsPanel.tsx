@@ -1,6 +1,8 @@
 import { useMemo } from "react";
-import { BriefcaseBusiness } from "lucide-react";
+import { BriefcaseBusiness, ExternalLink } from "lucide-react";
 import { IconBadge } from "@/components/IconBadge";
+import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
+import { polymarketEventHref } from "@/lib/polymarketLinks";
 import type { PaperAccount, PaperPosition } from "@/lib/types";
 
 function formatUsd(n: number, signed = false): string {
@@ -74,6 +76,8 @@ export function PositionsPanel({
     [positions],
   );
 
+  const metaByMarket = useGammaMarketMeta(ordered.map((p) => p.market_id));
+
   const deployed = Number(account?.deployed ?? 0);
 
   return (
@@ -123,6 +127,8 @@ export function PositionsPanel({
               const readyPct =
                 bestBid == null ? null : Math.round(Math.max(0, Math.min(100, (bestBid / exitPrice) * 100)));
               const pnl = Number(position.unrealized_pnl);
+              const meta = metaByMarket[position.market_id];
+              const href = polymarketEventHref(meta?.eventSlug, meta?.slug);
 
               return (
                 <li
@@ -191,13 +197,32 @@ export function PositionsPanel({
                     </span>
                   </div>
 
-                  {/* Question truncated to one line — full text on hover/expand. */}
-                  <p
-                    className="m-0 mt-1 truncate text-sm text-muted dark:text-muted-inv"
-                    title={position.title}
-                  >
-                    {position.title}
-                  </p>
+                  {/* Question truncated to one line — full text on hover/expand.
+                      Links to the Polymarket event page when we can resolve it. */}
+                  {href ? (
+                    <a
+                      href={href}
+                      target="_blank"
+                      rel="noreferrer"
+                      title={position.title}
+                      className="m-0 mt-1 flex min-w-0 items-center gap-1 text-sm text-muted underline decoration-current/25 underline-offset-2 hover:decoration-current dark:text-muted-inv"
+                    >
+                      <span className="truncate">{position.title}</span>
+                      <ExternalLink
+                        size={11}
+                        strokeWidth={2}
+                        className="icon-muted shrink-0"
+                        aria-hidden
+                      />
+                    </a>
+                  ) : (
+                    <p
+                      className="m-0 mt-1 truncate text-sm text-muted dark:text-muted-inv"
+                      title={position.title}
+                    >
+                      {position.title}
+                    </p>
+                  )}
 
                   <details className="mt-1.5 text-sm">
                     <summary className="label-mono m-0 inline cursor-pointer select-none [&::-webkit-details-marker]:hidden">
