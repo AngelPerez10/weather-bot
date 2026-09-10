@@ -1037,8 +1037,48 @@ def test_rapid_exit_flow_still_required_without_monotonic_confirmation() -> None
 
     signal = engine.signals[-1]
     assert signal.allowed is False
-    assert "rapid_exit_flow_too_slow" in signal.reasons
+    # Without a seal the confirmation gate is the binding one and is what
+    # `/porque` should surface; the rapid-exit reasons are no longer piled on
+    # top once another gate has already refused the signal (2026-09-10 cleanup).
+    assert "monotonic_confirmation_required" in signal.reasons
     assert engine.account(now).open_positions == 0
+
+
+def test_rapid_exit_reasons_are_dropped_when_another_gate_already_blocks() -> None:
+    """`/porque` used to list 5+ rapid-exit lines on every rejected signal even
+    though 0 of 2728 live signals were ever held by that gate alone. Once any
+    other gate has refused the signal, the rapid-exit reasons are noise and are
+    no longer emitted -- `allowed` is unchanged, only the reported reasons are.
+    """
+
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    # Unsealed (report too stale to vouch), no forecast -> the confirmation gate
+    # refuses it. Book is otherwise a silent thin one the rapid-exit gate would
+    # also reject.
+    candidate = _candidate(now, ".95", ".96", bid_size="100", ask_size="100")
+    stale = replace(
+        candidate.extrema, latest_received_at=now - timedelta(seconds=600)
+    )
+    candidate = replace(candidate, extrema=stale, primary_extrema=stale)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=True,
+            paper_monotonic_confirmation_max_arrival_age_seconds=30,
+            paper_require_rapid_exit_book=True,
+            paper_require_fast_exit_path=False,
+            paper_first_mover_enabled=False,
+        )
+    )
+
+    engine.cycle([candidate], now)
+
+    signal = engine.signals[-1]
+    assert signal.allowed is False
+    assert "monotonic_confirmation_required" in signal.reasons
+    assert not any(r.startswith("rapid_exit") for r in signal.reasons)
+    assert "thin_exit_queue_without_real_buy_flow" not in signal.reasons
 
 
 def test_passive_burst_warmup_does_not_open_bootstrap_position() -> None:
@@ -2619,7 +2659,9 @@ def test_hold_to_resolution_still_needs_a_real_margin() -> None:
     signal = engine.signals[-1]
     assert signal.hold_to_resolution_entry is False
     assert signal.allowed is False
-    assert "rapid_exit_book_not_ready" in signal.reasons
+    # The lane declined on margin, so a book-speed gate refuses it -- shown as
+    # the single binding reason now, not buried under the rapid-exit breakdown.
+    assert "fast_exit_path_not_ready" in signal.reasons
 
 
 def test_hold_to_resolution_never_opens_without_a_sealed_extreme() -> None:
@@ -2658,7 +2700,10 @@ def test_hold_to_resolution_can_be_disabled() -> None:
     signal = engine.signals[-1]
     assert signal.hold_to_resolution_entry is False
     assert signal.allowed is False
-    assert "rapid_exit_book_not_ready" in signal.reasons
+    # With the lane off, a book-speed gate refuses the sealed cheap entry; that
+    # is the reason surfaced now (rapid-exit reasons only show when they are the
+    # sole blocker -- 2026-09-10 cleanup).
+    assert "fast_exit_path_not_ready" in signal.reasons
 
 
 def test_passive_history_expiry_matches_a_full_rescan() -> None:

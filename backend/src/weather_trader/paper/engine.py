@@ -2225,6 +2225,38 @@ class PaperTradingEngine:
                 else "not_ready"
             )
         )
+        # Every other gate this signal must also clear. When any of these is
+        # already failing, the rapid-exit book is not the reason the signal is
+        # held -- and 2026-09-10 measurement found that is true for essentially
+        # every blocked signal (0 of 2728 were held by the rapid-exit gate
+        # alone). Emitting the rapid-exit reasons anyway just buried the real
+        # blocker under 5 lines of noise in `/porque` / the diagnostic panel.
+        # So the rapid-exit reasons are reported only when the rapid-exit gate
+        # is genuinely the deciding one. `signal_allowed` below is unchanged --
+        # this only trims what gets shown, never what admits a trade.
+        admissible_except_rapid_exit = bool(
+            (
+                decision.allowed
+                or (probabilistic_entry_ready and probabilistic_decision.allowed)
+            )
+            and not forced_reasons
+            and reference_price >= style_floor
+            and station_matches
+            and confirmation_satisfied
+            and value_confirmation_satisfied
+            and (not prefilled_exit_required or fast_exit_ready)
+            and strict_price_criteria
+            and (
+                not self._settings.paper_require_fast_exit_path
+                or fast_path_ready
+                or hold_to_resolution_entry
+                or probabilistic_book_waiver
+            )
+            and (
+                not self._settings.paper_require_passive_burst
+                or passive_burst_ready
+            )
+        )
         if (
             self._settings.paper_require_rapid_exit_book
             and not rapid_exit_gate_ready
@@ -2235,6 +2267,7 @@ class PaperTradingEngine:
             # outcome makes a thin book exit-speed risk rather than a wrong
             # call. Bounded by paper_sealed_maker_max_order_notional.
             and not sealed_maker_quote
+            and admissible_except_rapid_exit
         ):
             reasons.append("rapid_exit_book_not_ready")
             if not projected_flow_ready:
@@ -2293,23 +2326,7 @@ class PaperTradingEngine:
             else celsius_to_unit(authoritative_extrema.minimum_celsius, candidate.represented.unit)
         )
         signal_allowed = bool(
-            (
-                decision.allowed
-                or (probabilistic_entry_ready and probabilistic_decision.allowed)
-            )
-            and not forced_reasons
-            and reference_price >= style_floor
-            and station_matches
-            and confirmation_satisfied
-            and value_confirmation_satisfied
-            and (not prefilled_exit_required or fast_exit_ready)
-            and strict_price_criteria
-            and (
-                not self._settings.paper_require_fast_exit_path
-                or fast_path_ready
-                or hold_to_resolution_entry
-                or probabilistic_book_waiver
-            )
+            admissible_except_rapid_exit
             and (
                 not self._settings.paper_require_rapid_exit_book
                 or rapid_exit_gate_ready
@@ -2320,10 +2337,6 @@ class PaperTradingEngine:
                 # EMPTY reasons list, which is the least diagnosable state
                 # the engine can produce -- `/porque` has nothing to show.
                 or sealed_maker_quote
-            )
-            and (
-                not self._settings.paper_require_passive_burst
-                or passive_burst_ready
             )
         )
         # 2026-09-09: Denver (4324364, "80-81F" No) and Austin (4325361,
