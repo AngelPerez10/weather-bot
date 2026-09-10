@@ -3,6 +3,7 @@ from __future__ import annotations
 import ssl
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 from sqlalchemy import bindparam, delete, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -28,20 +29,31 @@ def normalize_async_database_url(url: str) -> str:
     return url
 
 
+_LOCAL_HOSTS = {"", "localhost", "127.0.0.1", "::1"}
+
+
 def _asyncpg_connect_args(async_url: str) -> dict[str, object]:
-    """SSL settings asyncpg needs for a managed Postgres that mandates TLS.
+    """SSL settings asyncpg needs to reach a managed Postgres that mandates TLS.
 
     Unlike libpq (psycopg2), asyncpg does **not** negotiate SSL by default and
-    ignores an `sslmode=` query parameter. Render flipped this database to
-    *require* TLS on 2026-09-10, which surfaced as every connection failing with
-    `InvalidAuthorizationSpecificationError: SSL/TLS required` until this was
-    added. We encrypt but do not verify the certificate chain: Render fronts the
-    database with an internal hostname and rotates the leaf cert, so
-    `verify-full` would break on the next rotation for no security gain on a
-    connection that is already inside their network.
+    ignores an `sslmode=` query parameter. When the audit mirror lived on Render
+    it flipped to *require* TLS on 2026-09-10 and every connection began failing
+    with `InvalidAuthorizationSpecificationError: SSL/TLS required` until this
+    was added. We encrypt but do not verify the chain: a managed provider fronts
+    the database with an internal hostname and rotates the leaf cert, so
+    `verify-full` would break on the next rotation for no real gain on a
+    connection already inside the provider network.
+
+    A local database (Unix socket, or TCP to localhost -- the audit mirror moved
+    onto the VPS on 2026-09-10) never speaks TLS: asyncpg raises if handed an
+    SSL context for a Unix socket, and there is nothing to encrypt on loopback.
+    So SSL is attached only for a TCP connection to a remote host.
     """
 
     if not async_url.startswith("postgresql+asyncpg://"):
+        return {}
+    host = urlsplit(async_url).hostname or ""
+    if host.lower() in _LOCAL_HOSTS:
         return {}
     context = ssl.create_default_context()
     context.check_hostname = False
@@ -54,27 +66,31 @@ class Database:
 
     def __init__(self, url: str) -> None:
         async_url = normalize_async_database_url(url)
-        self.engine: AsyncEngine = create_async_engine(
-            async_url,
-            connect_args=_asyncpg_connect_args(async_url),
-            # The managed Postgres side (Render) silently drops idle
-            # connections. pool_pre_ping is what actually covers that: it
-            # validates on checkout and transparently replaces a dead
-            # connection, at the cost of one cheap round trip.
-            pool_pre_ping=True,
-            # Was 180s, which also threw away connections that were in
-            # constant use -- `pool_recycle` ages connections out by wall
-            # clock, not by idleness, and the persistence worker drains its
-            # queue continuously. Measured 2026-09-06 from the VPS: opening a
-            # fresh connection to Render costs **p50 966ms, max 2.2s**, which
-            # is most of the ~1s floor the persistence round trip could never
-            # get under. Recycling every 3 minutes therefore bought nothing
-            # pre_ping was not already providing and paid ~1s for it each
-            # time, plus an extra roll of the dice on Render's intermittent
-            # connection rejections (measured in bursts: 75% in one sample,
-            # 0% in another 20-attempt sample minutes later).
-            pool_recycle=1800,
-        )
+        engine_kwargs: dict[str, object] = {
+            "connect_args": _asyncpg_connect_args(async_url),
+            # pool_pre_ping validates a connection on checkout and transparently
+            # replaces a dead one for one cheap round trip -- against a local
+            # socket that round trip is sub-millisecond, so it stays on.
+            "pool_pre_ping": True,
+        }
+        if async_url.startswith("postgresql"):
+            # Age connections out by wall clock (not idleness); the persistence
+            # worker drains its queue continuously so idle-timeout recycling
+            # never fired anyway.
+            engine_kwargs["pool_recycle"] = 1800
+            # Bound the pool explicitly. The default (5 + 10 overflow) let a
+            # retry storm during a database restart open 15 connections from
+            # this one engine -- most of a small managed instance's
+            # max_connections budget -- which turned a brief provider blip into
+            # a connection-exhaustion outage that outlasted the blip
+            # (2026-09-10 incident). The persistence worker is single-flight and
+            # discovery writes in one short transaction, so a tiny pool is
+            # plenty and caps our blast radius on the shared server. (Skipped
+            # for the SQLite engine the tests use -- its pool rejects these.)
+            engine_kwargs["pool_size"] = 3
+            engine_kwargs["max_overflow"] = 2
+            engine_kwargs["pool_timeout"] = 30
+        self.engine: AsyncEngine = create_async_engine(async_url, **engine_kwargs)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def close(self) -> None:
