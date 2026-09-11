@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import type { DiscoveredMarket, PaperSignal } from "@/lib/types";
-import { Search, ThermometerSun } from "lucide-react";
+import { ExternalLink, Search, ThermometerSun } from "lucide-react";
 import { IconBadge } from "@/components/IconBadge";
+import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
+import { polymarketEventHref } from "@/lib/polymarketLinks";
 
 type Lane = "all" | "max" | "min";
 
@@ -69,6 +71,12 @@ function formatCents(value: string | number | undefined): string {
   return `${(n * 100).toFixed(1)}¢`;
 }
 
+function formatEdge(value: string | number | undefined): string | null {
+  const n = Number(value ?? NaN);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return `+${(n * 100).toFixed(1)}¢`;
+}
+
 export function WeatherMarketsPanel({
   markets,
   signals,
@@ -127,10 +135,13 @@ export function WeatherMarketsPanel({
   }, [filtered, signalByMarket]);
 
   const visible = ordered.slice(0, 80);
+  // Cap Gamma art fetches — the rest still get a Polymarket link from the
+  // discovery slug, just without the market thumbnail.
+  const metaByMarket = useGammaMarketMeta(visible.slice(0, 36).map((m) => m.market_id));
 
   return (
     <section
-      className="station-panel flex h-[min(34rem,70dvh)] min-w-0 flex-col overflow-hidden motion-safe:animate-rise sm:h-[min(40rem,70vh)]"
+      className="station-panel flex h-[min(52rem,88dvh)] min-w-0 flex-col overflow-hidden motion-safe:animate-rise sm:h-[min(60rem,90dvh)]"
       style={{ animationDelay: "160ms" }}
       aria-labelledby="watched-bets-title"
     >
@@ -169,7 +180,7 @@ export function WeatherMarketsPanel({
                   type="button"
                   onClick={() => setLane(item.id)}
                   aria-pressed={on}
-                  className={`chip cursor-pointer border-0 px-3 py-1.5 transition-all duration-200 active:scale-95 ${
+                  className={`chip min-h-9 cursor-pointer border-0 px-3 py-1.5 transition-all duration-200 active:scale-95 ${
                     on
                       ? "bg-edge text-frost shadow-[0_2px_10px_-2px_rgba(31,138,90,0.5)] dark:bg-edge-dark dark:text-frost-dark dark:shadow-[0_2px_10px_-2px_rgba(74,214,154,0.4)]"
                       : "bg-transparent text-muted hover:bg-cold/12 dark:text-muted-inv dark:hover:bg-cold-dark/12"
@@ -182,7 +193,7 @@ export function WeatherMarketsPanel({
           </div>
         </div>
 
-        <label className="mt-3 flex min-w-0 items-center gap-2 rounded-md border border-ink/10 bg-white/50 px-3 py-2.5 transition-all duration-200 focus-within:border-cold/40 focus-within:shadow-[0_0_0_3px_rgba(47,111,159,0.12)] dark:border-white/10 dark:bg-white/[0.04] dark:focus-within:border-cold-dark/40 dark:focus-within:shadow-[0_0_0_3px_rgba(109,179,232,0.14)]">
+        <label className="mt-3 flex min-h-11 min-w-0 items-center gap-2 rounded-md border border-ink/10 bg-white/50 px-3 py-2.5 transition-all duration-200 focus-within:border-cold/40 focus-within:shadow-[0_0_0_3px_rgba(47,111,159,0.12)] dark:border-white/10 dark:bg-white/[0.04] dark:focus-within:border-cold-dark/40 dark:focus-within:shadow-[0_0_0_3px_rgba(109,179,232,0.14)]">
           <Search size={15} className="icon-muted shrink-0" aria-hidden />
           <span className="sr-only">Buscar mercado</span>
           <input
@@ -203,68 +214,157 @@ export function WeatherMarketsPanel({
           </p>
         ) : (
           <ul className="m-0 list-none p-0">
-            {visible.map((market) => {
-            const spec = market.resolution_spec;
-            const signal = signalByMarket.get(market.market_id);
-            const verdict = verdictOf(signal);
-            const toneClass = {
-              edge: "text-edge dark:text-edge-dark",
-              cold: "text-cold dark:text-cold-dark",
-              muted: "text-muted dark:text-muted-inv",
-            }[verdict.tone];
-            const chipClass = {
-              edge: "border-edge/45 bg-edge/10 text-edge dark:border-edge-dark/50 dark:bg-edge-dark/12 dark:text-edge-dark",
-              cold: "border-cold/45 text-cold dark:border-cold-dark/50 dark:text-cold-dark",
-              muted: "border-ink/20 text-muted dark:border-white/15 dark:text-muted-inv",
-            }[verdict.tone];
-            const kind = laneOf(market.question) === "min" ? "Mínima" : "Máxima";
+            {visible.map((market, index) => {
+              const spec = market.resolution_spec;
+              const signal = signalByMarket.get(market.market_id);
+              const verdict = verdictOf(signal);
+              const toneClass = {
+                edge: "text-edge dark:text-edge-dark",
+                cold: "text-cold dark:text-cold-dark",
+                muted: "text-muted dark:text-muted-inv",
+              }[verdict.tone];
+              const chipClass = {
+                edge: "border-edge/45 bg-edge/10 text-edge dark:border-edge-dark/50 dark:bg-edge-dark/12 dark:text-edge-dark",
+                cold: "border-cold/45 bg-cold/8 text-cold dark:border-cold-dark/50 dark:bg-cold-dark/10 dark:text-cold-dark",
+                muted: "border-ink/20 bg-ink/[0.03] text-muted dark:border-white/15 dark:bg-white/[0.04] dark:text-muted-inv",
+              }[verdict.tone];
+              const railClass = {
+                edge: "bg-edge dark:bg-edge-dark",
+                cold: "bg-cold dark:bg-cold-dark",
+                muted: "bg-ink/20 dark:bg-white/20",
+              }[verdict.tone];
+              const kind = laneOf(market.question) === "min" ? "Mínima" : "Máxima";
+              const city = spec?.city || "Ciudad desconocida";
+              const meta = metaByMarket[market.market_id];
+              const href = polymarketEventHref(
+                market.event_slug || meta?.eventSlug,
+                market.slug || meta?.slug,
+              );
+              const marketImage = meta?.image ?? null;
+              const edgeLabel = formatEdge(signal?.net_edge);
+              const readingLabel = signal
+                ? `Lectura observada ${Math.round(Number(signal.observed_extreme))}° en ${signal.station_id}`
+                : "Aún sin lectura evaluada";
 
-            return (
-              <li
-                key={market.market_id}
-                className="station-row grid grid-cols-[3.5rem_minmax(0,1fr)_auto] items-center gap-3 border-b border-ink/8 px-4 py-3 sm:grid-cols-[4rem_minmax(0,1fr)_5.5rem_7rem] sm:gap-4 sm:px-5 dark:border-white/8"
-              >
-                {/* Observed reading — the station's own number, not the contract's. */}
-                <span
-                  className={`font-tape text-right text-base leading-none tabular-nums sm:text-lg ${toneClass}`}
-                  title={
-                    signal
-                      ? `Lectura observada en ${signal.station_id}`
-                      : "Aún sin lectura evaluada"
-                  }
+              return (
+                <li
+                  key={market.market_id}
+                  className="station-row border-b border-ink/8 px-4 py-3 motion-safe:animate-rise sm:px-5 dark:border-white/8"
+                  style={{ animationDelay: `${Math.min(index, 12) * 28}ms` }}
                 >
-                  {signal ? `${Math.round(Number(signal.observed_extreme))}°` : "—"}
-                </span>
+                  <div className="flex gap-3 sm:gap-4">
+                    <span
+                      className={`mt-1 w-0.5 shrink-0 self-stretch rounded-full ${railClass}`}
+                      aria-hidden
+                    />
 
-                <div className="min-w-0">
-                  <p className="m-0 truncate text-sm font-semibold leading-tight">
-                    {spec?.city || "Ciudad desconocida"}
-                  </p>
-                  <p className="meta m-0 truncate" title={market.question}>
-                    {kind} {contractDegree(market.question)}
-                    {spec?.station_id ? ` · ${spec.station_id}` : ""}
-                    <span className="hidden sm:inline">
-                      {" · "}
-                      {sourceHost(spec?.resolution_source)}
-                    </span>
-                  </p>
-                </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="grid grid-cols-[3.25rem_minmax(0,1fr)_auto] items-start gap-3 sm:grid-cols-[3.75rem_minmax(0,1fr)_auto_auto] sm:gap-4">
+                        <span
+                          className={`pt-0.5 text-right font-tape text-xl leading-none tabular-nums sm:text-2xl ${toneClass}`}
+                          title={readingLabel}
+                          aria-label={readingLabel}
+                        >
+                          {signal ? `${Math.round(Number(signal.observed_extreme))}°` : "—"}
+                        </span>
 
-                <div className="hidden text-right sm:block">
-                  <p className="m-0 font-tape text-sm leading-none tabular-nums">
-                    {formatCents(signal?.ask_price)}
-                  </p>
-                  <p className="label-mono m-0 mt-1">{signal?.outcome ?? "—"}</p>
-                </div>
+                        <div className="min-w-0">
+                          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                            {href ? (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={`Abrir mercado de Polymarket: ${city} (nueva pestaña)`}
+                                title={market.question}
+                                className="group inline-flex min-h-7 max-w-full cursor-pointer items-center gap-1 truncate text-sm font-semibold leading-tight text-ink underline decoration-current/25 underline-offset-2 transition-colors duration-150 hover:decoration-current focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost sm:text-[0.95rem] dark:text-ink-inv dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark"
+                              >
+                                <span className="truncate">{city}</span>
+                                <ExternalLink
+                                  size={11}
+                                  strokeWidth={2}
+                                  className="icon-muted shrink-0 opacity-70 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
+                                  aria-hidden
+                                />
+                              </a>
+                            ) : (
+                              <p className="m-0 truncate text-sm font-semibold leading-tight sm:text-[0.95rem]">
+                                {city}
+                              </p>
+                            )}
+                            <span
+                              className={`chip inline-flex min-h-7 items-center justify-center border px-2 py-0.5 text-center ${chipClass}`}
+                            >
+                              {verdict.label}
+                            </span>
+                          </div>
+                          <p className="meta m-0 mt-1 truncate" title={market.question}>
+                            {kind} {contractDegree(market.question)}
+                            {spec?.station_id ? ` · ${spec.station_id}` : ""}
+                            <span className="hidden sm:inline">
+                              {" · "}
+                              {sourceHost(spec?.resolution_source)}
+                            </span>
+                          </p>
 
-                <span
-                  className={`chip inline-flex items-center justify-center border px-2.5 py-1 text-center ${chipClass}`}
-                >
-                  {verdict.label}
-                </span>
-              </li>
-            );
-          })}
+                          {/* Compact Polymarket cue under the station line. */}
+                          <div className="mt-1.5 flex min-w-0 items-center gap-1.5">
+                            {marketImage ? (
+                              <img
+                                src={marketImage}
+                                alt=""
+                                width={16}
+                                height={16}
+                                loading="lazy"
+                                decoding="async"
+                                className="h-4 w-4 shrink-0 border border-ink/10 object-cover dark:border-white/10"
+                              />
+                            ) : null}
+                            {href ? (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={`Abrir en Polymarket: ${market.question} (nueva pestaña)`}
+                                className="meta m-0 min-w-0 truncate cursor-pointer underline decoration-current/20 underline-offset-2 transition-colors duration-150 hover:decoration-current focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-1 focus-visible:ring-offset-frost dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark"
+                                title={market.question}
+                              >
+                                {market.question}
+                              </a>
+                            ) : (
+                              <p className="meta m-0 truncate" title={market.question}>
+                                {market.question}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="hidden min-w-[4.5rem] text-right sm:block">
+                          <p className="m-0 font-tape text-sm leading-none tabular-nums">
+                            {formatCents(signal?.ask_price)}
+                          </p>
+                          <p className="label-mono m-0 mt-1.5">
+                            {signal?.outcome ?? "—"}
+                            {edgeLabel ? (
+                              <span className="ml-1.5 normal-case tracking-normal text-edge dark:text-edge-dark">
+                                {edgeLabel}
+                              </span>
+                            ) : null}
+                          </p>
+                        </div>
+
+                        <div className="text-right sm:hidden">
+                          <p className="m-0 font-tape text-sm tabular-nums">
+                            {formatCents(signal?.ask_price)}
+                          </p>
+                          <p className="label-mono m-0 mt-1">{signal?.outcome ?? "—"}</p>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

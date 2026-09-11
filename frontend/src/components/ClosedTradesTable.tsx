@@ -1,27 +1,46 @@
-import { useMemo } from "react";
-import { ExternalLink, ListChecks } from "lucide-react";
+import { useMemo, useState } from "react";
+import { ChevronLeft, ChevronRight, ExternalLink, ListChecks } from "lucide-react";
 import { IconBadge } from "@/components/IconBadge";
 import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
 import { polymarketEventHref } from "@/lib/polymarketLinks";
 import type { PaperClosedTrade } from "@/lib/types";
+
+const PAGE_SIZE = 10;
 
 function formatCents(price: number): string {
   return `${Math.round(price * 100)}¢`;
 }
 
 export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
-  const recent = useMemo(
+  const sorted = useMemo(
     () =>
-      [...trades]
-        .sort(
-          (a, b) =>
-            new Date(b.closed_at).getTime() - new Date(a.closed_at).getTime(),
-        )
-        .slice(0, 10),
+      [...trades].sort(
+        (a, b) => new Date(b.closed_at).getTime() - new Date(a.closed_at).getTime(),
+      ),
     [trades],
   );
 
-  const metaByMarket = useGammaMarketMeta(recent.map((t) => t.market_id));
+  const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE) || 1);
+  const [page, setPage] = useState(0);
+  // Keep the page in range when the trade list shrinks (reset/refresh).
+  const safePage = Math.min(page, totalPages - 1);
+  if (safePage !== page) setPage(safePage);
+
+  const pageTrades = useMemo(() => {
+    const start = safePage * PAGE_SIZE;
+    return sorted.slice(start, start + PAGE_SIZE);
+  }, [sorted, safePage]);
+
+  const metaByMarket = useGammaMarketMeta(pageTrades.map((t) => t.market_id));
+
+  const total = sorted.length;
+  const rangeStart = total === 0 ? 0 : safePage * PAGE_SIZE + 1;
+  const rangeEnd = Math.min((safePage + 1) * PAGE_SIZE, total);
+  const canPrev = safePage > 0;
+  const canNext = safePage < totalPages - 1 && total > 0;
+
+  const navBtn =
+    "inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center border border-ink/12 bg-transparent text-ink transition-colors duration-150 hover:bg-cold/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent dark:border-white/12 dark:text-ink-inv dark:hover:bg-cold-dark/10 dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark dark:disabled:hover:bg-transparent";
 
   return (
     <section
@@ -36,7 +55,7 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
             <p className="label-mono m-0 mb-1">Historial</p>
             <h2 className="section-title">Redeems cerrados</h2>
             <p className="plain m-0 mt-1.5">
-              Últimas 10 apuestas meteorológicas liquidadas o cerradas.
+              Apuestas meteorológicas liquidadas o cerradas, de 10 en 10.
             </p>
           </div>
         </div>
@@ -55,7 +74,7 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
             </tr>
           </thead>
           <tbody>
-            {recent.map((trade, i) => {
+            {pageTrades.map((trade, i) => {
               const pnl = Number(trade.pnl);
               const win = pnl >= 0;
               const shares = Number(trade.shares);
@@ -130,13 +149,54 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
               );
             })}
           </tbody>
-          {recent.length === 0 && (
+          {total === 0 && (
             <caption className="px-4 py-10 text-center plain text-sm sm:px-5">
               Todavía no hay apuestas cerradas.
             </caption>
           )}
         </table>
       </div>
+
+      {total > 0 ? (
+        <nav
+          className="flex flex-wrap items-center justify-between gap-3 border-t border-ink/8 px-4 py-3 sm:px-5 dark:border-white/8"
+          aria-label="Paginación del historial de redeems"
+        >
+          <p
+            className="meta m-0 tabular-nums"
+            role="status"
+            aria-atomic="true"
+            aria-live="polite"
+          >
+            {rangeStart}–{rangeEnd} de {total.toLocaleString("es-MX")}
+            <span className="mx-1.5" aria-hidden>
+              ·
+            </span>
+            Página {safePage + 1} de {totalPages}
+          </p>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className={navBtn}
+              disabled={!canPrev}
+              aria-label="Página anterior"
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+            >
+              <ChevronLeft size={18} strokeWidth={2} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className={navBtn}
+              disabled={!canNext}
+              aria-label="Página siguiente"
+              onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+            >
+              <ChevronRight size={18} strokeWidth={2} aria-hidden />
+            </button>
+          </div>
+        </nav>
+      ) : null}
     </section>
   );
 }

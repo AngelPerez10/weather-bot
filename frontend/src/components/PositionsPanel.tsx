@@ -82,7 +82,7 @@ export function PositionsPanel({
 
   return (
     <section
-      className="station-panel flex h-[min(34rem,70dvh)] w-full min-w-0 flex-col overflow-hidden motion-safe:animate-rise sm:h-[min(40rem,70vh)]"
+      className="station-panel flex h-[min(52rem,88dvh)] w-full min-w-0 flex-col overflow-hidden motion-safe:animate-rise sm:h-[min(60rem,90dvh)]"
       style={{ animationDelay: "240ms" }}
       aria-label="Posiciones abiertas"
     >
