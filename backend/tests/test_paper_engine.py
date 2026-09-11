@@ -2617,6 +2617,24 @@ def test_profit_scales_full_deploy_limit_without_reserve() -> None:
     assert engine._max_order_notional() == Decimal(13)
 
 
+def test_lane_specific_order_caps_grow_with_profit_same_as_the_general_cap() -> None:
+    """2026-09-11: sealed_maker/hold_to_resolution/monotonic_single_source
+
+    order caps were plain settings, frozen at whatever they were last set
+    to (raised once, 2026-09-10, "apostar más") while realized profit kept
+    growing only the *general* cap past them -- the highest-confidence
+    lanes were the ones stuck unable to size up with the bankroll.
+    """
+
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine.realized_pnl = Decimal(100)
+
+    # Default paper_profit_order_share is 0.10 -- $100 profit grows any
+    # lane's own base by $10, same rate the general cap grows by.
+    assert engine._lane_max_order_notional(Decimal(45)) == Decimal(55)
+    assert engine._lane_max_order_notional(Decimal(0)) == Decimal(10)
+
+
 def test_realized_loss_reduces_dynamic_deploy_limit() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))

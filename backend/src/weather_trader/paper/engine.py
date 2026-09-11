@@ -2635,7 +2635,7 @@ class PaperTradingEngine:
             self._settings.paper_first_mover_single_source_max_order_notional
         )
         single_source_cap = (
-            configured_single_source_cap
+            self._lane_max_order_notional(configured_single_source_cap)
             if (
                 signal.first_mover_tier == "single_source"
                 and configured_single_source_cap is not None
@@ -2656,17 +2656,21 @@ class PaperTradingEngine:
                 else self._max_order_notional()
             ),
             (
-                self._settings.paper_sealed_maker_max_order_notional
+                self._lane_max_order_notional(self._settings.paper_sealed_maker_max_order_notional)
                 if signal.sealed_maker_entry
                 else self._max_order_notional()
             ),
             (
-                self._settings.paper_monotonic_single_source_max_order_notional
+                self._lane_max_order_notional(
+                    self._settings.paper_monotonic_single_source_max_order_notional
+                )
                 if signal.single_source_monotonic_entry
                 else self._max_order_notional()
             ),
             (
-                self._settings.paper_hold_to_resolution_max_order_notional
+                self._lane_max_order_notional(
+                    self._settings.paper_hold_to_resolution_max_order_notional
+                )
                 if signal.hold_to_resolution_entry
                 else self._max_order_notional()
             ),
@@ -3855,6 +3859,23 @@ class PaperTradingEngine:
             self._settings.paper_max_order_notional
             + max(self.realized_pnl, Decimal(0)) * self._settings.paper_profit_order_share
         )
+
+    def _lane_max_order_notional(self, base: Decimal) -> Decimal:
+        """Grow a per-lane order cap at the same rate `_max_order_notional`
+
+        grows the general one. Found 2026-09-11: the per-lane caps
+        (sealed_maker, hold_to_resolution, monotonic_single_source, and
+        first_mover_single_source when separately configured) were plain
+        `Decimal` settings, so raising them on 2026-09-10 ("apostar más")
+        was a one-time bump that then sat frozen while realized profit kept
+        growing the *general* cap right past them -- these lanes carry the
+        highest-confidence signals (sealed/monotonic reads) yet were the
+        ones stuck unable to size up with the bankroll. Same formula,
+        same `paper_profit_order_share`, just anchored to the lane's own
+        base instead of the general one.
+        """
+
+        return base + max(self.realized_pnl, Decimal(0)) * self._settings.paper_profit_order_share
 
     def _min_edge_reference(self, signal: PaperSignal) -> Decimal:
         """The minimum net edge THIS signal's own lane required to authorize
