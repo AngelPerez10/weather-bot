@@ -2875,10 +2875,24 @@ class PaperTradingEngine:
             return None
         queue = Decimal(0) if immediate_entry else candidate.book.bids.get(limit, Decimal(0))
         order_id = self._id(signal.signal_id, "ENTRY", str(limit), str(shares))
+        # 2026-09-11, explicit user request after measuring it: sealed_maker /
+        # hold_to_resolution / single_source_monotonic have the exact same
+        # shape as first_mover -- 0.07% fill rate across 4,272 historical
+        # orders (3 filled), resting at ~0.92-0.99 for the full general TTL
+        # before dying to maker_ttl_expired. Unlike first_mover this lane is
+        # designed to hold through to settlement when it DOES fill, so this
+        # is a deliberate strategy call the user made, not an automatic
+        # extension of the first_mover fix.
+        fast_release_entry = bool(
+            signal.first_mover_tier != "none"
+            or signal.sealed_maker_entry
+            or signal.hold_to_resolution_entry
+            or signal.single_source_monotonic_entry
+        )
         ttl_deadline = now + timedelta(
             seconds=(
                 self._settings.paper_first_mover_order_ttl_seconds
-                if signal.first_mover_tier != "none"
+                if fast_release_entry
                 else self._settings.paper_order_ttl_seconds
             )
         )
@@ -2919,7 +2933,7 @@ class PaperTradingEngine:
                     + timedelta(
                         seconds=(
                             self._settings.paper_first_mover_aggressive_after_seconds
-                            if signal.first_mover_tier != "none"
+                            if fast_release_entry
                             else self._settings.paper_aggressive_after_seconds
                         )
                     )

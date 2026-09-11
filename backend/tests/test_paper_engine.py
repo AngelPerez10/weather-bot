@@ -4284,6 +4284,36 @@ def test_sealed_market_without_an_ask_posts_a_bid_instead_of_refusing() -> None:
     assert order.limit_price == Decimal("0.97")
 
 
+def test_sealed_maker_uses_the_fast_release_clock_too() -> None:
+    """2026-09-11, explicit user request after measuring it: sealed_maker
+
+    rests at the same 0.07%-fill-rate shape as first_mover (3 of 4,272
+    historical orders), so it now shares the same short TTL and immediate
+    aggressive-check instead of tying up cash for the general 300s/5s.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+        )
+    )
+
+    engine.cycle([_one_sided_candidate(now, "0.96")], now)
+
+    signal = engine.signals[-1]
+    assert signal.sealed_maker_entry is True
+    order = _open_entry_order(engine)
+    assert order.expires_at == now + timedelta(
+        seconds=engine._settings.paper_first_mover_order_ttl_seconds
+    )
+    assert order.aggressive_after == now + timedelta(
+        seconds=engine._settings.paper_first_mover_aggressive_after_seconds
+    )
+
+
 def test_sealed_maker_bid_may_exceed_the_old_hardcoded_096_cap() -> None:
     """0.96 sat one tick below where these fills actually happen."""
 
