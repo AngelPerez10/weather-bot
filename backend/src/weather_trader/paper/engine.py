@@ -172,6 +172,8 @@ class PaperTradingEngine:
         self._entered_markets_today_cache: (
             tuple[tuple[int, date], set[str]] | None
         ) = None
+        self._daily_entry_count_cache: tuple[tuple[int, date], int] | None = None
+        self._daily_value_entry_count_cache: tuple[tuple[int, date], int] | None = None
         self.positions: dict[str, PaperPosition] = {}
         self.closed_trades: list[PaperClosedTrade] = []
         self.signals: list[PaperSignal] = []
@@ -243,6 +245,8 @@ class PaperTradingEngine:
         # Anything cached against the previous book would look current.
         self._reserved_for_orders_cache = None
         self._entered_markets_today_cache = None
+        self._daily_entry_count_cache = None
+        self._daily_value_entry_count_cache = None
         # Positions are addressed by market throughout the engine. Restoring
         # them by position_id made an open position impossible to update or
         # close normally after a service restart.
@@ -3738,9 +3742,21 @@ class PaperTradingEngine:
         return reserved
 
     def _daily_entry_count(self, now: datetime) -> int:
+        # Same shape as `_entered_markets_today`: one `astimezone()` per order
+        # over the whole book, and that book never shrinks. Measured
+        # 2026-09-11 on the live VPS profiler as one of the hottest frames on
+        # an already-saturated core -- `_evaluate_entries` calls this (and
+        # `_daily_value_entry_count` below) on every synchronized book
+        # update, not once per cycle, so an unmemoised full scan over
+        # thousands of historical orders repeats constantly. Memoised on the
+        # same (order-book version, operator date) key as its siblings.
         timezone = ZoneInfo(self._settings.paper_trading_timezone)
         target_date = now.astimezone(timezone).date()
-        return sum(
+        key = (self.orders.version, target_date)
+        cached = self._daily_entry_count_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        count = sum(
             1
             for order in self.orders.values()
             if order.purpose == "ENTRY"
@@ -3750,6 +3766,8 @@ class PaperTradingEngine:
                 or order.remaining_shares < order.original_shares
             )
         )
+        self._daily_entry_count_cache = (key, count)
+        return count
 
     def _daily_value_entry_count(self, now: datetime) -> int:
         """Count filled/open lower-priced entries for the operator's day.
@@ -3759,11 +3777,18 @@ class PaperTradingEngine:
         value entry too. Unfilled expired orders do not consume the quota.
         """
 
+        # Same memoisation as `_daily_entry_count` above, same reason. The
+        # value/ceiling settings are fixed for the process's lifetime, so the
+        # (order-book version, date) key is still sufficient.
         timezone = ZoneInfo(self._settings.paper_trading_timezone)
         target_date = now.astimezone(timezone).date()
+        key = (self.orders.version, target_date)
+        cached = self._daily_value_entry_count_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
         value_floor = self._settings.paper_anomaly_entry_ceiling
         value_ceiling = self._settings.paper_fast_entry_floor
-        return sum(
+        count = sum(
             1
             for order in self.orders.values()
             if order.purpose == "ENTRY"
@@ -3774,6 +3799,8 @@ class PaperTradingEngine:
                 or order.remaining_shares < order.original_shares
             )
         )
+        self._daily_value_entry_count_cache = (key, count)
+        return count
 
     def _daily_realized_pnl(self, now: datetime) -> Decimal:
         timezone = ZoneInfo(self._settings.paper_trading_timezone)
