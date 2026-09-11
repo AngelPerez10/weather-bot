@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -43,8 +43,19 @@ class NationalWeatherServiceProvider:
     async def observations_for_day(
         self, station_id: str, local_date: date
     ) -> list[Observation]:
-        start = f"{local_date.isoformat()}T00:00:00+00:00"
-        end = f"{local_date.isoformat()}T23:59:59+00:00"
+        # `local_date` is a station-local calendar day, but this queries by UTC
+        # instant. Every US station sits west of UTC, so local midnight-to-
+        # midnight always falls partly in the UTC day before and, once the
+        # station is far enough west (Pacific, Alaska), partly in the day
+        # after too -- a bare `local_date 00:00-23:59Z` window went blind for
+        # hours at a stretch right after UTC midnight, exactly when a station
+        # like KATL (UTC-4/-5) has already started its new local day but this
+        # query hadn't. Pad a full day on each side; the caller already
+        # filters rows back down to the true local day in the station's own
+        # timezone (`_extrema_from_observations`), so the padding only widens
+        # what gets fetched, never what gets counted.
+        start = f"{(local_date - timedelta(days=1)).isoformat()}T00:00:00+00:00"
+        end = f"{(local_date + timedelta(days=1)).isoformat()}T23:59:59+00:00"
         payload = await self._get(
             f"/stations/{station_id.upper()}/observations", {"start": start, "end": end}
         )

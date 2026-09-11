@@ -102,6 +102,33 @@ async def test_get_retries_transient_server_error_then_succeeds() -> None:
     assert attempts == 3
 
 
+async def test_observations_for_day_pads_the_query_window_across_utc_midnight() -> None:
+    """KATL (UTC-4/-5) 2026-09-11 shape: right after UTC midnight, the station's
+
+    own local day had already started hours earlier, but a bare
+    `local_date 00:00-23:59Z` window queried the wrong UTC day and came back
+    empty -- every hourly-only KATL/KAUS/KDAL/KHOU/KLGA/KMIA/KORD market went
+    blind for hours. The fetch must widen a day on each side so the true
+    local day's rows are always inside what gets requested.
+    """
+
+    seen_params: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_params.update(request.url.params)
+        return httpx.Response(200, json={"features": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://test"
+    ) as client:
+        await NationalWeatherServiceProvider(client).observations_for_day(
+            "KATL", date(2026, 9, 11)
+        )
+
+    assert seen_params["start"] == "2026-09-10T00:00:00+00:00"
+    assert seen_params["end"] == "2026-09-12T23:59:59+00:00"
+
+
 async def test_get_does_not_retry_a_client_error() -> None:
     attempts = 0
 
