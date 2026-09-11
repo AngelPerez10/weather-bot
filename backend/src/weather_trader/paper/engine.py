@@ -2867,7 +2867,13 @@ class PaperTradingEngine:
             return None
         queue = Decimal(0) if immediate_entry else candidate.book.bids.get(limit, Decimal(0))
         order_id = self._id(signal.signal_id, "ENTRY", str(limit), str(shares))
-        ttl_deadline = now + timedelta(seconds=self._settings.paper_order_ttl_seconds)
+        ttl_deadline = now + timedelta(
+            seconds=(
+                self._settings.paper_first_mover_order_ttl_seconds
+                if signal.first_mover_tier != "none"
+                else self._settings.paper_order_ttl_seconds
+            )
+        )
         weather_timestamp = (
             candidate.extrema.latest_observed_at or candidate.extrema.latest_received_at
         )

@@ -879,6 +879,19 @@ class Settings(BaseSettings):
     # checking/crossing the spread without waiting on a race they are
     # measured to never win passively.
     paper_first_mover_aggressive_after_seconds: int = Field(default=0, ge=0, le=120)
+    # Same measurement, applied to the other half of the problem: a
+    # first_mover_* order that does not fill in the first second or two
+    # essentially never fills at all (0% across 13,398 orders, even with the
+    # full paper_order_ttl_seconds=300 to work with) -- but it still reserves
+    # its notional out of the shared deploy budget for the entire wait. That
+    # reservation is what starved a genuinely good, fully-authorized signal
+    # (Singapore, 2026-09-11, allowed=true) of any cash to size an order with
+    # -- 7 first-mover orders were still holding $211 of a $215.82 budget in
+    # reserve, none of which had a realistic chance of ever filling. A much
+    # shorter TTL for this tier only gives up fills that were already
+    # vanishingly unlikely, in exchange for freeing that cash roughly 10x
+    # faster for the next signal that comes along.
+    paper_first_mover_order_ttl_seconds: int = Field(default=30, ge=5, le=300)
     # How far below our own resting bid the best ask has to sit before we treat
     # the book as having re-priced against us and pull the order. An ask below
     # our bid means the market is offering to sell at a price it now considers

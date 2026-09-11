@@ -2529,6 +2529,40 @@ def test_first_mover_crosses_the_spread_immediately_by_default() -> None:
     assert position.average_entry > Decimal("0.97")
 
 
+def test_first_mover_order_expires_on_its_own_shorter_clock() -> None:
+    """2026-09-11: a first-mover order that survives its own first second or
+
+    two essentially never fills at all -- but under the old universal 300s
+    TTL it kept reserving its notional out of the shared deploy budget the
+    whole time anyway. That reservation is what starved a fully-authorized
+    Singapore signal of any cash to size an order with while 7 first-mover
+    orders sat holding $211 of a $215.82 budget, none of them realistically
+    going to fill. Give this tier its own much shorter clock so unfilled
+    reservations free that cash back roughly 10x faster.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            # Isolate the TTL under test from the immediate-cross feature.
+            paper_first_mover_aggressive_after_seconds=120,
+        )
+    )
+    engine.cycle([_candidate(now, ".94", ".95")], now)
+    order = _open_entry_order(engine)
+    assert order.expires_at == now + timedelta(seconds=30)
+
+    still_resting = now + timedelta(seconds=20)
+    engine.cycle([_candidate(still_resting, ".94", ".95")], still_resting)
+    assert engine.orders[order.order_id].status == "OPEN"
+
+    past_ttl = now + timedelta(seconds=31)
+    engine.cycle([_candidate(past_ttl, ".94", ".95")], past_ttl)
+    assert engine.orders[order.order_id].status == "EXPIRED"
+
+
 def test_paper_engine_can_trade_monotonically_certain_yes_outcome() -> None:
     now = datetime(2026, 8, 8, 8, tzinfo=UTC)
     base = _candidate(now, ".94", ".96")
@@ -4006,6 +4040,11 @@ def test_entry_order_outlives_the_old_thirty_second_clock() -> None:
             # `_candidate` is first-mover tiered, so both knobs need pinning.
             paper_aggressive_after_seconds=120,
             paper_first_mover_aggressive_after_seconds=120,
+            # This test is about the order surviving longer than a 30s clock,
+            # not about how long a first-mover reservation should hold cash
+            # (see paper_first_mover_order_ttl_seconds for that) -- pin it
+            # back to a generous window so `later` is still inside it.
+            paper_first_mover_order_ttl_seconds=120,
         )
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)
@@ -4022,7 +4061,11 @@ def test_expired_order_still_books_a_fill_that_printed_while_it_was_live() -> No
 
     Expiring first and discarding the trade batch dropped every fill that
     landed between two ticks -- a silent under-count that gets worse the
-    longer orders rest.
+    longer orders rest. `_candidate` is first-mover tiered, so this now
+    exercises `paper_first_mover_order_ttl_seconds` (30s default) rather
+    than the general 300s -- the point under test (a fill that printed
+    before expiry still counts, even if the batch arrives after) does not
+    depend on which TTL produced that expiry.
     """
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
@@ -4031,9 +4074,9 @@ def test_expired_order_still_books_a_fill_that_printed_while_it_was_live() -> No
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)
     order = _open_entry_order(engine)
-    assert order.expires_at == now + timedelta(seconds=300)
+    assert order.expires_at == now + timedelta(seconds=30)
 
-    hit_at = now + timedelta(seconds=100)
+    hit_at = now + timedelta(seconds=20)
     after_expiry = order.expires_at + timedelta(seconds=30)
     engine.cycle(
         [_candidate(after_expiry, ".94", ".95")],
@@ -4055,8 +4098,10 @@ def test_resting_entry_is_pulled_when_the_book_reprices_below_it() -> None:
             paper_first_mover_primary_confirmation_seconds=0,
             # `_candidate` is first-mover tiered -- hold the aggressive taker
             # leg back so what is under test is the repricing-cancel path,
-            # not the engine crossing the spread first.
+            # not the engine crossing the spread first, and outlive the
+            # test's own `later` mark.
             paper_first_mover_aggressive_after_seconds=120,
+            paper_first_mover_order_ttl_seconds=120,
         )
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)
@@ -4085,6 +4130,7 @@ def test_resting_entry_survives_a_book_that_only_drifts_within_the_margin() -> N
             paper_entry_reprice_cancel_margin=Decimal("0.05"),
             paper_aggressive_after_seconds=120,
             paper_first_mover_aggressive_after_seconds=120,
+            paper_first_mover_order_ttl_seconds=120,
         )
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)
@@ -4106,7 +4152,13 @@ def test_resting_entry_is_pulled_when_the_station_reading_reverses() -> None:
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(
-        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            # About the reversal-cancel path, not how long a first-mover
+            # reservation should hold cash -- outlive the test's `later` mark.
+            paper_first_mover_order_ttl_seconds=120,
+        )
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)
     order = _open_entry_order(engine)
@@ -4141,6 +4193,7 @@ def test_resting_entry_survives_when_only_a_secondary_source_still_seals_it() ->
             paper_first_mover_primary_confirmation_seconds=0,
             paper_aggressive_after_seconds=120,
             paper_first_mover_aggressive_after_seconds=120,
+            paper_first_mover_order_ttl_seconds=120,
         )
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)
