@@ -1294,6 +1294,7 @@ def test_paginate_telegram_blocks_stays_single_message_when_short() -> None:
 
 class _StubReadModel:
     specs: dict[str, ResolutionSpec] = {}
+    markets: dict[str, object] = {}
 
 
 class _StubPaperEngine:

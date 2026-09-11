@@ -14,13 +14,14 @@ from decimal import Decimal
 import pytest
 
 from weather_trader.config import Settings
-from weather_trader.domain.models import ResolutionSpec
+from weather_trader.domain.models import DiscoveredMarket, Outcome, ResolutionSpec, TradeStatus
 from weather_trader.paper.models import PaperOrder, PaperPosition
 from weather_trader.runtime import DiscoveryRuntime, _entry_order_funnel
 
 
 class _StubReadModel:
     specs: dict[str, ResolutionSpec] = {}
+    markets: dict[str, object] = {}
 
 
 class _StubPaperEngine:
@@ -279,6 +280,65 @@ async def test_positions_note_a_buyer_closing_in_on_the_ask() -> None:
 
     assert "comprador acercándose" in combined
     assert "🔻" in combined  # 0.95 < 0.97 entry, still moved against us
+
+
+def _market(market_id: str, slug: str, *, event_slug: str = "") -> DiscoveredMarket:
+    return DiscoveredMarket(
+        market_id=market_id,
+        condition_id="condition",
+        event_id="event",
+        event_slug=event_slug,
+        slug=slug,
+        question="Will the highest temperature in City1 be 30°C on August 30?",
+        description="rules",
+        resolution_source="https://www.weather.gov/wrh/timeseries?site=xxxx",
+        outcomes=(Outcome(label="Yes", token_id="yes"), Outcome(label="No", token_id="no")),
+        restricted=False,
+        accepting_orders=True,
+        rule_hash="a" * 64,
+        status=TradeStatus.RESEARCH_ONLY,
+    )
+
+
+async def test_position_title_links_to_the_polymarket_event() -> None:
+    """2026-09-11, explicit user request: the market name in /posiciones opens
+
+    the market on Polymarket instead of being plain text.
+    """
+
+    now = datetime(2026, 8, 30, 12, tzinfo=UTC)
+    runtime = _positions_runtime({"pos-1": _position(1, now)})
+    runtime._read_model.markets = {  # type: ignore[attr-defined]
+        "market-1": _market(
+            "market-1",
+            "highest-temperature-in-city1-on-august-30-2026-30c",
+        )
+    }
+
+    reply = await runtime._handle_telegram_command("/posiciones")
+    combined = reply if isinstance(reply, str) else "\n".join(reply)
+
+    assert (
+        '<a href="https://polymarket.com/event/'
+        "highest-temperature-in-city1-on-august-30-2026\">"
+    ) in combined
+
+
+async def test_position_title_stays_plain_text_without_a_known_market() -> None:
+    """No market in the read model (or no derivable slug) must never crash
+
+    the command -- it just falls back to plain, unlinked text.
+    """
+
+    now = datetime(2026, 8, 30, 12, tzinfo=UTC)
+    runtime = _positions_runtime({"pos-1": _position(1, now)})
+
+    reply = await runtime._handle_telegram_command("/posiciones")
+    combined = reply if isinstance(reply, str) else "\n".join(reply)
+
+    assert isinstance(reply, str | list)
+    assert "<a href=" not in combined
+    assert "City1 be 30" in combined
 
 
 @pytest.mark.parametrize("command", ["/posiciones", "/diagnostico"])

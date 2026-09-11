@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections import Counter
 from collections.abc import Coroutine, Iterable, Sequence
 from typing import Any
@@ -11,6 +12,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from html import escape
 from time import perf_counter
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -85,6 +87,34 @@ def _telegram_text(value: object) -> str:
     """Escape dynamic market data before sending Telegram HTML."""
 
     return escape(str(value), quote=False)
+
+
+# Mirrors frontend/src/lib/polymarketLinks.ts exactly: Polymarket's website
+# serves the *event* page, not the individual market/bucket page -- and Gamma
+# returns an empty `events` array for these weather markets, so there is
+# usually no event slug to read directly. Every weather market slug is
+# `<event slug>-<bucket>` where the event slug always ends at the
+# `-on-<month>-<day>-<year>` date, so truncating there recovers the event
+# slug the website actually serves. Keep the two patterns in sync.
+_WEATHER_EVENT_SLUG_RE = re.compile(
+    r"^((?:highest|lowest)-temperature-in-[a-z0-9-]+-on-[a-z]+-\d{1,2}-\d{4})(?:-.+)?$"
+)
+
+
+def _weather_event_slug(market_slug: str) -> str | None:
+    match = _WEATHER_EVENT_SLUG_RE.match((market_slug or "").strip())
+    return match.group(1) if match else None
+
+
+def _polymarket_event_href(market: DiscoveredMarket | None) -> str | None:
+    """The Polymarket event URL for a market, or None if no slug is known."""
+
+    if market is None:
+        return None
+    slug = (market.event_slug or "").strip() or _weather_event_slug(market.slug)
+    if not slug:
+        return None
+    return f"https://polymarket.com/event/{quote(slug, safe='')}"
 
 
 # Telegram rejects a message outright past 4096 UTF-16 code units -- the bot
@@ -4318,10 +4348,19 @@ class DiscoveryRuntime:
                 # from the facts, rather than one emoji-labeled line per
                 # individual field -- the same numbers, but scannable instead
                 # of a wall of icons.
+                market_href = _polymarket_event_href(
+                    self._read_model.markets.get(position.market_id)
+                )
+                title_text = f"<i>{_telegram_text(position.title)}</i>"
+                title_line = (
+                    f'<a href="{escape(market_href, quote=True)}">{title_text}</a>'
+                    if market_href
+                    else title_text
+                )
                 blocks.append(
                     [
                         f"<b>{index}. {_telegram_text(position.city)}</b> · {position.outcome}",
-                        f"<i>{_telegram_text(position.title)}</i>",
+                        title_line,
                         "",
                         f"{pnl_icon} <b>{position.unrealized_pnl:+.2f}</b>"
                         f" (<code>{pnl_pct:+.1f}%</code>)"
