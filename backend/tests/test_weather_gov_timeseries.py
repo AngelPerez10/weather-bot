@@ -282,3 +282,57 @@ async def test_hourly_only_fails_closed_when_no_scheduled_report_exists_yet() ->
                 local_date=date(2026, 8, 31),
                 hourly_only=True,
             )
+
+
+def test_requires_exactly_one_of_token_or_api_key() -> None:
+    with pytest.raises(ValueError):
+        WeatherGovTimeseriesProvider()
+    with pytest.raises(ValueError):
+        WeatherGovTimeseriesProvider(token="a", api_key="b")
+
+
+async def test_api_key_mode_exchanges_for_a_token_before_the_first_request() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/auth"):
+            assert request.url.params["apikey"] == "real-account-key"
+            return httpx.Response(200, json={"TOKEN": "exchanged-token"})
+        assert request.url.params["token"] == "exchanged-token"
+        return httpx.Response(200, json=_timeseries_payload("RJTT", [("2026-08-31T04:00:00Z", 24.5)]))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://test"
+    ) as client:
+        provider = WeatherGovTimeseriesProvider(api_key="real-account-key", client=client)
+        extrema = await provider.daily_extrema(
+            station_id="rjtt", timezone="Asia/Tokyo", local_date=date(2026, 8, 31)
+        )
+
+    assert calls == ["/auth", "/stations/timeseries"]
+    assert extrema.maximum_celsius == Decimal("24.5")
+
+
+async def test_api_key_mode_re_exchanges_once_after_a_401() -> None:
+    tokens_issued = ["stale-token", "fresh-token"]
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/auth"):
+            return httpx.Response(200, json={"TOKEN": tokens_issued.pop(0)})
+        if request.url.params["token"] == "stale-token":
+            return httpx.Response(401, json={"error": "expired"})
+        return httpx.Response(200, json=_timeseries_payload("RJTT", [("2026-08-31T04:00:00Z", 24.5)]))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://test"
+    ) as client:
+        provider = WeatherGovTimeseriesProvider(api_key="real-account-key", client=client)
+        extrema = await provider.daily_extrema(
+            station_id="rjtt", timezone="Asia/Tokyo", local_date=date(2026, 8, 31)
+        )
+
+    assert calls == ["/auth", "/stations/timeseries", "/auth", "/stations/timeseries"]
+    assert extrema.maximum_celsius == Decimal("24.5")

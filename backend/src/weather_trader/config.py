@@ -95,6 +95,15 @@ class Settings(BaseSettings):
     weather_gov_timeseries_enabled: bool = True
     weather_gov_timeseries_base_url: str = "https://api.synopticdata.com/v2"
     weather_gov_timeseries_token: str = "7c76618b66c74aee913bdbae4b448bdd"
+    # Opt-in only: when true and `synoptic_token` (a real account key, not the
+    # public token above) is set, this feed authenticates through that account
+    # via /auth instead of the public weather.gov-scoped token -- the same
+    # account already used for US-only corroboration (SynopticObservationProvider).
+    # Default off because the public token already works today and a free-tier
+    # account may not resolve non-US ICAOs at all; flip on to test, and flip
+    # back off (no code change needed) if `paper_intl_timeseries_refresh_error`
+    # shows the account's plan does not cover the stations this feed needs.
+    weather_gov_timeseries_use_synoptic_account: bool = False
     # Full sweep of every international timeseries station. Lowered from 120s:
     # this is the contractual confirmation feed for non-US markets, and 120s of
     # staleness sat in front of every safety wait, so an international entry that

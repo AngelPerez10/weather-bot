@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -9,6 +10,10 @@ import httpx
 
 from .aviation_weather import WeatherProviderError
 from .wunderground import PrimaryDailyExtrema
+
+
+class _AuthExpired(Exception):
+    """Internal signal that an exchanged account token needs a forced refresh."""
 
 
 class WeatherGovTimeseriesProvider:
@@ -34,18 +39,41 @@ class WeatherGovTimeseriesProvider:
     def __init__(
         self,
         *,
-        token: str,
+        token: str | None = None,
+        api_key: str | None = None,
         base_url: str = "https://api.synopticdata.com/v2",
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 10,
     ) -> None:
-        if not token.strip():
-            raise ValueError("weather.gov timeseries token cannot be empty")
-        self._token = token.strip()
+        """Two mutually exclusive auth modes.
+
+        ``token``: the long-lived public token weather.gov's own bundle
+        embeds, scoped to its Origin (see the class docstring) -- the
+        default, no-account path this codebase has run on since launch.
+
+        ``api_key``: a real Synoptic account key. Synoptic keys cannot make
+        data requests directly ("Keys are used to manage tokens" -- their own
+        docs); it is exchanged for a short-lived data token via ``/auth``,
+        mirroring ``SynopticObservationProvider``. Whether this actually
+        resolves non-US ICAOs depends on the account's own plan -- a free
+        tier may be US-only, in which case this mode fails closed with a
+        clear provider error rather than silently reporting nothing.
+        """
+
+        if bool(token) == bool(api_key):
+            raise ValueError(
+                "weather.gov timeseries provider needs exactly one of token or api_key"
+            )
+        self._static_token = token.strip() if token else None
+        self._api_key = api_key.strip() if api_key else None
+        self._token: str | None = self._static_token
+        self._token_lock = asyncio.Lock()
         # The public token is scoped to weather.gov: Synoptic rejects a request
         # that does not carry the weather.gov Origin/Referer with HTTP 403
         # "Invalid request per token rules". Sending the same headers the
         # timeseries viewer's browser sends is what makes the token usable.
+        # Harmless to keep for a real account key too -- Synoptic does not
+        # reject a request for carrying extra headers it does not require.
         self._client = client or httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers={
@@ -63,6 +91,70 @@ class WeatherGovTimeseriesProvider:
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+    async def _get_token(self, *, force_refresh: bool = False) -> str:
+        if self._static_token is not None:
+            return self._static_token
+        async with self._token_lock:
+            if self._token is not None and not force_refresh:
+                return self._token
+            self.request_count += 1
+            try:
+                response = await self._client.get(
+                    "/auth", params={"apikey": self._api_key}
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except httpx.HTTPError as error:
+                raise WeatherProviderError(f"{self.name} token exchange failed") from error
+            except ValueError as error:
+                raise WeatherProviderError(
+                    f"{self.name} token exchange returned invalid JSON"
+                ) from error
+            token = payload.get("TOKEN") if isinstance(payload, dict) else None
+            if not isinstance(token, str) or not token:
+                raise WeatherProviderError(f"{self.name} token exchange omitted TOKEN")
+            self._token = token
+            return token
+
+    async def _request_timeseries(
+        self, icao: str, recent_minutes: int, token: str
+    ) -> dict[str, Any]:
+        self.request_count += 1
+        try:
+            response = await self._client.get(
+                "/stations/timeseries",
+                params={
+                    "stid": icao,
+                    # sea_level_pressure is how the resolution page separates a
+                    # station's scheduled reports from its five-minute interim
+                    # rows: only the official METAR/SPECI rows carry it.
+                    "vars": "air_temp,sea_level_pressure",
+                    "recent": str(recent_minutes),
+                    "obtimezone": "utc",
+                    "units": "temp|C",
+                    "token": token,
+                },
+            )
+        except httpx.HTTPError as error:
+            self.failure_count += 1
+            raise WeatherProviderError(
+                f"{self.name} could not fetch the contract source"
+            ) from error
+        if response.status_code == 401 and self._static_token is None:
+            raise _AuthExpired
+        try:
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPError as error:
+            self.failure_count += 1
+            raise WeatherProviderError(
+                f"{self.name} could not fetch the contract source"
+            ) from error
+        except ValueError as error:
+            self.failure_count += 1
+            raise WeatherProviderError(f"{self.name} returned invalid JSON") from error
+        return payload
 
     async def daily_extrema(
         self,
@@ -95,34 +187,15 @@ class WeatherGovTimeseriesProvider:
         elapsed_minutes = int((now - day_start).total_seconds() // 60)
         recent_minutes = max(120, min(elapsed_minutes + 120, 1600))
 
-        self.request_count += 1
+        token = await self._get_token()
         try:
-            response = await self._client.get(
-                "/stations/timeseries",
-                params={
-                    "stid": icao,
-                    # sea_level_pressure is how the resolution page separates a
-                    # station's scheduled reports from its five-minute interim
-                    # rows: only the official METAR/SPECI rows carry it.
-                    "vars": "air_temp,sea_level_pressure",
-                    "recent": str(recent_minutes),
-                    "obtimezone": "utc",
-                    "units": "temp|C",
-                    "token": self._token,
-                },
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except httpx.HTTPError as error:
-            self.failure_count += 1
-            raise WeatherProviderError(
-                f"{self.name} could not fetch the contract source"
-            ) from error
-        except ValueError as error:
-            self.failure_count += 1
-            raise WeatherProviderError(
-                f"{self.name} returned invalid JSON"
-            ) from error
+            payload = await self._request_timeseries(icao, recent_minutes, token)
+        except _AuthExpired:
+            # Only possible in api_key mode -- a static public token never
+            # raises this, so this never loops against a token that cannot
+            # change.
+            token = await self._get_token(force_refresh=True)
+            payload = await self._request_timeseries(icao, recent_minutes, token)
 
         if not isinstance(payload, dict):
             self.failure_count += 1

@@ -536,14 +536,25 @@ class DiscoveryRuntime:
         # Same contractual role as _nws_weather, for the non-US ("K") stations
         # api.weather.gov cannot serve. Kept in its own cache because the NWS
         # cache is pruned against the K-only key set.
+        use_synoptic_account_for_intl_timeseries = bool(
+            settings.weather_gov_timeseries_use_synoptic_account and synoptic_token
+        )
         self._weather_gov_timeseries = (
             WeatherGovTimeseriesProvider(
-                token=settings.weather_gov_timeseries_token,
+                api_key=synoptic_token if use_synoptic_account_for_intl_timeseries else None,
+                token=(
+                    None
+                    if use_synoptic_account_for_intl_timeseries
+                    else settings.weather_gov_timeseries_token
+                ),
                 base_url=str(settings.weather_gov_timeseries_base_url),
                 timeout_seconds=settings.http_timeout_seconds,
             )
             if settings.weather_gov_timeseries_enabled
-            and settings.weather_gov_timeseries_token.strip()
+            and (
+                use_synoptic_account_for_intl_timeseries
+                or settings.weather_gov_timeseries_token.strip()
+            )
             else None
         )
         self._intl_timeseries_extrema_cache: dict[tuple[str, date], StationExtrema] = {}
