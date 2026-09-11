@@ -865,6 +865,20 @@ class Settings(BaseSettings):
     # thesis breaks; do not raise this without that check in place.
     paper_order_ttl_seconds: int = Field(default=300, ge=10, le=3600)
     paper_aggressive_after_seconds: int = Field(default=5, ge=1, le=120)
+    # first_mover_* rests a passive bid one tick above the current best bid,
+    # hoping a slow seller crosses down to it before the book reprices -- then
+    # waits `paper_aggressive_after_seconds` before it is even allowed to try
+    # crossing the spread itself. Measured 2026-09-11 on the live VPS: 0%
+    # fill rate across 10,803 first_mover_single_source and 2,595
+    # first_mover_two_source orders, every single one dying to
+    # maker_ttl_expired. By the time the 5s delay elapses, the ask has
+    # already moved past what the net-edge check re-verifies at that moment
+    # -- the edge this lane is racing to capture is gone before it is ever
+    # allowed to take it. A separate, shorter default than the general
+    # paper_aggressive_after_seconds lets first-mover lanes go straight to
+    # checking/crossing the spread without waiting on a race they are
+    # measured to never win passively.
+    paper_first_mover_aggressive_after_seconds: int = Field(default=0, ge=0, le=120)
     # How far below our own resting bid the best ask has to sit before we treat
     # the book as having re-priced against us and pull the order. An ask below
     # our bid means the market is offering to sell at a price it now considers

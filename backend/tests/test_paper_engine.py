@@ -2423,6 +2423,10 @@ def test_daily_entry_limit_counts_active_entry_orders() -> None:
             execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_max_open_markets=10,
             paper_daily_entry_limit=1,
+            # This test is about the daily-entry-limit gate, not the
+            # first-mover immediate-cross feature -- hold the resting order
+            # resting so it is still there, as OPEN, to count.
+            paper_first_mover_aggressive_after_seconds=120,
         )
     )
 
@@ -2451,6 +2455,10 @@ def test_zero_daily_entry_limit_allows_multiple_active_entry_orders() -> None:
             execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_max_open_markets=10,
             paper_daily_entry_limit=0,
+            # This test is about the daily-entry-limit gate, not the
+            # first-mover immediate-cross feature -- hold both resting orders
+            # resting so they are still there, as OPEN, to count.
+            paper_first_mover_aggressive_after_seconds=120,
         )
     )
 
@@ -2465,8 +2473,23 @@ def test_zero_daily_entry_limit_allows_multiple_active_entry_orders() -> None:
 
 
 def test_paper_engine_crosses_ask_after_short_maker_window() -> None:
+    """The generic maker window (not the first-mover fast path) still waits.
+
+    `_candidate` is first-mover tiered, so this pins
+    `paper_first_mover_aggressive_after_seconds` back to the old universal
+    default explicitly -- otherwise it would cross immediately (that is
+    exactly what the immediate-cross default now does on purpose) and this
+    test would no longer be exercising a maker window at all.
+    """
+
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_first_mover_aggressive_after_seconds=5,
+        )
+    )
     engine.cycle([_candidate(now, ".95", ".97")], now)
 
     fill_time = now + timedelta(seconds=12)
@@ -2477,6 +2500,33 @@ def test_paper_engine_crosses_ask_after_short_maker_window() -> None:
     position = engine.positions["market-1"]
     assert position.average_entry > Decimal("0.97")
     assert position.cost_basis <= Decimal(12)
+
+
+def test_first_mover_crosses_the_spread_immediately_by_default() -> None:
+    """2026-09-11: measured 0% fill rate on the live VPS across 13,398
+    first_mover_single_source/two_source orders -- every single one died to
+    maker_ttl_expired. By the time the old universal 5s aggressive-after
+    delay elapsed, the ask had already moved past what the net-edge check
+    re-verifies at that moment, so a first-mover order could rest passively
+    but could never win the race it exists to win. The fix: first-mover
+    signals get their own default (0s) instead of waiting on the generic
+    delay, so the very next book update can already cross the spread.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+    )
+    engine.cycle([_candidate(now, ".95", ".97")], now)
+
+    # One second later -- nowhere near the old 5s window -- the very next
+    # book update already finds the resting order eligible to cross.
+    fill_time = now + timedelta(seconds=1)
+    engine.cycle([_candidate(fill_time, ".95", ".97")], fill_time)
+
+    assert engine.account(fill_time).open_positions == 1
+    position = engine.positions["market-1"]
+    assert position.average_entry > Decimal("0.97")
 
 
 def test_paper_engine_can_trade_monotonically_certain_yes_outcome() -> None:
@@ -2503,7 +2553,15 @@ def test_paper_engine_can_trade_monotonically_certain_yes_outcome() -> None:
         book=yes_book,
         outcome="Yes",
     )
-    engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            # About the Yes-outcome path, not the first-mover immediate-cross
+            # feature -- hold the order resting so it is still OPEN to check.
+            paper_first_mover_aggressive_after_seconds=120,
+        )
+    )
 
     engine.cycle([candidate], now)
 
@@ -3670,6 +3728,10 @@ def test_higher_24h_volume_wins_when_two_signals_compete_for_one_slot() -> None:
             execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
             paper_max_open_markets=10,
             paper_daily_entry_limit=1,
+            # About the volume-ranking tiebreak, not the first-mover
+            # immediate-cross feature -- hold the winning order resting so
+            # it is still OPEN to check.
+            paper_first_mover_aggressive_after_seconds=120,
         )
     )
 
@@ -3941,7 +4003,9 @@ def test_entry_order_outlives_the_old_thirty_second_clock() -> None:
             paper_first_mover_primary_confirmation_seconds=0,
             # Hold the aggressive taker leg back so what is under test is the
             # bid resting, not the engine crossing the spread instead.
+            # `_candidate` is first-mover tiered, so both knobs need pinning.
             paper_aggressive_after_seconds=120,
+            paper_first_mover_aggressive_after_seconds=120,
         )
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)
@@ -3986,7 +4050,14 @@ def test_resting_entry_is_pulled_when_the_book_reprices_below_it() -> None:
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(
-        Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0)
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            # `_candidate` is first-mover tiered -- hold the aggressive taker
+            # leg back so what is under test is the repricing-cancel path,
+            # not the engine crossing the spread first.
+            paper_first_mover_aggressive_after_seconds=120,
+        )
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)
     order = _open_entry_order(engine)
@@ -4013,6 +4084,7 @@ def test_resting_entry_survives_a_book_that_only_drifts_within_the_margin() -> N
             paper_first_mover_primary_confirmation_seconds=0,
             paper_entry_reprice_cancel_margin=Decimal("0.05"),
             paper_aggressive_after_seconds=120,
+            paper_first_mover_aggressive_after_seconds=120,
         )
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)
@@ -4068,6 +4140,7 @@ def test_resting_entry_survives_when_only_a_secondary_source_still_seals_it() ->
             execution_mode="paper",
             paper_first_mover_primary_confirmation_seconds=0,
             paper_aggressive_after_seconds=120,
+            paper_first_mover_aggressive_after_seconds=120,
         )
     )
     engine.cycle([_candidate(now, ".94", ".95")], now)

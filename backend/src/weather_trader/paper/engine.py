@@ -2901,7 +2901,14 @@ class PaperTradingEngine:
                 else (
                     now
                     if immediate_entry
-                    else now + timedelta(seconds=self._settings.paper_aggressive_after_seconds)
+                    else now
+                    + timedelta(
+                        seconds=(
+                            self._settings.paper_first_mover_aggressive_after_seconds
+                            if signal.first_mover_tier != "none"
+                            else self._settings.paper_aggressive_after_seconds
+                        )
+                    )
                 )
             ),
             model_probability=signal.model_probability,
