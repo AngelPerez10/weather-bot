@@ -491,6 +491,23 @@ class Settings(BaseSettings):
     paper_probabilistic_entry_exact_bucket_min_local_hour_minimum: int = Field(
         default=9, ge=0, le=23
     )
+    # 2026-09-12 Munich: "highest exactly 22C" Yes, bought at 15:56 local (the
+    # hour floor above had been open for 56 minutes) while the station was
+    # reading 22C -- i.e. ON the number, with the peak not yet behind it. It
+    # printed 23C twenty-four minutes later and the position went to 0.001
+    # (-$4.99). The clock cannot tell "the extreme is in" from "still forming";
+    # the thermometer can: a Yes on an exact bucket now also needs the current
+    # reading to have retreated from the day's extreme by at least this many
+    # degrees (in the market's own unit) and to have stayed there this long.
+    # Across the full record, Yes-on-exact-bucket entries were 19 wins / 1 loss
+    # and still net negative (-$0.87): pennies when right, the whole stake
+    # when wrong, so this population is worth losing early entries on.
+    paper_probabilistic_exact_bucket_reversal_degrees: Decimal = Field(
+        default=Decimal("1"), ge=0, le=5
+    )
+    paper_probabilistic_exact_bucket_reversal_seconds: int = Field(
+        default=1800, ge=0, le=21600
+    )
     # --- Ensemble as an advisory-only aid. Neither setting below can authorize
     # an entry; the monotonic/primary/corroboration/edge/book gates are
     # untouched. They only change polling priority and can *withhold* an

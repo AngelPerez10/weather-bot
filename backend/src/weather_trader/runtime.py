@@ -270,6 +270,7 @@ def _rejection_reason_text(reason: str) -> str:
         "ensemble_local_entry_window_not_open": "ventana horaria local aún cerrada",
         "ensemble_probability_below_threshold": "probabilidad del ensemble bajo el umbral",
         "model_probability_below_threshold": "probabilidad del modelo bajo el umbral",
+        "exact_bucket_peak_not_passed": "bucket exacto: el extremo del día aún no ha pasado",
         "ensemble_forecast_stale": "pronóstico del ensemble rancio",
         "ensemble_forecast_unavailable": "pronóstico del ensemble no disponible",
         "ensemble_bias_capped": "sesgo del ensemble limitado",

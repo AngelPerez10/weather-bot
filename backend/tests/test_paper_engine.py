@@ -5212,3 +5212,96 @@ def test_prune_is_rate_limited() -> None:
     # does nothing yet, even though a stale order exists.
     assert engine._prune_terminal_orders(soon_after) == 0
     assert "old_filled_2" in engine.orders
+
+
+def _exact_bucket_yes_candidate(now: datetime, latest_celsius: Decimal) -> PaperCandidate:
+    """Munich 2026-09-12 shape: 'highest exactly 22C' Yes at 15:56 local with
+    the station reading on the number, 94.8% of the ensemble agreeing."""
+
+    candidate = _candidate(now, ".78", ".79", bid_size="20", ask_size="20")
+    extrema = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(22),
+        minimum_celsius=Decimal(13),
+        latest_temperature_celsius=latest_celsius,
+        latest_received_at=now,
+        latest_observed_at=now - timedelta(minutes=5),
+    )
+    return replace(
+        candidate,
+        token_id="yes",
+        outcome="Yes",
+        represented=QuestionTemperatureRange(
+            lower=Decimal(22), upper=Decimal(22), unit="C", kind="maximum"
+        ),
+        extrema=extrema,
+        primary_extrema=extrema,
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(22),) * 173 + (Decimal(23),) * 9,
+            member_minima_celsius=(Decimal(13),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+
+
+def test_yes_on_exact_bucket_waits_until_the_station_has_left_the_number() -> None:
+    """Munich 2026-09-12: bought 'exactly 22C' Yes while the reading was 22C;
+    it printed 23C 24 minutes later and the stake went to 0.001. The clock
+    window was open; the thermometer said the peak had not passed."""
+
+    settings = Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=False,
+        paper_require_rapid_exit_book=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_min_interval_seconds=0,
+    )
+    # 13:56Z = 15:56 in Europe/Paris, past the 15h exact-bucket hour floor.
+    now = datetime(2026, 8, 7, 13, 56, tzinfo=UTC)
+
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_exact_bucket_yes_candidate(now, Decimal(22))], now)
+    assert engine.account(now).open_positions == 0
+    assert "exact_bucket_peak_not_passed" in engine.signals[-1].reasons
+
+    # A single cooler reading is not a reversal yet: the hold timer starts.
+    engine.cycle([_exact_bucket_yes_candidate(now, Decimal(21))], now)
+    assert engine.account(now).open_positions == 0
+    assert "exact_bucket_peak_not_passed" in engine.signals[-1].reasons
+
+    # Back on the number: the timer resets, so an old cool reading cannot count.
+    later = now + timedelta(minutes=20)
+    engine.cycle([_exact_bucket_yes_candidate(later, Decimal(22))], later)
+    later = later + timedelta(minutes=15)
+    engine.cycle([_exact_bucket_yes_candidate(later, Decimal(21))], later)
+    assert engine.account(later).open_positions == 0
+
+    # 30 minutes clear of the extreme: the peak is behind us, the entry is allowed.
+    later = later + timedelta(minutes=30)
+    engine.cycle([_exact_bucket_yes_candidate(later, Decimal(21))], later)
+    assert "exact_bucket_peak_not_passed" not in engine.signals[-1].reasons
+    assert engine.account(later).open_positions == 1
+
+
+def test_no_on_exact_bucket_is_not_held_by_the_peak_gate() -> None:
+    """The reversal test protects the fragile side only: a No on 'exactly N'
+    wins whenever the extreme lands anywhere else and keeps its existing gates."""
+
+    now = datetime(2026, 8, 7, 13, 56, tzinfo=UTC)
+    candidate = _exact_bucket_yes_candidate(now, Decimal(22))
+    candidate = replace(candidate, token_id="no", outcome="No")
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_probabilistic_entry_enabled=True,
+        )
+    )
+    engine.cycle([candidate], now)
+    assert "exact_bucket_peak_not_passed" not in engine.signals[-1].reasons

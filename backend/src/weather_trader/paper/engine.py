@@ -204,6 +204,10 @@ class PaperTradingEngine:
         # paper_first_mover_primary_confirmation_seconds for that
         # corroboration before it is allowed to fire alone.
         self._primary_pending_since: dict[str, datetime] = {}
+        # token_id -> first time the station reading was seen clear of the
+        # day's extreme for a Yes-on-exact-bucket candidate; see
+        # `_exact_bucket_peak_passed`.
+        self._exact_bucket_reversal_since: dict[str, datetime] = {}
         self._passive_analytics_dirty = False
         self._last_passive_checkpoint_at: datetime | None = None
         self.cash = settings.paper_bankroll
@@ -1898,6 +1902,17 @@ class PaperTradingEngine:
         )
         if exact_bucket and not exact_bucket_window_open:
             reasons.append("exact_bucket_extreme_window_not_open")
+        # Folded into the same flag the probabilistic lane checks below, so
+        # the physical test cannot be waived by any path that honours the
+        # clock one.
+        if (
+            exact_bucket
+            and candidate.outcome == "Yes"
+            and not monotonic_confirmation
+            and not self._exact_bucket_peak_passed(candidate, now)
+        ):
+            reasons.append("exact_bucket_peak_not_passed")
+            exact_bucket_window_open = False
         # The reference trader keeps trading through this exact monotonic
         # requirement: their real fills run 93-99c on a forecast that has not
         # physically sealed yet, not only on already-recorded extremes. This
@@ -2548,6 +2563,40 @@ class PaperTradingEngine:
         return (
             ensemble_probability_for_outcome
             < self._settings.paper_forecast_sanity_veto_min_outcome_probability
+        )
+
+    def _exact_bucket_peak_passed(self, candidate: PaperCandidate, now: datetime) -> bool:
+        """Whether the station says the day's extreme is already behind it.
+
+        For a Yes on "exactly N degrees" the bet only pays if the extreme
+        *lands* on N, so buying while the reading still sits on N (Munich
+        2026-09-12, 22C at 15:56 local, 23C at 16:20) is buying the peak
+        before it has formed. The reversal test: the current reading has
+        retreated from the running extreme by at least
+        `paper_probabilistic_exact_bucket_reversal_degrees` (market unit) and
+        has held there for `..._reversal_seconds`. The hold timer is per
+        token and resets the moment the reading climbs back, so a single
+        cool reading between two warm ones never opens the gate.
+        """
+
+        extrema = candidate.primary_extrema or candidate.extrema
+        latest = extrema.latest_temperature_celsius
+        if latest is None:
+            self._exact_bucket_reversal_since.pop(candidate.token_id, None)
+            return False
+        unit = candidate.represented.unit
+        reading = celsius_to_unit(latest, unit)
+        margin = self._settings.paper_probabilistic_exact_bucket_reversal_degrees
+        if candidate.represented.kind == "maximum":
+            retreated = reading <= celsius_to_unit(extrema.maximum_celsius, unit) - margin
+        else:
+            retreated = reading >= celsius_to_unit(extrema.minimum_celsius, unit) + margin
+        if not retreated:
+            self._exact_bucket_reversal_since.pop(candidate.token_id, None)
+            return False
+        since = self._exact_bucket_reversal_since.setdefault(candidate.token_id, now)
+        return (now - since).total_seconds() >= (
+            self._settings.paper_probabilistic_exact_bucket_reversal_seconds
         )
 
     @staticmethod
