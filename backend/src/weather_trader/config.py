@@ -184,6 +184,23 @@ class Settings(BaseSettings):
     # deliberately slower; real price reaction comes from the public WebSocket.
     paper_cycle_seconds: float = Field(default=1, ge=0.5, le=300)
     paper_book_reconcile_seconds: int = Field(default=30, ge=3, le=300)
+    # 2026-09-12, explicit user request: the in-memory order book never drops
+    # a terminal (FILLED/EXPIRED/CANCELLED) order on its own -- documented as
+    # known debt since 2026-09-06 (see `_VersionedOrders`) -- and today's own
+    # first_mover/sealed-maker speed fix (300s TTL -> 30s) multiplies how many
+    # terminal orders pile up per hour by roughly 10x. Every read of that dict
+    # (`_reserved_for_orders`, `_entered_markets_today`, the daily counts, the
+    # preemption scan, and the checkpoint/API serialization that dominates the
+    # profiler) pays for its full size regardless of whether the old entries
+    # still matter -- measured climbing from ~23k to ~40k orders within one
+    # session and the cycle time from ~100ms to ~5s alongside it. Postgres
+    # already keeps the permanent, unabridged audit trail, so pruning the
+    # live process's own copy loses no history.
+    paper_order_retention_hours: int = Field(default=48, ge=1, le=720)
+    # How often the prune sweep actually runs, independent of the fast
+    # per-cycle cadence -- scanning even the (now smaller) dict every single
+    # cycle would just trade one frequent cost for another.
+    paper_order_prune_seconds: int = Field(default=300, ge=30, le=3600)
     # Keep each public stream small enough to synchronize reliably, while
     # sharding the complete actionable universe across several connections.
     # 400 per connection is what synchronizes reliably; the connection count is

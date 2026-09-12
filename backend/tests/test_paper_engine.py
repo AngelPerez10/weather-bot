@@ -5153,3 +5153,62 @@ def test_preemption_is_rate_limited() -> None:
     soon_after = now + timedelta(seconds=1)
     engine._preempt_for_better_signal(Decimal("0.90"), soon_after)
     assert engine.orders["second_weak"].status == "OPEN"
+
+
+def test_prune_drops_old_terminal_orders_but_keeps_recent_and_open_ones() -> None:
+    """2026-09-12, explicit user request: the orders dict never shrank on its
+
+    own, and today's own faster TTLs (300s -> 30s) made it pile up roughly
+    10x faster, dominating cycle time. Only old, resolved orders go.
+    """
+
+    now = datetime(2026, 9, 12, 12, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    old = now - timedelta(hours=200)
+    recent = now - timedelta(hours=1)
+    engine.orders["old_filled"] = _bare_order(
+        order_id="old_filled", submitted_at=old, reference_score=Decimal(0), status="FILLED"
+    )
+    engine.orders["old_expired"] = _bare_order(
+        order_id="old_expired", submitted_at=old, reference_score=Decimal(0), status="EXPIRED"
+    )
+    engine.orders["old_open"] = _bare_order(
+        order_id="old_open", submitted_at=old, reference_score=Decimal(0), status="OPEN"
+    )
+    engine.orders["recent_cancelled"] = _bare_order(
+        order_id="recent_cancelled",
+        submitted_at=recent,
+        reference_score=Decimal(0),
+        status="CANCELLED",
+    )
+
+    removed = engine._prune_terminal_orders(now)
+
+    assert removed == 2
+    assert "old_filled" not in engine.orders
+    assert "old_expired" not in engine.orders
+    # Still open, no matter how old -- never pruned.
+    assert "old_open" in engine.orders
+    # Terminal but inside the retention window -- kept.
+    assert "recent_cancelled" in engine.orders
+
+
+def test_prune_is_rate_limited() -> None:
+    now = datetime(2026, 9, 12, 12, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    old = now - timedelta(hours=200)
+    engine.orders["old_filled"] = _bare_order(
+        order_id="old_filled", submitted_at=old, reference_score=Decimal(0), status="FILLED"
+    )
+
+    assert engine._prune_terminal_orders(now) == 1
+
+    old2 = now - timedelta(hours=200)
+    engine.orders["old_filled_2"] = _bare_order(
+        order_id="old_filled_2", submitted_at=old2, reference_score=Decimal(0), status="FILLED"
+    )
+    soon_after = now + timedelta(seconds=5)
+    # Within paper_order_prune_seconds (default 300s) of the last sweep --
+    # does nothing yet, even though a stale order exists.
+    assert engine._prune_terminal_orders(soon_after) == 0
+    assert "old_filled_2" in engine.orders

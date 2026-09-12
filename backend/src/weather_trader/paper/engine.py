@@ -175,6 +175,7 @@ class PaperTradingEngine:
         self._daily_entry_count_cache: tuple[tuple[int, date], int] | None = None
         self._daily_value_entry_count_cache: tuple[tuple[int, date], int] | None = None
         self._last_preemption_at: datetime | None = None
+        self._orders_pruned_at: datetime | None = None
         self.positions: dict[str, PaperPosition] = {}
         self.closed_trades: list[PaperClosedTrade] = []
         self.signals: list[PaperSignal] = []
@@ -249,6 +250,7 @@ class PaperTradingEngine:
         self._daily_entry_count_cache = None
         self._daily_value_entry_count_cache = None
         self._last_preemption_at = None
+        self._orders_pruned_at = None
         # Positions are addressed by market throughout the engine. Restoring
         # them by position_id made an open position impossible to update or
         # close normally after a service restart.
@@ -306,6 +308,11 @@ class PaperTradingEngine:
         entry_block_reason: str = "market_stream_disconnected",
     ) -> tuple[bool, tuple[PaperSignal, ...]]:
         decision_time = now or datetime.now(UTC)
+        # Only on the periodic full cycle, never on the much more frequent
+        # per-book-update `market_update` -- rate-limited internally too
+        # (see `_prune_terminal_orders`), so this adds no per-cycle cost of
+        # its own once the backlog it was measured against is cleared.
+        self._prune_terminal_orders(decision_time)
         books = {item.token_id: item.book for item in candidates}
         candidates_by_token = {item.token_id: item for item in candidates}
         market_trades = trades or []
@@ -3933,6 +3940,46 @@ class PaperTradingEngine:
         }
         self._entered_markets_today_cache = (key, entered)
         return entered
+
+    def _prune_terminal_orders(self, now: datetime) -> int:
+        """Drop old, resolved orders from memory -- the dict itself never
+
+        did this on its own (see `_VersionedOrders`), and today's own
+        first_mover/sealed-maker speed fix (300s TTL -> 30s) multiplies how
+        many terminal orders pile up per hour by roughly 10x. Measured
+        2026-09-12: ~23k -> ~40k orders within one session, cycle time
+        ~100ms -> ~5s alongside it, because every read of this dict
+        (`_reserved_for_orders`, `_entered_markets_today`, the daily counts,
+        the preemption scan, and the checkpoint/API serialization that
+        dominated the profiler) pays for the full size regardless of
+        whether the old entries still matter to it.
+
+        Only ever removes orders that are already FILLED/EXPIRED/CANCELLED
+        (nothing still OPEN or PARTIAL is touched) and older than
+        `paper_order_retention_hours`. Postgres already keeps the
+        permanent, unabridged audit trail -- this only shrinks the live
+        process's own working copy, which the daily counts above only ever
+        need "today" of. Rate-limited by `paper_order_prune_seconds` so the
+        sweep itself does not become a per-cycle cost.
+        """
+
+        if (
+            self._orders_pruned_at is not None
+            and (now - self._orders_pruned_at).total_seconds()
+            < self._settings.paper_order_prune_seconds
+        ):
+            return 0
+        self._orders_pruned_at = now
+        cutoff = now - timedelta(hours=self._settings.paper_order_retention_hours)
+        stale_ids = [
+            order_id
+            for order_id, order in self.orders.items()
+            if order.status in {"FILLED", "EXPIRED", "CANCELLED"}
+            and order.submitted_at < cutoff
+        ]
+        for order_id in stale_ids:
+            del self.orders[order_id]
+        return len(stale_ids)
 
     def _deploy_limit(self) -> Decimal:
         # Scale from current locked-in P&L, not the historical peak. A loss
