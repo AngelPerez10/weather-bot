@@ -219,9 +219,21 @@ class AviationWeatherProvider:
     def _observation(
         self, record: Mapping[str, Any], received_at: datetime
     ) -> Observation:
-        observed_at = self._timestamp(record.get("reportTime"))
-        if observed_at is None and record.get("obsTime") is not None:
-            observed_at = datetime.fromtimestamp(int(record["obsTime"]), UTC)
+        # `obsTime` is the actual observation instant (the 1051Z in the coded
+        # text); `reportTime` is the *nominal* hour AWC files it under, rounded
+        # up (11:00Z). Reading the nominal hour used to push every 23:51 local
+        # report into the next local day, so a US station's "today" maximum
+        # started the day at last evening's temperature (KLGA 2026-09-12:
+        # 22.2C from the 0351Z report against an hourly maximum of 21.1C), a
+        # spurious disagreement with the contractual feed every morning.
+        observed_at: datetime | None = None
+        if record.get("obsTime") is not None:
+            try:
+                observed_at = datetime.fromtimestamp(int(record["obsTime"]), UTC)
+            except (TypeError, ValueError, OverflowError, OSError):
+                observed_at = None
+        if observed_at is None:
+            observed_at = self._timestamp(record.get("reportTime"))
         if observed_at is None:
             raise WeatherProviderError(
                 "METAR record did not contain an observation timestamp"

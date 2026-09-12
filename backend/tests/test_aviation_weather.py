@@ -18,11 +18,13 @@ async def test_noaa_provider_preserves_raw_metar_and_provider_timestamps() -> No
                 "value": [
                     {
                         "icaoId": "KJFK",
+                        # AWC files the 1651Z report under the nominal 17:00Z hour.
+                        "obsTime": int(datetime(2026, 8, 7, 16, 51, tzinfo=UTC).timestamp()),
                         "reportTime": "2026-08-07T17:00:00Z",
-                        "receiptTime": "2026-08-07T17:01:00Z",
+                        "receiptTime": "2026-08-07T16:54:00Z",
                         "temp": 32.2,
                         "metarType": "METAR",
-                        "rawOb": "METAR KJFK 071700Z 21010KT",
+                        "rawOb": "METAR KJFK 071651Z 21010KT",
                         "qcField": 0,
                     }
                 ]
@@ -34,9 +36,12 @@ async def test_noaa_provider_preserves_raw_metar_and_provider_timestamps() -> No
     ) as client:
         observation = await AviationWeatherProvider(client).latest_observation("kjfk")
     assert observation.temperature_celsius == Decimal("32.2")
-    assert observation.observed_at == datetime(2026, 8, 7, 17, tzinfo=UTC)
-    assert observation.provider_received_at == datetime(2026, 8, 7, 17, 1, tzinfo=UTC)
-    assert observation.raw_report == "METAR KJFK 071700Z 21010KT"
+    # The actual observation instant, never the rounded-up nominal hour: the
+    # nominal hour put every 23:51 local report into the next local day.
+    assert observation.observed_at == datetime(2026, 8, 7, 16, 51, tzinfo=UTC)
+    assert observation.provider_received_at == datetime(2026, 8, 7, 16, 54, tzinfo=UTC)
+    assert "provider_receipt_before_observation" not in observation.quality_flags
+    assert observation.raw_report == "METAR KJFK 071651Z 21010KT"
     # A coded METAR is an official report, the row an hourly-view market settles on.
     assert observation.hourly_report is True
 
