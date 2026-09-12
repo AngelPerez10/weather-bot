@@ -1416,7 +1416,14 @@ class DiscoveryRuntime:
             except Exception as exc:  # noqa: BLE001 - keep the advisory feed alive
                 self._recent_history_refresh_error = type(exc).__name__
                 logger.warning("Recent-history refresh unavailable: %s", type(exc).__name__)
-            await asyncio.sleep(float(self._settings.recent_history_refresh_seconds))
+            # The task starts before discovery has produced any spec, so the
+            # first pass usually sees no active station; retry on a short
+            # clock until the cache is populated, then settle to the hourly one.
+            await asyncio.sleep(
+                float(self._settings.recent_history_refresh_seconds)
+                if self._recent_extremes_cache
+                else 30.0
+            )
 
     async def _run_synoptic_weather(self) -> None:
         """Poll Synoptic as a second, independent US-station feed.
