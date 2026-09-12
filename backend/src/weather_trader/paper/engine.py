@@ -1675,6 +1675,23 @@ class PaperTradingEngine:
             <= sealed_maker_ceiling
             and (ask is None or ask >= self._settings.paper_exit_final)
         )
+        # A bid we would post strictly below the book's best bid rests behind
+        # every better bid and only fills once all of them are consumed. When
+        # the crowd is already at 0.997-0.999 with thousands queued, that is
+        # not a queue position, it is a lottery ticket that reserves capital
+        # for nothing (see paper_maker_bid_max_gap_below_best_bid).
+        maker_bid_too_far_behind = bool(
+            (anomaly_maker_quote or sealed_maker_quote)
+            and maker_quote is not None
+            and candidate.book.best_bid is not None
+            and self._settings.paper_maker_bid_max_gap_below_best_bid > 0
+            and candidate.book.best_bid - maker_quote
+            > self._settings.paper_maker_bid_max_gap_below_best_bid
+        )
+        if maker_bid_too_far_behind:
+            anomaly_maker_quote = False
+            sealed_maker_quote = False
+            source_reasons.append("maker_bid_too_far_behind_best_bid")
         # Once the station has irreversibly crossed the contract boundary, a
         # small resting maker bid can wait for a temporary CLOB dislocation.
         # Ensemble-only forecasts are always evaluated at the executable ask.

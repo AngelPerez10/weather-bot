@@ -5305,3 +5305,50 @@ def test_no_on_exact_bucket_is_not_held_by_the_peak_gate() -> None:
     )
     engine.cycle([candidate], now)
     assert "exact_bucket_peak_not_passed" not in engine.signals[-1].reasons
+
+
+def test_sealed_maker_skips_a_bid_that_would_rest_far_behind_the_crowd() -> None:
+    """2026-09-12: ~17,000 sealed bids in one day, zero fills -- almost all at
+    ~0.917 under a best bid of 0.997-0.999 with thousands of shares queued,
+    each reserving its notional for its TTL and starving the forecast lane.
+    A bid that far behind is a lottery ticket, not a queue position."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+            paper_maker_bid_max_gap_below_best_bid=Decimal("0.005"),
+        )
+    )
+
+    # Crowd at 0.999 x 5000; at p=0.999 our ceiling lands at 0.99, i.e. 0.009
+    # behind (in production the p=0.95 seals sat at 0.917, 0.08 behind).
+    engine.cycle([_one_sided_candidate(now, "0.999", bid_size="5000")], now)
+    signal = engine.signals[-1]
+    assert signal.sealed_maker_entry is False
+    assert "maker_bid_too_far_behind_best_bid" in signal.reasons
+    assert engine.account(now).open_orders == 0
+    assert engine.account(now).reserved_for_orders == 0
+
+    # Best bid just under our ceiling: we would be next in line, so we post.
+    engine.cycle([_one_sided_candidate(now, "0.96")], now)
+    signal = engine.signals[-1]
+    assert signal.sealed_maker_entry is True
+    assert "maker_bid_too_far_behind_best_bid" not in signal.reasons
+    assert engine.account(now).open_orders == 1
+
+
+def test_maker_bid_gap_check_can_be_disabled_with_zero() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+            paper_maker_bid_max_gap_below_best_bid=Decimal(0),
+        )
+    )
+    engine.cycle([_one_sided_candidate(now, "0.999", bid_size="5000")], now)
+    assert engine.signals[-1].sealed_maker_entry is True

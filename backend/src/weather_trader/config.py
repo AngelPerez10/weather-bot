@@ -863,6 +863,21 @@ class Settings(BaseSettings):
     # same reasoning (and the same bounded notional) as the
     # hold-to-resolution lane. Set enabled=False to restore the old refusal.
     paper_sealed_maker_entry_enabled: bool = True
+    # 2026-09-12: measured over the full order history, this lane had posted
+    # ~17,000 bids in one day and filled none. Almost all of them rested at
+    # ~0.917 in books whose best bid was already 0.997-0.999 with thousands of
+    # shares queued -- the crowd had decided, and a bid 8 cents behind theirs
+    # can only fill after every one of those is consumed. Meanwhile each such
+    # bid reserved its notional for its TTL, and the 13 alive at any moment
+    # held ~$280 of the $300 deploy limit hostage, starving the forecast lane
+    # that produces ~95% of real fills. A resting maker bid is now only posted
+    # when it would sit within this many dollars of the book's best bid, i.e.
+    # actually next in line if the price drifts; anything further behind is a
+    # lottery ticket and is skipped (`maker_bid_too_far_behind_best_bid`).
+    # Zero disables the check.
+    paper_maker_bid_max_gap_below_best_bid: Decimal = Field(
+        default=Decimal("0.02"), ge=0, le=1
+    )
     # 2026-09-10: 25 -> 45 (user's explicit "bet more" call, "moderado" tier).
     # Only ever opens on a monotonic seal, so the same reasoning (and the same
     # size band) as the hold-to-resolution lane.
