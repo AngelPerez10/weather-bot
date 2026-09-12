@@ -1684,7 +1684,7 @@ class PaperTradingEngine:
             (anomaly_maker_quote or sealed_maker_quote)
             and maker_quote is not None
             and candidate.book.best_bid is not None
-            and self._settings.paper_maker_bid_max_gap_below_best_bid > 0
+            and self._settings.paper_maker_bid_skip_when_behind_best_bid
             and candidate.book.best_bid - maker_quote
             > self._settings.paper_maker_bid_max_gap_below_best_bid
         )

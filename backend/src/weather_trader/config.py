@@ -870,13 +870,18 @@ class Settings(BaseSettings):
     # can only fill after every one of those is consumed. Meanwhile each such
     # bid reserved its notional for its TTL, and the 13 alive at any moment
     # held ~$280 of the $300 deploy limit hostage, starving the forecast lane
-    # that produces ~95% of real fills. A resting maker bid is now only posted
-    # when it would sit within this many dollars of the book's best bid, i.e.
-    # actually next in line if the price drifts; anything further behind is a
-    # lottery ticket and is skipped (`maker_bid_too_far_behind_best_bid`).
-    # Zero disables the check.
+    # that produces ~95% of real fills. First cut allowed a 2c gap; the very
+    # next cycle showed 0.99 bids under a 0.999 crowd still reserving $240,
+    # because "close" is not the point -- any bid strictly below the best bid
+    # sits behind the ENTIRE depth at better prices, and when our ceiling is
+    # below what the crowd already pays, that depth is theirs, not ours. A
+    # resting maker bid is now posted only when it would be at or above the
+    # book's best bid (plus this tolerance, default none); otherwise it is
+    # skipped (`maker_bid_too_far_behind_best_bid`). Set the bool to False to
+    # restore the old lottery-ticket behaviour.
+    paper_maker_bid_skip_when_behind_best_bid: bool = True
     paper_maker_bid_max_gap_below_best_bid: Decimal = Field(
-        default=Decimal("0.02"), ge=0, le=1
+        default=Decimal("0"), ge=0, le=1
     )
     # 2026-09-10: 25 -> 45 (user's explicit "bet more" call, "moderado" tier).
     # Only ever opens on a monotonic seal, so the same reasoning (and the same

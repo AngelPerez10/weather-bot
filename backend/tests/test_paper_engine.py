@@ -5319,12 +5319,11 @@ def test_sealed_maker_skips_a_bid_that_would_rest_far_behind_the_crowd() -> None
             execution_mode="paper",
             paper_first_mover_primary_confirmation_seconds=0,
             paper_require_rapid_exit_book=True,
-            paper_maker_bid_max_gap_below_best_bid=Decimal("0.005"),
         )
     )
 
-    # Crowd at 0.999 x 5000; at p=0.999 our ceiling lands at 0.99, i.e. 0.009
-    # behind (in production the p=0.95 seals sat at 0.917, 0.08 behind).
+    # Crowd at 0.999 x 5000; at p=0.999 our ceiling lands at 0.99 -- behind
+    # every share of that depth (in production the p=0.95 seals sat at 0.917).
     engine.cycle([_one_sided_candidate(now, "0.999", bid_size="5000")], now)
     signal = engine.signals[-1]
     assert signal.sealed_maker_entry is False
@@ -5340,14 +5339,14 @@ def test_sealed_maker_skips_a_bid_that_would_rest_far_behind_the_crowd() -> None
     assert engine.account(now).open_orders == 1
 
 
-def test_maker_bid_gap_check_can_be_disabled_with_zero() -> None:
+def test_maker_bid_behind_check_can_be_disabled() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(
         Settings(
             execution_mode="paper",
             paper_first_mover_primary_confirmation_seconds=0,
             paper_require_rapid_exit_book=True,
-            paper_maker_bid_max_gap_below_best_bid=Decimal(0),
+            paper_maker_bid_skip_when_behind_best_bid=False,
         )
     )
     engine.cycle([_one_sided_candidate(now, "0.999", bid_size="5000")], now)
