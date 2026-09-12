@@ -235,6 +235,16 @@ class Settings(BaseSettings):
     # The local aggregate checkpoint keeps the portfolio recoverable while a
     # hosted database is suspended, and the bounded queue prevents an OOM.
     paper_checkpoint_path: str = "/var/lib/weather-trader/paper-state.json"
+    # The observation cache (every METAR/synoptic row of the last 54h) used to
+    # live only in memory, so each restart wiped the day's running extremes
+    # and the secondary sources re-derived "today's minimum" from whatever
+    # arrived after the restart (KAUS 2026-09-12: secondary min 25.6C against
+    # a true 24.0C, hours of spurious primary/secondary disagreement). It is
+    # now snapshotted to its own file on a slow cadence and restored at boot
+    # under the same 54h age cutoff the ingest path applies. Empty string
+    # disables the snapshot (tests).
+    weather_cache_checkpoint_path: str = "/var/lib/weather-trader/weather-cache.json"
+    weather_cache_checkpoint_seconds: int = Field(default=60, ge=5, le=3600)
     # 16 slots overflowed against a ~1.5s hosted-database round trip: bursts of
     # book updates filled the queue faster than it drained and the oldest
     # batches were dropped, leaving gaps in the signal audit trail the

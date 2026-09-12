@@ -64,6 +64,7 @@ async def test_unchanged_station_is_still_reported_from_cache() -> None:
     # than vanish - otherwise the runtime would read the station as unconfirmed.
     assert len(second) == 1
     assert second[0].raw_report == first[0].raw_report
+    assert first[0].hourly_report is True
     assert second[0].observed_at == first[0].observed_at
     assert second[0].received_at >= first[0].received_at
     assert seen[1] == "Fri, 28 Aug 2026 15:39:16 GMT"

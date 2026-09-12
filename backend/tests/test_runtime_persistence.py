@@ -22,6 +22,7 @@ from weather_trader.paper import (
     PaperTradingEngine,
     StationExtrema,
 )
+from weather_trader.paper.checkpoint import PaperCheckpointStore
 from weather_trader.runtime import (
     DiscoveryRuntime,
     _average,
@@ -346,27 +347,42 @@ def test_actionable_signal_event_is_disabled_by_default() -> None:
 async def test_weather_refresh_bootstraps_once_then_fetches_incrementally() -> None:
     now = datetime(2026, 8, 20, 4, tzinfo=UTC)
 
-    class WeatherStub:
-        def __init__(self) -> None:
-            self.calls: list[tuple[tuple[str, ...], int]] = []
+    runtime = _weather_refresh_runtime(now)
 
-        async def observations_for_stations(
-            self, station_ids: list[str], *, hours: int
-        ) -> list[Observation]:
-            self.calls.append((tuple(station_ids), hours))
-            return [
-                Observation(
-                    station_id=station_id,
-                    observed_at=now,
-                    received_at=now,
-                    temperature_original=Decimal(25),
-                    original_unit="C",
-                    temperature_celsius=Decimal(25),
-                    source="test",
-                )
-                for station_id in station_ids
-            ]
+    await runtime._refresh_weather(now)
+    await runtime._refresh_weather(now)
 
+    assert runtime._weather.calls == [(('KDEN',), 48), (('KDEN',), 2)]
+    assert runtime._paper_weather_bootstrap_station_count == 0
+    assert runtime._paper_weather_incremental_station_count == 1
+
+
+class _WeatherRefreshStub:
+    name = "test"
+
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+        self.calls: list[tuple[tuple[str, ...], int]] = []
+
+    async def observations_for_stations(
+        self, station_ids: list[str], *, hours: int
+    ) -> list[Observation]:
+        self.calls.append((tuple(station_ids), hours))
+        return [
+            Observation(
+                station_id=station_id,
+                observed_at=self._now,
+                received_at=self._now,
+                temperature_original=Decimal(25),
+                original_unit="C",
+                temperature_celsius=Decimal(25),
+                source=self.name,
+            )
+            for station_id in station_ids
+        ]
+
+
+def _weather_refresh_runtime(now: datetime) -> DiscoveryRuntime:
     runtime = object.__new__(DiscoveryRuntime)
     runtime._read_model = type(
         "ReadModelStub",
@@ -384,7 +400,7 @@ async def test_weather_refresh_bootstraps_once_then_fetches_incrementally() -> N
             }
         },
     )()
-    runtime._weather = WeatherStub()
+    runtime._weather = _WeatherRefreshStub(now)
     runtime._weather_cache = {}
     runtime._weather_confirmed_at = {}
     runtime._paper_weather_refresh_error = None
@@ -395,13 +411,118 @@ async def test_weather_refresh_bootstraps_once_then_fetches_incrementally() -> N
     runtime._paper_cycle_wakeup = asyncio.Event()
     runtime._paper_weather_bootstrap_station_count = 0
     runtime._paper_weather_incremental_station_count = 0
+    return runtime
+
+
+async def test_weather_refresh_still_bootstraps_when_only_a_fast_lane_row_is_cached() -> None:
+    """The fast METAR/synoptic loops start alongside the main refresh and drop
+    one latest row per station first. That row used to make the station look
+    already bootstrapped, so a restarted process fetched only two hours of
+    history and lost the day's earlier extreme until the next restart."""
+
+    now = datetime(2026, 8, 20, 4, tzinfo=UTC)
+    runtime = _weather_refresh_runtime(now)
+    runtime._weather_cache[("KDEN", now)] = Observation(
+        station_id="KDEN",
+        observed_at=now,
+        received_at=now,
+        temperature_original=Decimal(25),
+        original_unit="C",
+        temperature_celsius=Decimal(25),
+        source="nws_tgftp_metar",
+    )
 
     await runtime._refresh_weather(now)
+
+    assert runtime._weather.calls == [(("KDEN",), 48)]
+    assert runtime._paper_weather_bootstrap_station_count == 1
+
+
+async def test_weather_refresh_refetches_the_gap_after_a_restored_cache() -> None:
+    """A restored snapshot whose newest row for the station is ten hours old
+    gets that gap refetched rather than the flat two-hour incremental window."""
+
+    now = datetime(2026, 8, 20, 4, tzinfo=UTC)
+    runtime = _weather_refresh_runtime(now)
+    stale = now - timedelta(hours=10)
+    runtime._weather_cache[("KDEN", stale)] = Observation(
+        station_id="KDEN",
+        observed_at=stale,
+        received_at=stale,
+        temperature_original=Decimal(25),
+        original_unit="C",
+        temperature_celsius=Decimal(25),
+        source="test",
+    )
+
     await runtime._refresh_weather(now)
 
-    assert runtime._weather.calls == [(('KDEN',), 48), (('KDEN',), 2)]
+    assert runtime._weather.calls == [(("KDEN",), 12)]
     assert runtime._paper_weather_bootstrap_station_count == 0
-    assert runtime._paper_weather_incremental_station_count == 1
+
+
+async def test_weather_cache_snapshot_round_trips_under_the_age_cutoff(tmp_path) -> None:
+    """Restarting no longer wipes the observation history: rows are saved to
+    their own file and reloaded, minus anything older than the 54h the ingest
+    path would already have pruned."""
+
+    now = datetime(2026, 9, 12, 12, tzinfo=UTC)
+    store_path = tmp_path / "weather-cache.json"
+    writer = object.__new__(DiscoveryRuntime)
+    writer._weather_cache_store = PaperCheckpointStore(str(store_path))
+    writer._weather_cache_saved_revision = -1
+    writer._weather_cache_last_saved_at = None
+    writer._weather_cache_revision = 3
+    fresh = now - timedelta(hours=6)
+    ancient = now - timedelta(hours=60)
+    writer._weather_cache = {
+        ("KAUS", fresh): _obs("KAUS", fresh, "24.0", hourly=None),
+        ("KAUS", ancient): _obs("KAUS", ancient, "30.0", hourly=True),
+    }
+
+    await writer._save_weather_cache()
+    assert writer._weather_cache_saved_revision == 3
+    assert store_path.exists()
+    # Nothing changed since: the periodic task must not rewrite the file.
+    written = store_path.stat().st_mtime_ns
+    await writer._save_weather_cache()
+    assert store_path.stat().st_mtime_ns == written
+
+    reader = object.__new__(DiscoveryRuntime)
+    reader._weather_cache_store = PaperCheckpointStore(str(store_path))
+    reader._weather_cache = {}
+    reader._weather_cache_revision = 0
+    reader._weather_cache_saved_revision = -1
+    reader._weather_cache_restored_count = 0
+    await reader._restore_weather_cache(now)
+
+    assert set(reader._weather_cache) == {("KAUS", fresh)}
+    restored = reader._weather_cache[("KAUS", fresh)]
+    assert restored.temperature_celsius == Decimal("24.0")
+    assert restored.received_at == fresh  # never re-stamped as a fresh arrival
+    assert reader._weather_cache_revision == 1
+    assert reader._weather_cache_restored_count == 1
+    assert reader._weather_cache_saved_revision == 1
+
+
+async def test_weather_cache_restore_ignores_a_missing_or_broken_snapshot(tmp_path) -> None:
+    now = datetime(2026, 9, 12, 12, tzinfo=UTC)
+    reader = object.__new__(DiscoveryRuntime)
+    reader._weather_cache = {}
+    reader._weather_cache_revision = 0
+    reader._weather_cache_saved_revision = -1
+    reader._weather_cache_restored_count = 0
+
+    reader._weather_cache_store = PaperCheckpointStore(str(tmp_path / "missing.json"))
+    await reader._restore_weather_cache(now)
+    assert reader._weather_cache == {}
+
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    reader._weather_cache_store = PaperCheckpointStore(str(broken))
+    await reader._restore_weather_cache(now)
+    assert reader._weather_cache == {}
+    assert reader._weather_cache_revision == 0
 
 
 def test_actionable_book_promotes_station_into_hot_weather_lane() -> None:
@@ -1400,6 +1521,39 @@ def test_extrema_from_observations_returns_nothing_without_a_scheduled_report() 
         )
         is None
     )
+
+
+def test_blended_extrema_drops_interim_rows_for_hourly_only_markets() -> None:
+    """KLGA 2026-09-12: every METAR of the day read 19.4C but a 06:10Z
+    five-minute synoptic row read 19C, so the blended secondary extreme sat
+    0.4C under the hourly-filtered NWS primary and the zero-tolerance
+    disagreement veto held the market for hours. An hourly-view market must
+    be judged from the official rows only, exactly like its primary."""
+
+    runtime = object.__new__(DiscoveryRuntime)
+    day = date(2026, 9, 12)
+    metar = _obs("KLGA", datetime(2026, 9, 12, 9, 51, tzinfo=UTC), "19.4", hourly=True)
+    interim = _obs("KLGA", datetime(2026, 9, 12, 6, 10, tzinfo=UTC), "19.0", hourly=None)
+    runtime._weather_cache = {
+        ("KLGA", metar.observed_at): metar,
+        ("KLGA", interim.observed_at): interim,
+    }
+    runtime._weather_cache_revision = 1
+
+    blended = runtime._extrema("KLGA", "UTC", day)
+    hourly = runtime._extrema("KLGA", "UTC", day, hourly_only=True)
+
+    assert blended is not None and blended.minimum_celsius == Decimal("19.0")
+    assert hourly is not None and hourly.minimum_celsius == Decimal("19.4")
+    # The memo keys the flag too; the two answers must not overwrite each other.
+    assert runtime._extrema("KLGA", "UTC", day) is blended
+    assert runtime._extrema("KLGA", "UTC", day, hourly_only=True) is hourly
+
+    # No official row yet for the day: fail closed, never fall back to interim rows.
+    runtime._weather_cache = {("KLGA", interim.observed_at): interim}
+    runtime._weather_cache_revision = 2
+    assert runtime._extrema("KLGA", "UTC", day, hourly_only=True) is None
+    assert runtime._extrema("KLGA", "UTC", day) is not None
 
 
 def test_hourly_only_market_never_falls_back_to_the_unfiltered_metar_cache() -> None:

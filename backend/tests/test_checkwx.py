@@ -43,6 +43,7 @@ async def test_checkwx_batches_latest_metars_and_preserves_raw_precision() -> No
     assert all(len(call.split(",")) <= 25 for call in calls)
     assert len(observations) == 26
     assert observations[0].temperature_celsius == Decimal("15.6")
+    assert observations[0].hourly_report is True
     assert observations[0].observed_at == datetime(2026, 8, 20, 5, tzinfo=UTC)
     assert observations[0].source == "checkwx_metar"
     assert provider.request_count == 2

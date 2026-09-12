@@ -677,7 +677,7 @@ class DiscoveryRuntime:
         self._weather_cache_revision = 0
         self._weather_cache_by_station: dict[str, list[Observation]] = {}
         self._weather_cache_index_revision = -1
-        self._extrema_memo: dict[tuple[str, str, date], StationExtrema | None] = {}
+        self._extrema_memo: dict[tuple[str, str, date, bool], StationExtrema | None] = {}
         self._extrema_memo_revision = -1
         # TWC Currents On Demand is blended data. Keep it outside the execution
         # extrema cache so it can accelerate WU refreshes without silently
@@ -721,6 +721,18 @@ class DiscoveryRuntime:
         self._paper_actionable_station_promotions = 0
         self._paper_checkpoint = PaperCheckpointStore(settings.paper_checkpoint_path)
         self._paper_checkpoint_lock = asyncio.Lock()
+        # Observation history survives restarts through its own snapshot file
+        # (see `weather_cache_checkpoint_path`); it is far bigger than the
+        # portfolio aggregate and changes every few seconds, so it must not
+        # ride along in the per-batch paper checkpoint above.
+        self._weather_cache_store = (
+            PaperCheckpointStore(settings.weather_cache_checkpoint_path)
+            if settings.weather_cache_checkpoint_path
+            else None
+        )
+        self._weather_cache_saved_revision = -1
+        self._weather_cache_restored_count = 0
+        self._weather_cache_last_saved_at: datetime | None = None
         self._paper_persistence_queue: asyncio.Queue[_PaperPersistenceBatch] = asyncio.Queue(
             maxsize=settings.paper_persistence_queue_max_batches
         )
@@ -819,6 +831,7 @@ class DiscoveryRuntime:
             return
         if self._settings.execution_mode is ExecutionMode.PAPER:
             await self._restore_paper()
+            await self._restore_weather_cache(datetime.now(UTC))
             self._telegram_notified_entry_ids = {
                 f"entry-{order.order_id}"
                 for order in self._paper.orders.values()
@@ -880,6 +893,13 @@ class DiscoveryRuntime:
                     asyncio.create_task(
                         self._run_checkwx_corroboration(),
                         name="weather-checkwx-corroboration",
+                    )
+                )
+            if self._weather_cache_store is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_weather_cache_checkpoint(),
+                        name="weather-observation-cache-checkpoint",
                     )
                 )
             self._tasks.append(asyncio.create_task(self._run_paper(), name="weather-paper-shadow"))
@@ -1011,6 +1031,10 @@ class DiscoveryRuntime:
         # out the systemd budget while paper state was still sitting in the
         # queue -- the one thing a SIGKILL must not be allowed to discard.
         await self._drain_persistence()
+        # The producers above are gone, so the observation cache is at rest;
+        # one last snapshot keeps the day's running extremes across the
+        # restart that is about to happen.
+        await self._save_weather_cache(force=True)
 
         for stop_event in self._market_stream_stops:
             stop_event.set()
@@ -1641,7 +1665,15 @@ class DiscoveryRuntime:
                 continue
             represented = self._question_parser.parse(market.question)
             assert spec.local_date is not None
-            extrema = self._extrema(spec.station_id, spec.timezone, spec.local_date)
+            # Judge an hourly-view market from the same rows its contract
+            # reads (see `_compute_extrema`); every other market keeps the
+            # full blended history.
+            extrema = self._extrema(
+                spec.station_id,
+                spec.timezone,
+                spec.local_date,
+                hourly_only=spec.hourly_data_only,
+            )
             no_outcome = next(
                 (item for item in market.outcomes if item.label.casefold() == "no"),
                 None,
@@ -2063,27 +2095,42 @@ class DiscoveryRuntime:
 
     async def _refresh_weather(self, now: datetime) -> None:
         station_ids = self._active_observation_station_ids(now)
-        cached_station_ids = {station_id for station_id, _ in self._weather_cache}
-        bootstrap_station_ids = [
-            station_id for station_id in station_ids if station_id not in cached_station_ids
-        ]
-        incremental_station_ids = [
-            station_id for station_id in station_ids if station_id in cached_station_ids
-        ]
-        self._paper_weather_bootstrap_station_count = len(bootstrap_station_ids)
-        self._paper_weather_incremental_station_count = len(incremental_station_ids)
+        # Only this provider's own rows prove the station's history is loaded.
+        # The fast loops (tgftp/synoptic/checkwx) start alongside this one and
+        # each drops a single *latest* row into the cache first, which used to
+        # make a freshly restarted process treat every station as already
+        # bootstrapped and fetch just two hours -- the day's earlier minimum
+        # was then simply missing until the next restart. The same test sizes
+        # the window after a restore: a station whose newest row is older than
+        # the incremental window gets the gap refetched instead.
+        latest_by_station: dict[str, datetime] = {}
+        for (cached_station, _), observation in self._weather_cache.items():
+            if observation.source != self._weather.name:
+                continue
+            previous = latest_by_station.get(cached_station)
+            if previous is None or observation.observed_at > previous:
+                latest_by_station[cached_station] = observation.observed_at
+        groups: dict[int, list[str]] = {}
+        bootstrap_count = 0
+        for station_id in station_ids:
+            latest = latest_by_station.get(station_id)
+            if latest is None:
+                hours = 48
+                bootstrap_count += 1
+            else:
+                gap_hours = (now - latest).total_seconds() / 3600
+                hours = max(2, min(48, int(gap_hours) + 2))
+            groups.setdefault(hours, []).append(station_id)
+        self._paper_weather_bootstrap_station_count = bootstrap_count
+        self._paper_weather_incremental_station_count = len(station_ids) - bootstrap_count
 
         async def fetch_group(ids: list[str], hours: int) -> list[Observation]:
             if not ids:
                 return []
             return await self._weather.observations_for_stations(ids, hours=hours)
 
-        groups = [
-            (bootstrap_station_ids, 48),
-            (incremental_station_ids, 2),
-        ]
         results = await asyncio.gather(
-            *(fetch_group(ids, hours) for ids, hours in groups if ids),
+            *(fetch_group(ids, hours) for hours, ids in sorted(groups.items()) if ids),
             return_exceptions=True,
         )
         observations: list[Observation] = []
@@ -3003,27 +3050,56 @@ class DiscoveryRuntime:
             self._weather_cache_index_revision = revision
         return self._weather_cache_by_station.get(station_id, [])
 
-    def _extrema(self, station_id: str, timezone: str, target_date: date) -> StationExtrema | None:
+    def _extrema(
+        self,
+        station_id: str,
+        timezone: str,
+        target_date: date,
+        *,
+        hourly_only: bool = False,
+    ) -> StationExtrema | None:
         revision = getattr(self, "_weather_cache_revision", 0)
         if getattr(self, "_extrema_memo_revision", None) != revision:
             self._extrema_memo = {}
             self._extrema_memo_revision = revision
-        memo_key = (station_id, timezone, target_date)
+        memo_key = (station_id, timezone, target_date, hourly_only)
         cached = self._extrema_memo.get(memo_key, _MISSING)
         if cached is not _MISSING:
             return cached  # type: ignore[return-value]
-        result = self._compute_extrema(station_id, timezone, target_date)
+        result = self._compute_extrema(
+            station_id, timezone, target_date, hourly_only=hourly_only
+        )
         self._extrema_memo[memo_key] = result
         return result
 
     def _compute_extrema(
-        self, station_id: str, timezone: str, target_date: date
+        self,
+        station_id: str,
+        timezone: str,
+        target_date: date,
+        *,
+        hourly_only: bool = False,
     ) -> StationExtrema | None:
+        """Blend every cached provider's rows for one local day.
+
+        ``hourly_only`` keeps only rows flagged as official reports
+        (METAR/SPECI text, or an api.weather.gov row carrying one), the way
+        the contractual feed is already filtered for markets that settle on
+        the resolution page's "Show Hourly Data" view. Without it the
+        five-minute synoptic readings in the same cache set the day's extreme
+        (KLGA 2026-09-12: 19C from a 06:10Z sensor row while every METAR of
+        the day read 19.4C), and the zero-tolerance primary/secondary check
+        then vetoed the market for hours over a difference the contract
+        itself never sees. A feed that cannot tell (``hourly_report`` None)
+        is dropped, and a day with no official row yet yields nothing.
+        """
+
         timezone_info = ZoneInfo(timezone)
         rows = [
             item
             for item in self._weather_rows_for_station(station_id)
             if item.observed_at.astimezone(timezone_info).date() == target_date
+            and (not hourly_only or item.hourly_report is True)
         ]
         if not rows:
             return None
@@ -3262,6 +3338,93 @@ class DiscoveryRuntime:
             f" · hace <code>{_short_duration(age)}</code>"
             f" ({_telegram_text(extrema.station_id)}){peak_note}",
         )
+
+    async def _restore_weather_cache(self, now: datetime) -> None:
+        """Reload the observation history snapshot written by the previous run.
+
+        Rows are re-validated as `Observation` and subjected to the same 54h
+        `observed_at` cutoff `_ingest_weather_observations` enforces, so a
+        stale or hand-edited file can only ever contribute rows the live feeds
+        would have kept anyway. `received_at` is preserved as recorded: a
+        restored row is old news, and must never look like a fresh first-mover
+        arrival to the engine.
+        """
+
+        if self._weather_cache_store is None:
+            return
+        try:
+            payload = await self._weather_cache_store.load()
+        except (OSError, TypeError, ValueError):
+            logger.exception("Weather observation cache snapshot is invalid; ignoring it")
+            return
+        if not payload:
+            return
+        raw_rows = payload.get("observations")
+        if not isinstance(raw_rows, list):
+            logger.warning("Weather observation cache snapshot has no observation list")
+            return
+        cutoff = now - timedelta(hours=54)
+        restored = 0
+        for raw in raw_rows:
+            try:
+                observation = Observation.model_validate(raw)
+            except (TypeError, ValueError):
+                continue
+            if observation.observed_at < cutoff:
+                continue
+            key = (observation.station_id.upper(), observation.observed_at)
+            if key in self._weather_cache:
+                continue
+            self._weather_cache[key] = observation
+            restored += 1
+        if restored:
+            self._weather_cache_revision = getattr(self, "_weather_cache_revision", 0) + 1
+        self._weather_cache_restored_count = restored
+        # Everything on disk is already in memory; the next save only happens
+        # once a live feed changes something.
+        self._weather_cache_saved_revision = self._weather_cache_revision
+        logger.info(
+            "Restored %d of %d cached observations from %s",
+            restored,
+            len(raw_rows),
+            str(payload.get("checkpointed_at")),
+        )
+
+    async def _save_weather_cache(self, *, force: bool = False) -> None:
+        if self._weather_cache_store is None:
+            return
+        revision = getattr(self, "_weather_cache_revision", 0)
+        if not force and revision == self._weather_cache_saved_revision:
+            return
+        # Serialising a few thousand pydantic rows takes tens of milliseconds;
+        # keep it off the trading loop.
+        rows = list(self._weather_cache.values())
+
+        def _dump() -> dict[str, object]:
+            return {
+                "checkpointed_at": datetime.now(UTC).isoformat(),
+                "observations": [row.model_dump(mode="json") for row in rows],
+            }
+
+        try:
+            payload = await asyncio.to_thread(_dump)
+            await self._weather_cache_store.save(payload)
+        except OSError:
+            logger.exception("Weather observation cache snapshot write failed")
+            return
+        self._weather_cache_saved_revision = revision
+        self._weather_cache_last_saved_at = datetime.now(UTC)
+
+    async def _run_weather_cache_checkpoint(self) -> None:
+        interval = float(self._settings.weather_cache_checkpoint_seconds)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self._save_weather_cache()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # keep the snapshot task alive
+                logger.exception("Weather observation cache snapshot failed")
 
     async def _restore_paper(self) -> None:
         payload: dict[str, object] | None = None
@@ -4899,6 +5062,13 @@ class DiscoveryRuntime:
             ),
             "paper_weather_source_counts": ",".join(
                 f"{source}:{count}" for source, count in weather_source_counts.most_common()
+            ),
+            "paper_weather_cache_count": len(self._weather_cache),
+            "paper_weather_cache_restored_count": self._weather_cache_restored_count,
+            "paper_weather_cache_last_saved_at": (
+                self._weather_cache_last_saved_at.isoformat()
+                if self._weather_cache_last_saved_at
+                else None
             ),
             "paper_fast_weather_source": (
                 self._fast_weather.name if self._fast_weather is not None else None

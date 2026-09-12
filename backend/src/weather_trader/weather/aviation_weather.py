@@ -244,6 +244,10 @@ class AviationWeatherProvider:
             report_type=str(record.get("metarType") or "METAR"),
             raw_report=str(record.get("rawOb")) if record.get("rawOb") else None,
             quality_flags=tuple(flags),
+            # A METAR/SPECI is the official coded report -- the very row the
+            # resolution page's "Show Hourly Data" view keeps -- never one of
+            # the interim five-minute sensor readings that view drops.
+            hourly_report=True,
         )
 
     @staticmethod

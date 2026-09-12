@@ -156,6 +156,9 @@ class CheckWxObservationProvider:
             raw_report=raw_report,
             quality_flags=tuple(flags),
             corrected="correction" in flags,
+            # Coded METAR/SPECI text is the official report the resolution
+            # page's hourly view keeps, never an interim five-minute reading.
+            hourly_report=True,
         )
 
     def requests_per_refresh(self, station_count: int) -> int:

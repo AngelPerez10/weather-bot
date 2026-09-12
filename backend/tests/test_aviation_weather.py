@@ -37,6 +37,8 @@ async def test_noaa_provider_preserves_raw_metar_and_provider_timestamps() -> No
     assert observation.observed_at == datetime(2026, 8, 7, 17, tzinfo=UTC)
     assert observation.provider_received_at == datetime(2026, 8, 7, 17, 1, tzinfo=UTC)
     assert observation.raw_report == "METAR KJFK 071700Z 21010KT"
+    # A coded METAR is an official report, the row an hourly-view market settles on.
+    assert observation.hourly_report is True
 
 
 def test_noaa_provider_chunks_and_retries_transient_failures() -> None:
