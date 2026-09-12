@@ -1584,3 +1584,51 @@ def test_hourly_only_market_never_falls_back_to_the_unfiltered_metar_cache() -> 
         )
         is not None
     )
+
+
+async def test_recent_history_groups_completed_local_days_and_drops_today() -> None:
+    """The week of completed daily extremes is built per station in its own
+    local time, newest first, and never includes the running day."""
+
+    now = datetime(2026, 9, 12, 16, tzinfo=UTC)  # 11:00 in America/Panama
+    runtime = _weather_refresh_runtime(now)
+    runtime._settings = Settings(execution_mode="paper")
+    runtime._read_model.specs["market"] = ResolutionSpec(
+        market_id="market",
+        station_id="MPMG",
+        timezone="America/Panama",
+        local_date=now.date(),
+        original_rules="rules",
+        rules_hash="hash",
+    )
+    runtime._recent_extremes_cache = {}
+    runtime._recent_history_refreshed_at = None
+    runtime._recent_history_refresh_error = None
+
+    class Archive(_WeatherRefreshStub):
+        async def observations_for_stations(self, station_ids, *, hours):
+            self.calls.append((tuple(station_ids), hours))
+            rows = []
+            # 2026-09-08 local: 34C at 19:00Z (14:00 local); 2026-09-11: 32C;
+            # today (12th) 31C at 16:00Z must be excluded; and a 04:00Z row on
+            # the 12th is still the 11th locally (23:00) so it belongs there.
+            for when, temp in (
+                (datetime(2026, 9, 8, 19, tzinfo=UTC), "34"),
+                (datetime(2026, 9, 8, 9, tzinfo=UTC), "26"),
+                (datetime(2026, 9, 11, 19, tzinfo=UTC), "32"),
+                (datetime(2026, 9, 12, 4, tzinfo=UTC), "27"),
+                (datetime(2026, 9, 12, 16, tzinfo=UTC), "31"),
+            ):
+                rows.append(_obs("MPMG", when, temp, hourly=True))
+            return rows
+
+    runtime._weather = Archive(now)
+
+    await runtime._refresh_recent_history(now)
+
+    assert runtime._weather.calls == [(("MPMG",), 8 * 24)]
+    assert runtime._recent_extremes_cache["MPMG"] == (
+        (date(2026, 9, 11), Decimal("32"), Decimal("27")),
+        (date(2026, 9, 8), Decimal("34"), Decimal("26")),
+    )
+    assert runtime._recent_history_refreshed_at == now

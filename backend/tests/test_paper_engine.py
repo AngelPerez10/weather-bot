@@ -5351,3 +5351,103 @@ def test_maker_bid_behind_check_can_be_disabled() -> None:
     )
     engine.cycle([_one_sided_candidate(now, "0.999", bid_size="5000")], now)
     assert engine.signals[-1].sealed_maker_entry is True
+
+
+def _threshold_no_candidate(
+    now: datetime, recent: tuple[tuple[date, Decimal, Decimal], ...]
+) -> PaperCandidate:
+    """Panama 2026-09-12 shape: 'highest 33C or higher' No on a 98% ensemble,
+    bought at 0.86 with the station at 31C mid-morning."""
+
+    candidate = _candidate(now, ".85", ".86", bid_size="20", ask_size="20")
+    extrema = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(31),
+        minimum_celsius=Decimal(26),
+        latest_temperature_celsius=Decimal(31),
+        latest_received_at=now,
+        latest_observed_at=now - timedelta(minutes=5),
+    )
+    return replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(33), upper=None, unit="C", kind="maximum"
+        ),
+        extrema=extrema,
+        primary_extrema=extrema,
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal("31.3"),) * 178 + (Decimal(33),) * 4,
+            member_minima_celsius=(Decimal(26),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+        recent_daily_extremes=recent,
+    )
+
+
+def test_no_bet_is_vetoed_when_the_station_hit_the_bin_this_week() -> None:
+    """Panama 2026-09-12: the ensemble said 98% 'stays under 33C' while MPMG
+    had printed 34C four days earlier. A forecast that confident against the
+    station's own recent week does not earn a forecast-lane entry; only a
+    sealed reading may take that side."""
+
+    settings = Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=False,
+        paper_require_rapid_exit_book=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_min_interval_seconds=0,
+    )
+    now = datetime(2026, 8, 7, 16, tzinfo=UTC)
+    week = tuple(
+        (date(2026, 8, 6) - timedelta(days=i), Decimal(m), Decimal(26))
+        for i, m in enumerate((31, 32, 31, 34, 32, 31, 30))
+    )
+
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_threshold_no_candidate(now, week)], now)
+    assert engine.account(now).open_positions == 0
+    assert "recent_history_contradicts_forecast" in engine.signals[-1].reasons
+
+    # Same week without the 34C day: the veto has nothing to say.
+    calm = tuple((d, Decimal(31), lo) for d, _, lo in week)
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_threshold_no_candidate(now, calm)], now)
+    assert "recent_history_contradicts_forecast" not in engine.signals[-1].reasons
+    assert engine.account(now).open_positions == 1
+
+    # Only the configured window counts: the 34C day is the 4th newest, so a
+    # 3-day window ignores it.
+    engine = PaperTradingEngine(replace_settings(settings, paper_probabilistic_recent_history_days=3))
+    engine.cycle([_threshold_no_candidate(now, week)], now)
+    assert "recent_history_contradicts_forecast" not in engine.signals[-1].reasons
+
+
+def replace_settings(settings: Settings, **overrides: object) -> Settings:
+    return settings.model_copy(update=overrides)
+
+
+def test_recent_history_veto_rounds_to_the_market_unit_and_spares_yes_bets() -> None:
+    """A 32.6C day rounds to 33 the way settlement rounds, so it counts; and a
+    Yes bet is never judged by the bin missing on other days."""
+
+    now = datetime(2026, 8, 7, 16, tzinfo=UTC)
+    settings = Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=False,
+        paper_probabilistic_entry_enabled=True,
+    )
+    week = ((date(2026, 8, 6), Decimal("32.6"), Decimal(26)),)
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_threshold_no_candidate(now, week)], now)
+    assert "recent_history_contradicts_forecast" in engine.signals[-1].reasons
+
+    yes = replace(_threshold_no_candidate(now, week), token_id="yes", outcome="Yes")
+    engine = PaperTradingEngine(settings)
+    engine.cycle([yes], now)
+    assert "recent_history_contradicts_forecast" not in engine.signals[-1].reasons

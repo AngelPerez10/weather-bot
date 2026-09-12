@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     synoptic_base_url: str = "https://api.synopticdata.com/v2"
     synoptic_token: SecretStr | None = None
     synoptic_refresh_seconds: int = Field(default=60, ge=15, le=900)
+    # How often the per-station week of completed daily extremes (the input
+    # to `recent_history_contradicts_forecast`) is rebuilt from the METAR
+    # archive. Completed days do not change, so once an hour is plenty.
+    recent_history_refresh_seconds: int = Field(default=3600, ge=300, le=86400)
     # api.weather.gov is the data behind the weather.gov timeseries page that
     # those markets name as their resolution source, and it publishes roughly
     # every five minutes instead of the METAR half-hour. It is contractual for
@@ -502,6 +506,18 @@ class Settings(BaseSettings):
     # Across the full record, Yes-on-exact-bucket entries were 19 wins / 1 loss
     # and still net negative (-$0.87): pennies when right, the whole stake
     # when wrong, so this population is worth losing early entries on.
+    # 2026-09-12 Panama: "highest 33C or higher" No, bought on a 98% ensemble
+    # while the same station had printed 34C four days earlier. A forecast
+    # that confident against a climate that contradicted it this week does
+    # not deserve that confidence, and the user's standing rule is that one
+    # loss erases twenty wins. A probabilistic-lane No is now vetoed when the
+    # station's own extreme on any of the last N local days would have made
+    # the Yes side true (`recent_history_contradicts_forecast`). Sealed
+    # entries are untouched: a recorded, irreversible reading is evidence of
+    # a different order than a forecast. Days are counted in the station's
+    # local time and never include the market's own day (that is what the
+    # live extrema are for). Zero days disables.
+    paper_probabilistic_recent_history_days: int = Field(default=7, ge=0, le=30)
     paper_probabilistic_exact_bucket_reversal_degrees: Decimal = Field(
         default=Decimal("1"), ge=0, le=5
     )

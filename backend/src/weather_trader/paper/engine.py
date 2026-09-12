@@ -75,6 +75,11 @@ class PaperCandidate:
     outcome: Literal["Yes", "No"] = "No"
     tick_size: Decimal = Decimal("0.01")
     min_order_size: Decimal = Decimal(5)
+    # (local_date, maximum_celsius, minimum_celsius) for the station's recent
+    # completed days, newest first, never including the market's own day.
+    # Advisory for the probabilistic lane only -- see
+    # `_recent_history_contradicts_no`.
+    recent_daily_extremes: tuple[tuple[date, Decimal, Decimal], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1919,6 +1924,12 @@ class PaperTradingEngine:
         )
         if exact_bucket and not exact_bucket_window_open:
             reasons.append("exact_bucket_extreme_window_not_open")
+        recent_history_contradiction = bool(
+            not monotonic_confirmation
+            and self._recent_history_contradicts_no(candidate)
+        )
+        if recent_history_contradiction:
+            reasons.append("recent_history_contradicts_forecast")
         # Folded into the same flag the probabilistic lane checks below, so
         # the physical test cannot be waived by any path that honours the
         # clock one.
@@ -1952,6 +1963,7 @@ class PaperTradingEngine:
             and ask is not None
             and ask >= self._settings.paper_probabilistic_entry_min_ask_price
             and exact_bucket_window_open
+            and not recent_history_contradiction
         )
         confirmation_satisfied = monotonic_confirmation or probabilistic_entry_ready or (
             not self._settings.paper_require_monotonic_confirmation
@@ -1966,6 +1978,7 @@ class PaperTradingEngine:
             # Beijing/Qingdao/Moscow/London/Munich postmortem added -- it was
             # previously wired only into `probabilistic_entry_ready`.
             and exact_bucket_window_open
+            and not recent_history_contradiction
         )
         # Forecast-only entries remain eligible across the complete valid CLOB
         # price domain when the ensemble is fresh, unanimous enough and the
@@ -2581,6 +2594,34 @@ class PaperTradingEngine:
             ensemble_probability_for_outcome
             < self._settings.paper_forecast_sanity_veto_min_outcome_probability
         )
+
+    def _recent_history_contradicts_no(self, candidate: PaperCandidate) -> bool:
+        """Whether the station itself, on a recent completed day, produced the
+        very extreme this No bet needs not to happen.
+
+        Panama 2026-09-12: "highest 33C or higher" No on a 98% ensemble, with
+        34C printed at MPMG four days earlier. A No on a threshold/band/exact
+        bucket loses if the extreme lands inside the bin, and the station's
+        own last week is direct evidence of what it lands on. Only No bets
+        are judged: a Yes on a narrow bin is not refuted by the bin missing
+        on other days. Each day's extreme is rounded to the market's unit the
+        same way settlement rounds it.
+        """
+
+        days = self._settings.paper_probabilistic_recent_history_days
+        if days <= 0 or candidate.outcome != "No" or not candidate.recent_daily_extremes:
+            return False
+        represented = candidate.represented
+        for _, maximum_celsius, minimum_celsius in candidate.recent_daily_extremes[:days]:
+            extreme = maximum_celsius if represented.kind == "maximum" else minimum_celsius
+            value = celsius_to_unit(extreme, represented.unit).to_integral_value(
+                rounding=ROUND_HALF_UP
+            )
+            if (represented.lower is None or value >= represented.lower) and (
+                represented.upper is None or value <= represented.upper
+            ):
+                return True
+        return False
 
     def _exact_bucket_peak_passed(self, candidate: PaperCandidate, now: datetime) -> bool:
         """Whether the station says the day's extreme is already behind it.

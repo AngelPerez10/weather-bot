@@ -271,6 +271,7 @@ def _rejection_reason_text(reason: str) -> str:
         "ensemble_probability_below_threshold": "probabilidad del ensemble bajo el umbral",
         "model_probability_below_threshold": "probabilidad del modelo bajo el umbral",
         "exact_bucket_peak_not_passed": "bucket exacto: el extremo del día aún no ha pasado",
+        "recent_history_contradicts_forecast": "la estación ya cayó en ese rango esta semana; sólo con sello",
         "maker_bid_too_far_behind_best_bid": "libro ya decidido: nuestra puja quedaría muy detrás de la mejor",
         "ensemble_forecast_stale": "pronóstico del ensemble rancio",
         "ensemble_forecast_unavailable": "pronóstico del ensemble no disponible",
@@ -750,6 +751,11 @@ class DiscoveryRuntime:
             else None
         )
         self._weather_cache_saved_revision = -1
+        # station -> ((local_date, max_c, min_c), ...) newest first, completed
+        # days only; rebuilt hourly by `_refresh_recent_history`.
+        self._recent_extremes_cache: dict[str, tuple[tuple[date, Decimal, Decimal], ...]] = {}
+        self._recent_history_refreshed_at: datetime | None = None
+        self._recent_history_refresh_error: str | None = None
         self._weather_cache_restored_count = 0
         self._weather_cache_last_saved_at: datetime | None = None
         self._paper_persistence_queue: asyncio.Queue[_PaperPersistenceBatch] = asyncio.Queue(
@@ -886,6 +892,12 @@ class DiscoveryRuntime:
                         name="weather-twc-comparison",
                     )
                 )
+            self._tasks.append(
+                asyncio.create_task(
+                    self._run_recent_history(),
+                    name="weather-recent-history",
+                )
+            )
             if self._synoptic_weather is not None:
                 self._tasks.append(
                     asyncio.create_task(
@@ -1357,6 +1369,55 @@ class DiscoveryRuntime:
                 )
             await asyncio.sleep(interval)
 
+    async def _refresh_recent_history(self, now: datetime) -> None:
+        """Rebuild each active station's last N completed local days of
+        daily extremes from the METAR archive (one batched fetch)."""
+
+        days = self._settings.paper_probabilistic_recent_history_days
+        if days <= 0:
+            return
+        station_ids = self._active_observation_station_ids(now)
+        if not station_ids:
+            return
+        timezones: dict[str, str] = {}
+        for spec in self._read_model.specs.values():
+            station_id = (spec.station_id or "").upper()
+            if station_id and spec.timezone and station_id not in timezones:
+                timezones[station_id] = spec.timezone
+        observations = await self._weather.observations_for_stations(
+            station_ids, hours=(days + 1) * 24
+        )
+        grouped: dict[str, dict[date, list[Decimal]]] = {}
+        for observation in observations:
+            station_id = observation.station_id.upper()
+            timezone_info = ZoneInfo(timezones.get(station_id, "UTC"))
+            local_date = observation.observed_at.astimezone(timezone_info).date()
+            grouped.setdefault(station_id, {}).setdefault(local_date, []).append(
+                observation.temperature_celsius
+            )
+        cache: dict[str, tuple[tuple[date, Decimal, Decimal], ...]] = {}
+        for station_id, by_day in grouped.items():
+            today = now.astimezone(ZoneInfo(timezones.get(station_id, "UTC"))).date()
+            cache[station_id] = tuple(
+                (local_date, max(values), min(values))
+                for local_date, values in sorted(by_day.items(), reverse=True)
+                # A day is only evidence once it is over; today's running
+                # extreme is the live extrema's job.
+                if local_date < today
+            )[:days]
+        self._recent_extremes_cache = cache
+        self._recent_history_refreshed_at = now
+        self._recent_history_refresh_error = None
+
+    async def _run_recent_history(self) -> None:
+        while True:
+            try:
+                await self._refresh_recent_history(datetime.now(UTC))
+            except Exception as exc:  # noqa: BLE001 - keep the advisory feed alive
+                self._recent_history_refresh_error = type(exc).__name__
+                logger.warning("Recent-history refresh unavailable: %s", type(exc).__name__)
+            await asyncio.sleep(float(self._settings.recent_history_refresh_seconds))
+
     async def _run_synoptic_weather(self) -> None:
         """Poll Synoptic as a second, independent US-station feed.
 
@@ -1814,6 +1875,11 @@ class DiscoveryRuntime:
                 )
             secondary = secondary_by_station[station_key]
             contractual = self._contractual_extrema(spec, secondary)
+            recent_history = tuple(
+                item
+                for item in self._recent_extremes_cache.get(station_key[0], ())
+                if item[0] < spec.local_date
+            )
             if no_token_id in books:
                 no_book = books[no_token_id]
                 candidates.append(
@@ -1830,6 +1896,7 @@ class DiscoveryRuntime:
                         outcome="No",
                         tick_size=no_book.tick_size,
                         min_order_size=no_book.min_order_size,
+                        recent_daily_extremes=recent_history,
                     )
                 )
             if yes_token_id in books:
@@ -1848,6 +1915,7 @@ class DiscoveryRuntime:
                         outcome="Yes",
                         tick_size=yes_book.tick_size,
                         min_order_size=yes_book.min_order_size,
+                        recent_daily_extremes=recent_history,
                     )
                 )
         self._paper_candidate_count = len(candidates)
@@ -5090,6 +5158,13 @@ class DiscoveryRuntime:
                 f"{source}:{count}" for source, count in weather_source_counts.most_common()
             ),
             "paper_weather_cache_count": len(self._weather_cache),
+            "paper_recent_history_station_count": len(self._recent_extremes_cache),
+            "paper_recent_history_refreshed_at": (
+                self._recent_history_refreshed_at.isoformat()
+                if self._recent_history_refreshed_at
+                else None
+            ),
+            "paper_recent_history_refresh_error": self._recent_history_refresh_error,
             "paper_weather_cache_restored_count": self._weather_cache_restored_count,
             "paper_weather_cache_last_saved_at": (
                 self._weather_cache_last_saved_at.isoformat()
