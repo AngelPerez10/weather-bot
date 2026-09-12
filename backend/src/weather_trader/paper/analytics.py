@@ -264,6 +264,18 @@ class PaperAnalytics:
             return probability, 0, Decimal(0)
         # Station data is most specific; city and global observations provide a
         # stable prior while keeping a small sample from over-correcting.
+        #
+        # 2026-09-11 16:31Z: the very first resolution ever observed -- a WIN
+        # (Guangzhou, p=0.997) -- cut every probability in the book by the full
+        # 0.05 clamp and stalled the forecast lane for a day (28 -> 1 fills).
+        # Two defects: (1) the 0/1-sample ramp only decided how the keys were
+        # mixed and was then normalised away, so one observation corrected at
+        # full strength; (2) the Laplace prior (s+1)/(n+2) is centred on 0.5,
+        # so a single 1/1 win "proved" a 67% hit rate against a 99.7% forecast.
+        # The observed rate is now smoothed towards the mean probability the
+        # model itself claimed for those trades, and the correction is scaled
+        # by the sample-size ramp, so a handful of results nudges and only a
+        # real track record (20+ resolutions) can move the full 0.05.
         weighted_rate = Decimal(0)
         total_weight = Decimal(0)
         samples = 0
@@ -272,14 +284,17 @@ class PaperAnalytics:
             prior_weight = (Decimal("0.70"), Decimal("0.20"), Decimal("0.10"))[min(index, 2)]
             weight = prior_weight * min(Decimal(1), Decimal(stats.count) / Decimal(20))
             if weight:
+                claimed = stats.probability_sum / Decimal(stats.count)
                 weighted_rate += weight * (
-                    Decimal(stats.successes + 1) / Decimal(stats.count + 2)
+                    (Decimal(stats.successes) + 2 * claimed) / Decimal(stats.count + 2)
                 )
                 total_weight += weight
         if not total_weight:
             return probability, samples, Decimal(0)
         target = weighted_rate / total_weight
-        correction = max(Decimal("-0.05"), min(Decimal("0.05"), target - probability))
+        correction = total_weight * max(
+            Decimal("-0.05"), min(Decimal("0.05"), target - probability)
+        )
         adjusted = min(Decimal("0.9995"), max(Decimal("0.0005"), probability + correction))
         return adjusted, samples, abs(adjusted - probability)
 

@@ -196,3 +196,60 @@ def test_legacy_unconditioned_passive_samples_are_not_restored() -> None:
     assert metrics["passive_started"] == 0
     assert metrics["passive_expired"] == 0
     assert metrics["passive_quick_exit_5s_samples"] == 0
+
+
+def test_a_single_resolution_win_barely_moves_the_probability() -> None:
+    """Production 2026-09-11: the first (and only) resolution ever observed was
+    a Guangzhou win at p=0.997, and every signal in the book was cut by the
+    full 0.05 clamp for the next day -- 0.9972 read 0.9472, under the forecast
+    lane's 0.95 bar. One agreeing result is not evidence of overconfidence."""
+
+    analytics = PaperAnalytics()
+    analytics.observe_resolution(
+        probability=Decimal("0.9972"), city="Guangzhou", station_id="ZGGG", success=True
+    )
+
+    adjusted, samples, correction = analytics.calibrate(
+        Decimal("0.9972"), city="Madrid", station_id="LEMD"
+    )
+
+    assert samples == 1
+    assert correction < Decimal("0.001")
+    assert adjusted > Decimal("0.996")
+
+
+def test_a_perfect_track_record_at_high_confidence_is_not_penalised() -> None:
+    """20 wins out of 20 at p~0.99 is exactly what p=0.99 predicts; the old
+    0.5-centred Laplace prior still read it as a 95% hit rate and would have
+    pushed a 0.997 signal under the 0.95 threshold on a flawless record."""
+
+    analytics = PaperAnalytics()
+    for _ in range(20):
+        analytics.observe_resolution(
+            probability=Decimal("0.99"), city="Madrid", station_id="LEMD", success=True
+        )
+
+    adjusted, _, correction = analytics.calibrate(
+        Decimal("0.997"), city="Madrid", station_id="LEMD"
+    )
+
+    assert correction < Decimal("0.005")
+    assert adjusted >= Decimal("0.995")
+
+
+def test_a_real_losing_record_still_pulls_the_probability_down() -> None:
+    analytics = PaperAnalytics()
+    for index in range(20):
+        analytics.observe_resolution(
+            probability=Decimal("0.99"),
+            city="Madrid",
+            station_id="LEMD",
+            success=index % 4 != 0,  # 15/20 against a 99% claim
+        )
+
+    adjusted, _, correction = analytics.calibrate(
+        Decimal("0.997"), city="Madrid", station_id="LEMD"
+    )
+
+    assert correction > Decimal("0.04")
+    assert adjusted < Decimal("0.96")
