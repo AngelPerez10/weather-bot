@@ -145,3 +145,68 @@ async def test_get_does_not_retry_a_client_error() -> None:
             await provider.observations_for_day("KMIA", date(2026, 9, 1))
 
     assert attempts == 1
+
+
+async def test_observations_for_day_recovers_scheduled_reports_missing_their_metar_text() -> None:
+    """KDAL 2026-09-12: api.weather.gov served the 05:53Z hourly report with
+    its tenths temperature (27.2C, the coded T02720211) but no rawMessage, so
+    the hourly-only primary maximum started the day at 26.1C while every METAR
+    feed read 27.2C -- a spurious disagreement. The station's own :53 schedule,
+    visible in the rows that do carry text, recovers it. Five-minute sensor
+    rows (on :00/:05/...) are never promoted."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "features": [
+                    _feature("2026-09-12T04:53:00+00:00", 27.8, raw="KDAL 120453Z"),
+                    _feature("2026-09-12T05:50:00+00:00", 27.0, raw=None),
+                    _feature("2026-09-12T05:53:00+00:00", 27.2, raw=None),
+                    _feature("2026-09-12T05:55:00+00:00", 27.0, raw=None),
+                    _feature("2026-09-12T06:53:00+00:00", 26.1, raw="KDAL 120653Z"),
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://test"
+    ) as client:
+        observations = await NationalWeatherServiceProvider(
+            client
+        ).observations_for_day("KDAL", date(2026, 9, 12))
+
+    flags = {item.observed_at.strftime("%H:%M"): item.hourly_report for item in observations}
+    assert flags == {
+        "04:53": True,
+        "05:50": False,
+        "05:53": True,
+        "05:55": False,
+        "06:53": True,
+    }
+
+
+async def test_scheduled_report_recovery_never_uses_a_five_minute_boundary() -> None:
+    """A station filing on :55 shares that minute with the sensor stream, so
+    text-less rows there stay interim -- promoting them would re-open the
+    Austin 2026-08-31 misreading the hourly filter exists to prevent."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "features": [
+                    _feature("2026-09-12T04:55:00+00:00", 27.8, raw="KXXX 120455Z"),
+                    _feature("2026-09-12T05:55:00+00:00", 30.0, raw=None),
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://test"
+    ) as client:
+        observations = await NationalWeatherServiceProvider(
+            client
+        ).observations_for_day("KXXX", date(2026, 9, 12))
+
+    assert [item.hourly_report for item in observations] == [True, False]

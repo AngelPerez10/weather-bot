@@ -71,7 +71,41 @@ class NationalWeatherServiceProvider:
                 # station held no contractual extrema for the rest of the day
                 # and its markets could never seal. Drop the row, keep the day.
                 continue
-        return observations
+        return self._flag_scheduled_reports(observations)
+
+    @staticmethod
+    def _flag_scheduled_reports(observations: list[Observation]) -> list[Observation]:
+        """Recover scheduled reports whose METAR text the feed left out.
+
+        api.weather.gov sometimes publishes a real hourly METAR with its
+        temperature in tenths but no ``rawMessage`` (KDAL 2026-09-12T05:53Z
+        read 27.2C, the exact ``T02720211`` of the coded report every other
+        feed carried), and `_observation` above can only flag a row by that
+        text. The station's schedule is still visible in the rows that do
+        carry it -- every ASOS files at one fixed minute (:51, :53, :56...),
+        so any other row at that same minute is the scheduled report too.
+        Five-minute sensor rows sit on :00/:05/.../:55, so the rule is only
+        applied when the scheduled minute is not itself a multiple of five;
+        otherwise a sensor row could be promoted, which is the exact
+        misreading the hourly filter exists to prevent.
+        """
+
+        scheduled_minutes = {
+            observation.observed_at.minute
+            for observation in observations
+            if observation.hourly_report and observation.observed_at.minute % 5 != 0
+        }
+        if not scheduled_minutes:
+            return observations
+        return [
+            (
+                observation.model_copy(update={"hourly_report": True})
+                if not observation.hourly_report
+                and observation.observed_at.minute in scheduled_minutes
+                else observation
+            )
+            for observation in observations
+        ]
 
     async def station_metadata(self, station_id: str) -> StationMetadata:
         payload = await self._get(f"/stations/{station_id.upper()}")
