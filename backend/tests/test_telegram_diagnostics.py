@@ -16,7 +16,11 @@ import pytest
 from weather_trader.config import Settings
 from weather_trader.domain.models import DiscoveredMarket, Outcome, ResolutionSpec, TradeStatus
 from weather_trader.paper.models import PaperOrder, PaperPosition
-from weather_trader.runtime import DiscoveryRuntime, _entry_order_funnel
+from weather_trader.runtime import (
+    DiscoveryRuntime,
+    _bot_win_probability_line,
+    _entry_order_funnel,
+)
 
 
 class _StubReadModel:
@@ -419,3 +423,19 @@ def test_entry_funnel_reports_zero_rather_than_dividing_by_nothing() -> None:
 
     assert payload["paper_entry_orders_resolved"] == 0
     assert payload["paper_entry_order_fill_rate"] == 0.0
+
+
+def test_bot_win_probability_line_reads_as_a_percentage_with_its_basis() -> None:
+    """The bot's own confidence, shown the way the user asked for it -- a
+    percentage -- and never above the engine's 99.95% cap, with the basis
+    (forecast vs sealed observation) spelled out so it is not read as a promise."""
+
+    forecast = _bot_win_probability_line(Decimal("0.9972"), sealed=False)
+    assert "99.7%" in forecast
+    assert "pronóstico" in forecast
+
+    sealed = _bot_win_probability_line(Decimal("0.9995"), sealed=True)
+    assert "99.9%" in sealed or "100.0%" in sealed
+    assert "sellada" in sealed
+    assert "100.0%" not in _bot_win_probability_line(Decimal("1"), sealed=True)
+

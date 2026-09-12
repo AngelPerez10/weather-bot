@@ -300,6 +300,23 @@ def _position_is_sealed(position: PaperPosition) -> bool:
     return position.first_mover_tier != "none" or bool(position.confirming_sources)
 
 
+def _bot_win_probability_line(
+    model_probability: Decimal, *, sealed: bool
+) -> str:
+    """The bot's own estimate that this bet wins, as a plain percentage.
+
+    This is the probability the entry decision itself was made on -- the
+    ensemble/observation estimate after calibration -- not the market price
+    (that is the line above it). It is capped by the engine at 99.95%, and a
+    forecast-only entry is still a forecast, which the tag says out loud so a
+    97% never reads as a promise.
+    """
+
+    pct = min(Decimal("99.9"), max(Decimal(0), model_probability * 100))
+    basis = "sellada por observación" if sealed else "pronóstico, aún puede fallar"
+    return f"🤖 <b>Prob. de ganar según el bot</b>  {pct:.1f}%  ({basis})"
+
+
 def _position_market_probability_line(position: PaperPosition) -> str:
     """The market's own current price for this exact bet, reframed as a
     probability -- the number that otherwise has to be looked up by hand on
@@ -3912,7 +3929,11 @@ class DiscoveryRuntime:
                             f"📦 <b>Acciones</b>  <code>{filled_shares:.2f}</code>",
                             f"🏷️ <b>Precio</b>  <code>{order.limit_price:.2f}</code>",
                             f"💳 <b>Notional</b>  <code>${cost:.2f}</code>",
-                            f"🎯 <b>Confianza</b>  <code>{order.model_probability:.3f}</code>",
+                            _bot_win_probability_line(
+                                order.model_probability,
+                                sealed=order.monotonic_at_submit
+                                or order.first_mover_tier != "none",
+                            ),
                             *(
                                 (
                                     f"⚡ <b>First mover</b>  <code>{_telegram_text(order.first_mover_tier)}</code>",
@@ -4529,6 +4550,9 @@ class DiscoveryRuntime:
                         f" (<code>{pnl_pct:+.1f}%</code>)"
                         f"  ·  {position.shares:.2f} acciones @ {position.average_entry:.2f}",
                         _position_market_probability_line(position),
+                        _bot_win_probability_line(
+                            position.model_probability, sealed=_position_is_sealed(position)
+                        ),
                         _position_risk_line(position, now),
                         *self._cached_position_observation_text(position, now),
                         f"📤 Vendiendo a {position.exit_order_price:.2f}"

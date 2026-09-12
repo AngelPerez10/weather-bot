@@ -161,6 +161,11 @@ export interface PaperPosition {
   exit_bid_depth?: string | number;
   book_received_at?: string | null;
   exit_status?: string;
+  station_id?: string;
+  /** The bot's own probability that this bet wins (for the outcome held), 0-1. */
+  model_probability?: string | number;
+  first_mover_tier?: "none" | "contractual" | "two_source" | "single_source";
+  confirming_sources?: string[];
 }
 
 export interface PaperClosedTrade {
