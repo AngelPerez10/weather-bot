@@ -126,6 +126,13 @@ class PaperOrder(BaseModel):
     # Defaults to False so an older checkpoint reloads without the stricter
     # check firing on orders that never claimed a seal.
     monotonic_at_submit: bool = False
+    # The same ranking score `_evaluate_entries` uses to sort candidates within
+    # one call, carried onto the resulting order so a *later* signal (arriving
+    # in its own separate call, possibly seconds afterward) can be compared
+    # against it -- see `_preempt_for_better_signal`. Defaults to the lowest
+    # possible score so an older checkpoint reloads with orders that are
+    # eligible to be preempted rather than accidentally protected.
+    reference_score: Decimal = Decimal("-999")
 
 
 class PaperPosition(BaseModel):

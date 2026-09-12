@@ -5031,3 +5031,125 @@ def test_edge_scaled_budget_never_drops_below_the_exchange_minimum_notional() ->
     # applies -- the floored budget was ~$10, not the ~$4.80 the bug would
     # have produced (shares would round down to ~4.87, not ~10.14).
     assert order.original_shares * worst_case_all_in >= Decimal("9.99")
+
+
+def _bare_order(
+    *,
+    order_id: str,
+    submitted_at: datetime,
+    reference_score: Decimal,
+    first_mover_tier: str = "none",
+    status: str = "OPEN",
+    limit_price: Decimal = Decimal("0.90"),
+) -> PaperOrder:
+    """A minimal resting ENTRY order, for testing `_preempt_for_better_signal`
+
+    in isolation without needing a full candidate/book/signal fixture.
+    """
+
+    return PaperOrder(
+        order_id=order_id,
+        signal_id=f"signal-{order_id}",
+        market_id=f"market-{order_id}",
+        token_id=f"token-{order_id}",
+        title="test market",
+        city="Testville",
+        target_date=submitted_at.date(),
+        outcome="No",
+        side="BUY",
+        purpose="ENTRY",
+        limit_price=limit_price,
+        original_shares=Decimal(10),
+        remaining_shares=Decimal(10),
+        queue_ahead_shares=Decimal(0),
+        submitted_at=submitted_at,
+        expires_at=submitted_at + timedelta(seconds=300),
+        status=status,  # type: ignore[arg-type]
+        first_mover_tier=first_mover_tier,  # type: ignore[arg-type]
+        reference_score=reference_score,
+    )
+
+
+def test_preemption_cancels_the_weakest_order_for_a_much_better_signal() -> None:
+    """2026-09-12, explicit user request: capital was landing on whichever
+
+    signal arrived first, not the best one. A signal that clears the
+    minimum-score margin over the weakest eligible resting order bumps it.
+    """
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    old_enough = now - timedelta(seconds=10)
+    engine.orders["weak"] = _bare_order(
+        order_id="weak", submitted_at=old_enough, reference_score=Decimal("0.10")
+    )
+    engine.orders["strong"] = _bare_order(
+        order_id="strong", submitted_at=old_enough, reference_score=Decimal("0.50")
+    )
+
+    engine._preempt_for_better_signal(Decimal("0.25"), now)
+
+    assert engine.orders["weak"].status == "CANCELLED"
+    assert engine.orders["weak"].cancel_reason == "preempted_by_better_signal"
+    assert engine.orders["strong"].status == "OPEN"
+
+
+def test_preemption_never_touches_first_mover_orders() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    old_enough = now - timedelta(seconds=10)
+    engine.orders["fm"] = _bare_order(
+        order_id="fm",
+        submitted_at=old_enough,
+        reference_score=Decimal("0.10"),
+        first_mover_tier="single_source",
+    )
+
+    engine._preempt_for_better_signal(Decimal("0.90"), now)
+
+    assert engine.orders["fm"].status == "OPEN"
+
+
+def test_preemption_protects_a_brand_new_order() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    engine.orders["fresh"] = _bare_order(
+        order_id="fresh", submitted_at=now, reference_score=Decimal("0.10")
+    )
+
+    engine._preempt_for_better_signal(Decimal("0.90"), now)
+
+    assert engine.orders["fresh"].status == "OPEN"
+
+
+def test_preemption_requires_a_real_margin_not_a_coin_flip() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    old_enough = now - timedelta(seconds=10)
+    engine.orders["resting"] = _bare_order(
+        order_id="resting", submitted_at=old_enough, reference_score=Decimal("0.40")
+    )
+
+    # Only marginally better -- below the default 0.10 margin.
+    engine._preempt_for_better_signal(Decimal("0.45"), now)
+
+    assert engine.orders["resting"].status == "OPEN"
+
+
+def test_preemption_is_rate_limited() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    old_enough = now - timedelta(seconds=10)
+    engine.orders["first_weak"] = _bare_order(
+        order_id="first_weak", submitted_at=old_enough, reference_score=Decimal("0.10")
+    )
+    engine.orders["second_weak"] = _bare_order(
+        order_id="second_weak", submitted_at=old_enough, reference_score=Decimal("0.10")
+    )
+
+    engine._preempt_for_better_signal(Decimal("0.90"), now)
+    assert engine.orders["first_weak"].status == "CANCELLED"
+
+    soon_after = now + timedelta(seconds=1)
+    engine._preempt_for_better_signal(Decimal("0.90"), soon_after)
+    assert engine.orders["second_weak"].status == "OPEN"

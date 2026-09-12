@@ -892,6 +892,30 @@ class Settings(BaseSettings):
     # vanishingly unlikely, in exchange for freeing that cash roughly 10x
     # faster for the next signal that comes along.
     paper_first_mover_order_ttl_seconds: int = Field(default=30, ge=5, le=300)
+    # 2026-09-12, explicit user request ("diseña el sistema de comparar antes de
+    # repartir el dinero"): capital was landing on whichever signal happened to
+    # arrive first, not the best one, because separate `_evaluate_entries`
+    # calls (one per book update) never see each other's candidates to rank
+    # them together. Delaying every signal by a few seconds to compare them
+    # head-on would also undo the first_mover/sealed speed fix above -- so
+    # this compares the other direction instead: only when a strong new
+    # signal has nowhere to put its money, `_preempt_for_better_signal` checks
+    # whether a weaker *resting* order (never first_mover -- those already
+    # cycle out on their own) deserves its spot more, and bumps it if not.
+    paper_capital_preemption_enabled: bool = True
+    # How much higher the new signal's own ranking score must be than the
+    # weakest eligible resting order's before it is worth the churn of
+    # cancelling something already in flight. Not a small tie-breaker margin.
+    paper_capital_preemption_min_score_margin: Decimal = Field(
+        default=Decimal("0.10"), ge=0
+    )
+    # A brand-new order is protected from being preempted for this long after
+    # it was submitted -- it deserves a real chance to fill before anything
+    # judges it as "weak", not an instant bump the moment something else shows up.
+    paper_capital_preemption_protect_seconds: int = Field(default=5, ge=0, le=120)
+    # Rate limit: at most one preemption per this many seconds, so one strong
+    # signal cannot cascade into cancelling several resting orders back to back.
+    paper_capital_preemption_cooldown_seconds: int = Field(default=10, ge=0, le=300)
     # How far below our own resting bid the best ask has to sit before we treat
     # the book as having re-priced against us and pull the order. An ask below
     # our bid means the market is offering to sell at a price it now considers

@@ -174,6 +174,7 @@ class PaperTradingEngine:
         ) = None
         self._daily_entry_count_cache: tuple[tuple[int, date], int] | None = None
         self._daily_value_entry_count_cache: tuple[tuple[int, date], int] | None = None
+        self._last_preemption_at: datetime | None = None
         self.positions: dict[str, PaperPosition] = {}
         self.closed_trades: list[PaperClosedTrade] = []
         self.signals: list[PaperSignal] = []
@@ -247,6 +248,7 @@ class PaperTradingEngine:
         self._entered_markets_today_cache = None
         self._daily_entry_count_cache = None
         self._daily_value_entry_count_cache = None
+        self._last_preemption_at = None
         # Positions are addressed by market throughout the engine. Restoring
         # them by position_id made an open position impossible to update or
         # close normally after a service restart.
@@ -871,7 +873,9 @@ class PaperTradingEngine:
                     + (Decimal("0.20") if signal.first_mover_observation else Decimal(0))
                 )
                 ranked.append((reference_score, lane, candidate, signal))
-        for _, lane, candidate, signal in sorted(ranked, key=lambda item: item[0], reverse=True):
+        for reference_score, lane, candidate, signal in sorted(
+            ranked, key=lambda item: item[0], reverse=True
+        ):
             max_open_markets = self._settings.paper_max_open_markets
             if max_open_markets > 0 and len(active_markets) >= max_open_markets:
                 break
@@ -881,7 +885,16 @@ class PaperTradingEngine:
             ):
                 break
             if self._available_to_deploy() < Decimal(1):
-                break
+                # Out of cash for this one -- before giving up on it, check
+                # whether a weaker resting order deserves to lose its spot to
+                # this demonstrably better signal instead. See
+                # `_preempt_for_better_signal` for what "weaker" and
+                # "demonstrably" mean; it does nothing (and this still
+                # breaks) unless a real, safe candidate exists to cancel.
+                if self._settings.paper_capital_preemption_enabled:
+                    self._preempt_for_better_signal(reference_score, decision_time)
+                if self._available_to_deploy() < Decimal(1):
+                    break
             if (
                 lane == "value"
                 and self._settings.paper_max_value_open_markets > 0
@@ -900,7 +913,9 @@ class PaperTradingEngine:
                 and anomaly_open_markets >= self._settings.paper_max_anomaly_open_markets
             ):
                 continue
-            order = self._entry_order(candidate, signal, decision_time)
+            order = self._entry_order(
+                candidate, signal, decision_time, reference_score=reference_score
+            )
             if order is not None:
                 self.orders[order.order_id] = order
                 new_order_ids.add(order.order_id)
@@ -2554,7 +2569,12 @@ class PaperTradingEngine:
         return (Decimal(successes) + Decimal("0.5")) / (Decimal(len(extremes)) + Decimal(1))
 
     def _entry_order(
-        self, candidate: PaperCandidate, signal: PaperSignal, now: datetime
+        self,
+        candidate: PaperCandidate,
+        signal: PaperSignal,
+        now: datetime,
+        *,
+        reference_score: Decimal = Decimal("-999"),
     ) -> PaperOrder | None:
         # The ensemble forecast refreshes for every station in one batch, so
         # every candidate it newly qualifies becomes eligible in the same
@@ -2955,6 +2975,7 @@ class PaperTradingEngine:
             first_mover_tier=signal.first_mover_tier,
             confirming_sources=signal.confirming_sources,
             monotonic_at_submit=not signal.probabilistic_entry,
+            reference_score=reference_score,
         )
 
     def _revalidate_resting_entry(
@@ -3736,6 +3757,63 @@ class PaperTradingEngine:
                 self.cash - self._reserve() - reserved,
             ),
         )
+
+    def _preempt_for_better_signal(self, candidate_score: Decimal, now: datetime) -> None:
+        """Compare before spending, the other direction: a demonstrably
+
+        better signal that showed up with nowhere to put its money gets to
+        bump a weaker resting order instead of being skipped outright.
+
+        Measured 2026-09-11/12: capital kept landing on whichever signal
+        happened to arrive first, not the best one, because signals compete
+        for the shared budget across separate `_evaluate_entries` calls
+        (one per book update) that never see each other. Holding every
+        signal for a few seconds to compare them head-on would also delay
+        the fast lanes (first_mover, sealed_settlement_taker) that were just
+        sped up on purpose -- so this compares the other way instead: only
+        when a strong new signal has nowhere to go, look at what is already
+        resting and ask whether it deserves its spot more.
+
+        Deliberately narrow, so a bad comparison can only cost a little:
+        - Never touches `first_mover_*` orders -- they already cycle out in
+          ~30s on their own and are racing a clock, not worth disturbing.
+        - Never touches anything younger than
+          `paper_capital_preemption_protect_seconds` -- a brand-new order
+          gets a real chance before being judged, not an instant bump.
+        - Requires the new signal to beat the weakest eligible order by at
+          least `paper_capital_preemption_min_score_margin`, not just any
+          amount -- a coin-flip difference is not worth the churn.
+        - Rate-limited by `paper_capital_preemption_cooldown_seconds` so one
+          strong signal cannot cascade into cancelling several orders back
+          to back.
+        - Cancels at most one order per call -- exactly enough to make room
+          for the signal that triggered the comparison, not a clearance sale.
+        """
+
+        if (
+            self._last_preemption_at is not None
+            and (now - self._last_preemption_at).total_seconds()
+            < self._settings.paper_capital_preemption_cooldown_seconds
+        ):
+            return
+        protect_seconds = self._settings.paper_capital_preemption_protect_seconds
+        margin = self._settings.paper_capital_preemption_min_score_margin
+        eligible = [
+            order
+            for order in self.orders.values()
+            if order.purpose == "ENTRY"
+            and order.status == "OPEN"
+            and order.first_mover_tier == "none"
+            and (now - order.submitted_at).total_seconds() >= protect_seconds
+            and candidate_score - order.reference_score >= margin
+        ]
+        if not eligible:
+            return
+        weakest = min(eligible, key=lambda order: order.reference_score)
+        self.orders[weakest.order_id] = weakest.model_copy(
+            update={"status": "CANCELLED", "cancel_reason": "preempted_by_better_signal"}
+        )
+        self._last_preemption_at = now
 
     def _reserved_for_orders(self) -> Decimal:
         # Only the handful of OPEN/PARTIAL orders contribute, but finding them
