@@ -2845,7 +2845,13 @@ class PaperTradingEngine:
                 else self._max_order_notional()
             ),
             (
-                self._settings.paper_probabilistic_entry_max_order_notional
+                # 2026-09-13: grows with realized profit like every other
+                # lane's cap (user: "que las que mete pueda meter mucho más
+                # dinero") -- this lane produces ~95% of fills and was the
+                # only one still frozen at its base.
+                self._lane_max_order_notional(
+                    self._settings.paper_probabilistic_entry_max_order_notional
+                )
                 if signal.probabilistic_entry
                 else self._max_order_notional()
             ),

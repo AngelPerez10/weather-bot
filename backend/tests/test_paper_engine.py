@@ -2635,6 +2635,54 @@ def test_lane_specific_order_caps_grow_with_profit_same_as_the_general_cap() -> 
     assert engine._lane_max_order_notional(Decimal(0)) == Decimal(10)
 
 
+def test_probabilistic_lane_cap_grows_with_profit_too() -> None:
+    """2026-09-13: the forecast lane (~95% of fills) was the last cap still
+    frozen at its base while the bankroll grew."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".95", ".97", bid_size="200", ask_size="200")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        primary_extrema=replace(candidate.extrema, maximum_celsius=Decimal(23)),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 182,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    settings = Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=False,
+        paper_require_rapid_exit_book=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_max_order_notional=Decimal(10),
+        paper_max_order_notional=Decimal(100),
+        paper_edge_scaled_sizing_floor=Decimal(1),
+    )
+    flat = PaperTradingEngine(settings)
+    flat.cash = Decimal(1000)
+    flat.cycle([candidate], now)
+    grown = PaperTradingEngine(settings)
+    grown.cash = Decimal(1000)
+    grown.realized_pnl = Decimal(100)  # +$10 on the lane's $10 base
+    grown.cycle([candidate], now)
+
+    flat_notional = flat.positions["market-1"].cost_basis
+    grown_notional = grown.positions["market-1"].cost_basis
+    assert flat_notional <= Decimal(10) + Decimal("0.05")
+    assert grown_notional > flat_notional
+    assert grown_notional <= Decimal(20) + Decimal("0.05")
+
+
 def test_realized_loss_reduces_dynamic_deploy_limit() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     engine = PaperTradingEngine(Settings(execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0))
