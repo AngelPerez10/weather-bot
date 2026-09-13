@@ -1555,6 +1555,22 @@ def test_blended_extrema_drops_interim_rows_for_hourly_only_markets() -> None:
     assert runtime._extrema("KLGA", "UTC", day, hourly_only=True) is None
     assert runtime._extrema("KLGA", "UTC", day) is not None
 
+    # Extremes follow the contract's rows; the current reading and its
+    # freshness follow the newest row of any feed.
+    fresh = _obs("KLGA", datetime(2026, 9, 12, 10, 20, tzinfo=UTC), "20.0", hourly=None)
+    runtime._weather_cache = {
+        ("KLGA", metar.observed_at): metar,
+        ("KLGA", interim.observed_at): interim,
+        ("KLGA", fresh.observed_at): fresh,
+    }
+    runtime._weather_cache_revision = 3
+    hourly = runtime._extrema("KLGA", "UTC", day, hourly_only=True)
+    assert hourly is not None
+    assert hourly.minimum_celsius == Decimal("19.4")
+    assert hourly.maximum_celsius == Decimal("19.4")
+    assert hourly.latest_temperature_celsius == Decimal("20.0")
+    assert hourly.latest_observed_at == fresh.observed_at
+
 
 def test_hourly_only_market_never_falls_back_to_the_unfiltered_metar_cache() -> None:
     now = datetime(2026, 8, 25, 6, tzinfo=UTC)

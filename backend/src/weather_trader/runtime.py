@@ -3190,22 +3190,34 @@ class DiscoveryRuntime:
         """
 
         timezone_info = ZoneInfo(timezone)
-        rows = [
+        day_rows = [
             item
             for item in self._weather_rows_for_station(station_id)
             if item.observed_at.astimezone(timezone_info).date() == target_date
-            and (not hourly_only or item.hourly_report is True)
         ]
+        rows = (
+            [item for item in day_rows if item.hourly_report is True]
+            if hourly_only
+            else day_rows
+        )
         if not rows:
             return None
-        latest = max(rows, key=lambda item: item.observed_at)
+        # The extremes come from the contract's rows; the *current* reading
+        # and its freshness come from the newest row of any feed. The
+        # temperature right now is a physical fact regardless of which rows
+        # settle the market, and judging an hourly-view market's staleness by
+        # its once-an-hour METAR alone made every US station read "stale"
+        # for the last minutes of each hour while five-minute rows sat in the
+        # same cache (2026-09-13: weather_data_stale on Miami/Austin/Houston
+        # at 66 minutes, with synoptic rows a few minutes old).
+        latest = max(day_rows, key=lambda item: item.observed_at)
         return StationExtrema(
             station_id=station_id,
             local_date=rows[0].observed_at.astimezone(timezone_info).date(),
             maximum_celsius=max(item.temperature_celsius for item in rows),
             minimum_celsius=min(item.temperature_celsius for item in rows),
             latest_temperature_celsius=latest.temperature_celsius,
-            latest_received_at=max(item.received_at for item in rows),
+            latest_received_at=max(item.received_at for item in day_rows),
             latest_observed_at=latest.observed_at,
             latest_provider_received_at=latest.provider_received_at,
             latest_source=latest.source,
