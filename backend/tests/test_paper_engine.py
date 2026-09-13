@@ -5415,3 +5415,73 @@ def test_recent_history_veto_rounds_to_the_market_unit_and_spares_yes_bets() -> 
     engine = PaperTradingEngine(settings)
     engine.cycle([yes], now)
     assert "recent_history_contradicts_forecast" not in engine.signals[-1].reasons
+
+
+def _minimum_no_candidate(
+    now: datetime, members_min: tuple[Decimal, ...], observed_min: Decimal
+) -> PaperCandidate:
+    """Warsaw 2026-09-13 shape: 'lowest 5C or below' No on a 99.7% ensemble."""
+
+    candidate = _candidate(now, ".85", ".86", bid_size="20", ask_size="20")
+    extrema = replace(
+        candidate.extrema,
+        maximum_celsius=Decimal(19),
+        minimum_celsius=observed_min,
+        latest_temperature_celsius=observed_min + Decimal(2),
+        latest_received_at=now,
+        latest_observed_at=now - timedelta(minutes=5),
+    )
+    return replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=None, upper=Decimal(5), unit="C", kind="minimum"
+        ),
+        extrema=extrema,
+        primary_extrema=extrema,
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(19),) * len(members_min),
+            member_minima_celsius=members_min,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+
+
+def test_forecast_lane_is_vetoed_once_observations_have_proven_the_ensemble_wrong() -> None:
+    """Warsaw 2026-09-13: members said the minimum would be 11-13C, the
+    airport already read 7C, and the lane still bought '5C or below' No at
+    99.7%. Members the running minimum has already undercut cannot be right;
+    past a quarter of them, the forecast is not tracking the day."""
+
+    settings = Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=False,
+        paper_require_rapid_exit_book=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_min_interval_seconds=0,
+    )
+    now = datetime(2026, 8, 7, 4, tzinfo=UTC)  # 06:00 local, past the minimum hour floor
+    warm_members = (Decimal(11),) * 90 + (Decimal(12),) * 60 + (Decimal(13),) * 32
+
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_minimum_no_candidate(now, warm_members, Decimal(7))], now)
+    assert "ensemble_off_track_vs_observations" in engine.signals[-1].reasons
+    assert engine.account(now).open_positions == 0
+
+    # The same ensemble with the running minimum still above every member's
+    # forecast (nothing beaten yet) is trusted.
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_minimum_no_candidate(now, warm_members, Decimal(13))], now)
+    assert "ensemble_off_track_vs_observations" not in engine.signals[-1].reasons
+    assert engine.account(now).open_positions == 1
+
+    # A minority of members already beaten (10% said 9C, it is 7C) is normal
+    # spread, not a broken forecast.
+    mixed = (Decimal(6),) * 164 + (Decimal(9),) * 18
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_minimum_no_candidate(now, mixed, Decimal(7))], now)
+    assert "ensemble_off_track_vs_observations" not in engine.signals[-1].reasons

@@ -526,6 +526,18 @@ class Settings(BaseSettings):
     # local time and never include the market's own day (that is what the
     # live extrema are for). Zero days disables.
     paper_probabilistic_recent_history_days: int = Field(default=7, ge=0, le=30)
+    # 2026-09-13 Warsaw: "5C or below" No on a 99.7% ensemble whose members
+    # put the night's minimum at 11-13C while the airport was already reading
+    # 7C in fog. A member whose forecast extreme has ALREADY been beaten by
+    # the day's running extreme is proven wrong -- the real minimum can only
+    # go lower, the real maximum only higher -- and once more than this share
+    # of the ensemble is in that state the forecast is not tracking today and
+    # its confidence means nothing. Probabilistic-lane entries are vetoed
+    # (`ensemble_off_track_vs_observations`); sealed entries never depend on
+    # the forecast and are untouched. 1.0 disables.
+    paper_probabilistic_max_ensemble_share_already_wrong: Decimal = Field(
+        default=Decimal("0.25"), ge=0, le=1
+    )
     paper_probabilistic_extreme_reversal_enabled: bool = True
     paper_probabilistic_extreme_reversal_degrees: Decimal = Field(
         default=Decimal("1"), ge=0, le=5

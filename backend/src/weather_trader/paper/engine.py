@@ -1929,6 +1929,11 @@ class PaperTradingEngine:
         )
         if recent_history_contradiction:
             reasons.append("recent_history_contradicts_forecast")
+        forecast_off_track = bool(
+            not monotonic_confirmation and self._ensemble_off_track(candidate)
+        )
+        if forecast_off_track:
+            reasons.append("ensemble_off_track_vs_observations")
         # Folded into the same flag the probabilistic lane checks below, so
         # the physical test cannot be waived by any path that honours the
         # clock one. Applies to every forecast-only entry, not just exact
@@ -1963,6 +1968,7 @@ class PaperTradingEngine:
             and ask >= self._settings.paper_probabilistic_entry_min_ask_price
             and exact_bucket_window_open
             and not recent_history_contradiction
+            and not forecast_off_track
         )
         confirmation_satisfied = monotonic_confirmation or probabilistic_entry_ready or (
             not self._settings.paper_require_monotonic_confirmation
@@ -1978,6 +1984,7 @@ class PaperTradingEngine:
             # previously wired only into `probabilistic_entry_ready`.
             and exact_bucket_window_open
             and not recent_history_contradiction
+            and not forecast_off_track
         )
         # Forecast-only entries remain eligible across the complete valid CLOB
         # price domain when the ensemble is fresh, unanimous enough and the
@@ -2593,6 +2600,47 @@ class PaperTradingEngine:
             ensemble_probability_for_outcome
             < self._settings.paper_forecast_sanity_veto_min_outcome_probability
         )
+
+    def _ensemble_off_track(self, candidate: PaperCandidate) -> bool:
+        """Whether today's observations have already proven the ensemble wrong.
+
+        Warsaw 2026-09-13: members put the minimum at 11-13C, the airport was
+        reading 7C, and the lane still bought "5C or below" No at 99.7%. A
+        member whose forecast extreme the running extreme has already beaten
+        cannot be right any more (the real minimum only falls further, the
+        real maximum only rises further). When more than
+        `paper_probabilistic_max_ensemble_share_already_wrong` of the members
+        are in that state, the forecast is not tracking this day and its
+        agreement is noise, not evidence. Compared after rounding to the
+        market's unit, the same way settlement and `_forecast_probability_yes`
+        round.
+        """
+
+        forecast = candidate.forecast
+        limit = self._settings.paper_probabilistic_max_ensemble_share_already_wrong
+        if forecast is None or limit >= 1:
+            return False
+        represented = candidate.represented
+        extrema = candidate.primary_extrema or candidate.extrema
+        if represented.kind == "maximum":
+            members = forecast.member_maxima_celsius
+            observed = celsius_to_unit(extrema.maximum_celsius, represented.unit)
+        else:
+            members = forecast.member_minima_celsius
+            observed = celsius_to_unit(extrema.minimum_celsius, represented.unit)
+        if not members:
+            return False
+        observed = observed.to_integral_value(rounding=ROUND_HALF_UP)
+        wrong = 0
+        for member in members:
+            value = celsius_to_unit(member, represented.unit).to_integral_value(
+                rounding=ROUND_HALF_UP
+            )
+            if (represented.kind == "maximum" and value < observed) or (
+                represented.kind == "minimum" and value > observed
+            ):
+                wrong += 1
+        return Decimal(wrong) / Decimal(len(members)) > limit
 
     def _recent_history_contradicts_no(self, candidate: PaperCandidate) -> bool:
         """Whether the station itself, on a recent completed day, produced the
