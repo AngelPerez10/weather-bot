@@ -5485,3 +5485,36 @@ def test_forecast_lane_is_vetoed_once_observations_have_proven_the_ensemble_wron
     engine = PaperTradingEngine(settings)
     engine.cycle([_minimum_no_candidate(now, mixed, Decimal(7))], now)
     assert "ensemble_off_track_vs_observations" not in engine.signals[-1].reasons
+
+
+def test_reversal_before_the_afternoon_does_not_count_as_the_extreme_passing() -> None:
+    """Seattle 2026-09-13: 55F overnight, 54F from dawn on, bought 'No 64-65F'
+    at 10:09 local because the reading sat 1F under the running maximum for
+    hours -- a morning plateau, with the afternoon peak still to come."""
+
+    settings = Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=False,
+        paper_require_rapid_exit_book=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_min_interval_seconds=0,
+        paper_probabilistic_extreme_reversal_enabled=True,
+        paper_forecast_min_local_hour_maximum=10,
+    )
+    # 08:09Z = 10:09 in Europe/Paris; reading 21C for 40 minutes under a 22C max.
+    morning = datetime(2026, 8, 7, 7, 29, tzinfo=UTC)
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_exact_bucket_yes_candidate(morning, Decimal(21))], morning)
+    later = morning + timedelta(minutes=40)
+    engine.cycle([_exact_bucket_yes_candidate(later, Decimal(21))], later)
+    assert "extreme_not_yet_passed" in engine.signals[-1].reasons
+    assert engine.account(later).open_positions == 0
+
+    # The same 40-minute retreat after 14:00 local is the real thing.
+    afternoon = datetime(2026, 8, 7, 12, 30, tzinfo=UTC)  # 14:30 local
+    engine.cycle([_exact_bucket_yes_candidate(afternoon, Decimal(21))], afternoon)
+    later = afternoon + timedelta(minutes=40)
+    engine.cycle([_exact_bucket_yes_candidate(later, Decimal(21))], later)
+    assert "extreme_not_yet_passed" not in engine.signals[-1].reasons
+    assert engine.account(later).open_positions == 1

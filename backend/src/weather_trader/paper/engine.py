@@ -2690,6 +2690,18 @@ class PaperTradingEngine:
         if latest is None:
             self._extreme_reversal_since.pop(candidate.token_id, None)
             return False
+        local_hour = now.astimezone(ZoneInfo(candidate.spec.timezone or "UTC")).hour
+        hour_floor = (
+            self._settings.paper_probabilistic_extreme_reversal_min_local_hour_maximum
+            if candidate.represented.kind == "maximum"
+            else self._settings.paper_probabilistic_extreme_reversal_min_local_hour_minimum
+        )
+        if local_hour < hour_floor:
+            # A pre-dawn or morning dip is not the day's extreme passing
+            # (Seattle 2026-09-13: 55F overnight, 54F from 05:53, bought at
+            # 10:09 with the afternoon still to come).
+            self._extreme_reversal_since.pop(candidate.token_id, None)
+            return False
         unit = candidate.represented.unit
         reading = celsius_to_unit(latest, unit)
         margin = self._settings.paper_probabilistic_extreme_reversal_degrees

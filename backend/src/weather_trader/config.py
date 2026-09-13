@@ -539,6 +539,19 @@ class Settings(BaseSettings):
         default=Decimal("0.25"), ge=0, le=1
     )
     paper_probabilistic_extreme_reversal_enabled: bool = True
+    # Seattle 2026-09-13 10:09 local: the overnight plateau (55F until dawn,
+    # 54F after) satisfied the reversal test hours before the afternoon peak
+    # the market is actually about -- a morning dip is not the day's extreme
+    # passing. The reversal only counts once the local clock is past the
+    # hour before which the real extreme essentially never forms: 14h for a
+    # maximum, 5h for a minimum. Independent of paper_forecast_min_local_hour_*
+    # (10h in production), which gates the forecast lane as a whole.
+    paper_probabilistic_extreme_reversal_min_local_hour_maximum: int = Field(
+        default=14, ge=0, le=23
+    )
+    paper_probabilistic_extreme_reversal_min_local_hour_minimum: int = Field(
+        default=5, ge=0, le=23
+    )
     paper_probabilistic_extreme_reversal_degrees: Decimal = Field(
         default=Decimal("1"), ge=0, le=5
     )
