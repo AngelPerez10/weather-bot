@@ -497,15 +497,23 @@ class Settings(BaseSettings):
     )
     # 2026-09-12 Munich: "highest exactly 22C" Yes, bought at 15:56 local (the
     # hour floor above had been open for 56 minutes) while the station was
-    # reading 22C -- i.e. ON the number, with the peak not yet behind it. It
+    # reading 22C -- ON the number, with the peak not yet behind it. It
     # printed 23C twenty-four minutes later and the position went to 0.001
-    # (-$4.99). The clock cannot tell "the extreme is in" from "still forming";
-    # the thermometer can: a Yes on an exact bucket now also needs the current
-    # reading to have retreated from the day's extreme by at least this many
-    # degrees (in the market's own unit) and to have stayed there this long.
-    # Across the full record, Yes-on-exact-bucket entries were 19 wins / 1 loss
-    # and still net negative (-$0.87): pennies when right, the whole stake
-    # when wrong, so this population is worth losing early entries on.
+    # (-$4.99). The same evening: Atlanta "84-85F" No bought at 11:47 local
+    # (max landed on 84.0), Chicago "86-87F" No at 14:42 local on a 99.7%
+    # ensemble (max landed on 87.1), Warsaw "5C or below" No at 03:31 local
+    # with three hours of cooling left. Every one of them was a forecast-lane
+    # entry placed while the day's extreme was still forming, and a 182-member
+    # ensemble is systematically over-confident about which 1-2 degree bin
+    # the extreme lands in. The clock cannot tell "the extreme is in" from
+    # "still forming"; the thermometer can: EVERY probabilistic-lane entry
+    # (Yes or No, any bin shape) now also needs the current reading to have
+    # retreated from the day's running extreme by at least this many degrees
+    # (in the market's own unit) and to have stayed there this long. Sealed
+    # entries are unaffected (their extreme is already recorded). This turns
+    # the lane into "bet on the forecast only once the day has visibly turned",
+    # which costs most of its early entries and is the user's explicit choice
+    # of win rate over volume.
     # 2026-09-12 Panama: "highest 33C or higher" No, bought on a 98% ensemble
     # while the same station had printed 34C four days earlier. A forecast
     # that confident against a climate that contradicted it this week does
@@ -518,10 +526,11 @@ class Settings(BaseSettings):
     # local time and never include the market's own day (that is what the
     # live extrema are for). Zero days disables.
     paper_probabilistic_recent_history_days: int = Field(default=7, ge=0, le=30)
-    paper_probabilistic_exact_bucket_reversal_degrees: Decimal = Field(
+    paper_probabilistic_extreme_reversal_enabled: bool = True
+    paper_probabilistic_extreme_reversal_degrees: Decimal = Field(
         default=Decimal("1"), ge=0, le=5
     )
-    paper_probabilistic_exact_bucket_reversal_seconds: int = Field(
+    paper_probabilistic_extreme_reversal_seconds: int = Field(
         default=1800, ge=0, le=21600
     )
     # --- Ensemble as an advisory-only aid. Neither setting below can authorize

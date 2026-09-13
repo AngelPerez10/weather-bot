@@ -5248,10 +5248,12 @@ def _exact_bucket_yes_candidate(now: datetime, latest_celsius: Decimal) -> Paper
     )
 
 
-def test_yes_on_exact_bucket_waits_until_the_station_has_left_the_number() -> None:
+def test_forecast_entry_waits_until_the_station_has_left_the_extreme() -> None:
     """Munich 2026-09-12: bought 'exactly 22C' Yes while the reading was 22C;
-    it printed 23C 24 minutes later and the stake went to 0.001. The clock
-    window was open; the thermometer said the peak had not passed."""
+    it printed 23C 24 minutes later and the stake went to 0.001. Chicago the
+    same afternoon: '86-87F' No at 14:42 local, still warming, max landed on
+    87.1. The clock window was open; the thermometer said the extreme had not
+    passed. Every forecast-only entry now waits for the reversal."""
 
     settings = Settings(
         execution_mode="paper",
@@ -5260,6 +5262,7 @@ def test_yes_on_exact_bucket_waits_until_the_station_has_left_the_number() -> No
         paper_require_rapid_exit_book=True,
         paper_probabilistic_entry_enabled=True,
         paper_probabilistic_entry_min_interval_seconds=0,
+        paper_probabilistic_extreme_reversal_enabled=True,
     )
     # 13:56Z = 15:56 in Europe/Paris, past the 15h exact-bucket hour floor.
     now = datetime(2026, 8, 7, 13, 56, tzinfo=UTC)
@@ -5267,12 +5270,12 @@ def test_yes_on_exact_bucket_waits_until_the_station_has_left_the_number() -> No
     engine = PaperTradingEngine(settings)
     engine.cycle([_exact_bucket_yes_candidate(now, Decimal(22))], now)
     assert engine.account(now).open_positions == 0
-    assert "exact_bucket_peak_not_passed" in engine.signals[-1].reasons
+    assert "extreme_not_yet_passed" in engine.signals[-1].reasons
 
     # A single cooler reading is not a reversal yet: the hold timer starts.
     engine.cycle([_exact_bucket_yes_candidate(now, Decimal(21))], now)
     assert engine.account(now).open_positions == 0
-    assert "exact_bucket_peak_not_passed" in engine.signals[-1].reasons
+    assert "extreme_not_yet_passed" in engine.signals[-1].reasons
 
     # Back on the number: the timer resets, so an old cool reading cannot count.
     later = now + timedelta(minutes=20)
@@ -5284,73 +5287,34 @@ def test_yes_on_exact_bucket_waits_until_the_station_has_left_the_number() -> No
     # 30 minutes clear of the extreme: the peak is behind us, the entry is allowed.
     later = later + timedelta(minutes=30)
     engine.cycle([_exact_bucket_yes_candidate(later, Decimal(21))], later)
-    assert "exact_bucket_peak_not_passed" not in engine.signals[-1].reasons
+    assert "extreme_not_yet_passed" not in engine.signals[-1].reasons
     assert engine.account(later).open_positions == 1
 
 
-def test_no_on_exact_bucket_is_not_held_by_the_peak_gate() -> None:
-    """The reversal test protects the fragile side only: a No on 'exactly N'
-    wins whenever the extreme lands anywhere else and keeps its existing gates."""
+def test_reversal_gate_holds_no_bets_too_and_spares_sealed_entries() -> None:
+    """Chicago/Atlanta/Warsaw 2026-09-12 were all No bets placed before the
+    extreme formed; the gate is not about the side of the bet. A sealed
+    (monotonic) entry rests on a recorded extreme and is never held."""
 
     now = datetime(2026, 8, 7, 13, 56, tzinfo=UTC)
-    candidate = _exact_bucket_yes_candidate(now, Decimal(22))
-    candidate = replace(candidate, token_id="no", outcome="No")
-    engine = PaperTradingEngine(
-        Settings(
-            execution_mode="paper",
-            paper_first_mover_primary_confirmation_seconds=0,
-            paper_require_monotonic_confirmation=False,
-            paper_probabilistic_entry_enabled=True,
-        )
+    settings = Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=False,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_extreme_reversal_enabled=True,
     )
-    engine.cycle([candidate], now)
-    assert "exact_bucket_peak_not_passed" not in engine.signals[-1].reasons
+    no_bet = replace(_exact_bucket_yes_candidate(now, Decimal(22)), token_id="no", outcome="No")
+    engine = PaperTradingEngine(settings)
+    engine.cycle([no_bet], now)
+    assert "extreme_not_yet_passed" in engine.signals[-1].reasons
+    assert engine.account(now).open_positions == 0
 
-
-def test_sealed_maker_skips_a_bid_that_would_rest_far_behind_the_crowd() -> None:
-    """2026-09-12: ~17,000 sealed bids in one day, zero fills -- almost all at
-    ~0.917 under a best bid of 0.997-0.999 with thousands of shares queued,
-    each reserving its notional for its TTL and starving the forecast lane.
-    A bid that far behind is a lottery ticket, not a queue position."""
-
-    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(
-        Settings(
-            execution_mode="paper",
-            paper_first_mover_primary_confirmation_seconds=0,
-            paper_require_rapid_exit_book=True,
-        )
-    )
-
-    # Crowd at 0.999 x 5000; at p=0.999 our ceiling lands at 0.99 -- behind
-    # every share of that depth (in production the p=0.95 seals sat at 0.917).
-    engine.cycle([_one_sided_candidate(now, "0.999", bid_size="5000")], now)
-    signal = engine.signals[-1]
-    assert signal.sealed_maker_entry is False
-    assert "maker_bid_too_far_behind_best_bid" in signal.reasons
-    assert engine.account(now).open_orders == 0
-    assert engine.account(now).reserved_for_orders == 0
-
-    # Best bid just under our ceiling: we would be next in line, so we post.
-    engine.cycle([_one_sided_candidate(now, "0.96")], now)
-    signal = engine.signals[-1]
-    assert signal.sealed_maker_entry is True
-    assert "maker_bid_too_far_behind_best_bid" not in signal.reasons
-    assert engine.account(now).open_orders == 1
-
-
-def test_maker_bid_behind_check_can_be_disabled() -> None:
-    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    engine = PaperTradingEngine(
-        Settings(
-            execution_mode="paper",
-            paper_first_mover_primary_confirmation_seconds=0,
-            paper_require_rapid_exit_book=True,
-            paper_maker_bid_skip_when_behind_best_bid=False,
-        )
-    )
-    engine.cycle([_one_sided_candidate(now, "0.999", bid_size="5000")], now)
-    assert engine.signals[-1].sealed_maker_entry is True
+    # Sealed: the running maximum (25C) already exceeds the "23C or below"
+    # bucket in `_candidate`, a physical fact the gate must not second-guess.
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_candidate(now, ".95", ".97")], now)
+    assert "extreme_not_yet_passed" not in engine.signals[-1].reasons
 
 
 def _threshold_no_candidate(

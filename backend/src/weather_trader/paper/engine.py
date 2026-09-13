@@ -210,9 +210,8 @@ class PaperTradingEngine:
         # corroboration before it is allowed to fire alone.
         self._primary_pending_since: dict[str, datetime] = {}
         # token_id -> first time the station reading was seen clear of the
-        # day's extreme for a Yes-on-exact-bucket candidate; see
-        # `_exact_bucket_peak_passed`.
-        self._exact_bucket_reversal_since: dict[str, datetime] = {}
+        # day's extreme for a forecast-lane candidate; see `_extreme_passed`.
+        self._extreme_reversal_since: dict[str, datetime] = {}
         self._passive_analytics_dirty = False
         self._last_passive_checkpoint_at: datetime | None = None
         self.cash = settings.paper_bankroll
@@ -1932,14 +1931,14 @@ class PaperTradingEngine:
             reasons.append("recent_history_contradicts_forecast")
         # Folded into the same flag the probabilistic lane checks below, so
         # the physical test cannot be waived by any path that honours the
-        # clock one.
+        # clock one. Applies to every forecast-only entry, not just exact
+        # buckets -- see paper_probabilistic_extreme_reversal_degrees.
         if (
-            exact_bucket
-            and candidate.outcome == "Yes"
+            self._settings.paper_probabilistic_extreme_reversal_enabled
             and not monotonic_confirmation
-            and not self._exact_bucket_peak_passed(candidate, now)
+            and not self._extreme_passed(candidate, now)
         ):
-            reasons.append("exact_bucket_peak_not_passed")
+            reasons.append("extreme_not_yet_passed")
             exact_bucket_window_open = False
         # The reference trader keeps trading through this exact monotonic
         # requirement: their real fills run 93-99c on a forecast that has not
@@ -2623,38 +2622,39 @@ class PaperTradingEngine:
                 return True
         return False
 
-    def _exact_bucket_peak_passed(self, candidate: PaperCandidate, now: datetime) -> bool:
+    def _extreme_passed(self, candidate: PaperCandidate, now: datetime) -> bool:
         """Whether the station says the day's extreme is already behind it.
 
-        For a Yes on "exactly N degrees" the bet only pays if the extreme
-        *lands* on N, so buying while the reading still sits on N (Munich
-        2026-09-12, 22C at 15:56 local, 23C at 16:20) is buying the peak
+        A forecast-only entry bets on which bin the extreme *lands* in, so
+        buying while the reading still sits at the running extreme (Munich
+        2026-09-12, 22C at 15:56 local, 23C at 16:20; Chicago the same
+        afternoon, 84.9F at 14:42 local, 87.1F later) is buying the peak
         before it has formed. The reversal test: the current reading has
         retreated from the running extreme by at least
-        `paper_probabilistic_exact_bucket_reversal_degrees` (market unit) and
-        has held there for `..._reversal_seconds`. The hold timer is per
-        token and resets the moment the reading climbs back, so a single
-        cool reading between two warm ones never opens the gate.
+        `paper_probabilistic_extreme_reversal_degrees` (market unit) and has
+        held there for `..._reversal_seconds`. The hold timer is per token
+        and resets the moment the reading climbs back, so a single cool
+        reading between two warm ones never opens the gate.
         """
 
         extrema = candidate.primary_extrema or candidate.extrema
         latest = extrema.latest_temperature_celsius
         if latest is None:
-            self._exact_bucket_reversal_since.pop(candidate.token_id, None)
+            self._extreme_reversal_since.pop(candidate.token_id, None)
             return False
         unit = candidate.represented.unit
         reading = celsius_to_unit(latest, unit)
-        margin = self._settings.paper_probabilistic_exact_bucket_reversal_degrees
+        margin = self._settings.paper_probabilistic_extreme_reversal_degrees
         if candidate.represented.kind == "maximum":
             retreated = reading <= celsius_to_unit(extrema.maximum_celsius, unit) - margin
         else:
             retreated = reading >= celsius_to_unit(extrema.minimum_celsius, unit) + margin
         if not retreated:
-            self._exact_bucket_reversal_since.pop(candidate.token_id, None)
+            self._extreme_reversal_since.pop(candidate.token_id, None)
             return False
-        since = self._exact_bucket_reversal_since.setdefault(candidate.token_id, now)
+        since = self._extreme_reversal_since.setdefault(candidate.token_id, now)
         return (now - since).total_seconds() >= (
-            self._settings.paper_probabilistic_exact_bucket_reversal_seconds
+            self._settings.paper_probabilistic_extreme_reversal_seconds
         )
 
     @staticmethod
