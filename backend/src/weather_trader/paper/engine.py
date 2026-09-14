@@ -1934,6 +1934,12 @@ class PaperTradingEngine:
         )
         if forecast_off_track:
             reasons.append("ensemble_off_track_vs_observations")
+        forecast_center_too_close = bool(
+            not monotonic_confirmation and self._forecast_center_too_close(candidate)
+        )
+        if forecast_center_too_close:
+            reasons.append("forecast_center_too_close_to_bin")
+            forecast_off_track = True
         # Folded into the same flag the probabilistic lane checks below, so
         # the physical test cannot be waived by any path that honours the
         # clock one. Applies to every forecast-only entry, not just exact
@@ -2600,6 +2606,38 @@ class PaperTradingEngine:
             ensemble_probability_for_outcome
             < self._settings.paper_forecast_sanity_veto_min_outcome_probability
         )
+
+    def _forecast_center_too_close(self, candidate: PaperCandidate) -> bool:
+        """Whether the ensemble's own median extreme sits within
+        `paper_probabilistic_min_forecast_center_distance_degrees` of the bin a
+        No bet needs the extreme to miss (or inside it). See the setting."""
+
+        limit = self._settings.paper_probabilistic_min_forecast_center_distance_degrees
+        forecast = candidate.forecast
+        if limit <= 0 or forecast is None or candidate.outcome != "No":
+            return False
+        represented = candidate.represented
+        members = (
+            forecast.member_maxima_celsius
+            if represented.kind == "maximum"
+            else forecast.member_minima_celsius
+        )
+        if not members:
+            return False
+        ordered = sorted(members)
+        center = celsius_to_unit(ordered[len(ordered) // 2], represented.unit)
+        lower, upper = represented.lower, represented.upper
+        if lower is not None and upper is not None:
+            if lower <= center <= upper:
+                return True
+            distance = min(abs(center - lower), abs(center - upper))
+        elif lower is not None:  # "X or higher": No needs the extreme below X
+            distance = lower - center
+        elif upper is not None:  # "X or below": No needs the extreme above X
+            distance = center - upper
+        else:
+            return False
+        return distance < limit
 
     def _ensemble_off_track(self, candidate: PaperCandidate) -> bool:
         """Whether today's observations have already proven the ensemble wrong.
@@ -3735,11 +3773,22 @@ class PaperTradingEngine:
                 )
             stop_loss_since = position.stop_loss_since
             stop_loss_ready = False
+            # The drawdown band is the forecast lane's loss cap: the ensemble
+            # cannot shield it (the ensemble is what is wrong when such an
+            # entry goes bad); only a sealed station reading or a locked band
+            # can.
+            drawdown_breached = bool(
+                not entered_on_seal
+                and drawdown > 0
+                and fresh_post_entry_book
+                and best_bid is not None
+                and best_bid <= position.average_entry - drawdown
+            )
             if self._settings.paper_stop_loss_enabled and confirmation_elapsed:
                 if (
                     data_still_supports_entry
-                    or forecast_data_still_supports_entry
                     or band_reading_locked
+                    or (forecast_data_still_supports_entry and not drawdown_breached)
                 ):
                     stop_loss_since = None
                 elif (

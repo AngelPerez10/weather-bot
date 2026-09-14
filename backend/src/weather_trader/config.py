@@ -538,7 +538,25 @@ class Settings(BaseSettings):
     paper_probabilistic_max_ensemble_share_already_wrong: Decimal = Field(
         default=Decimal("0.25"), ge=0, le=1
     )
-    paper_probabilistic_extreme_reversal_enabled: bool = True
+    # 2026-09-14: OFF by default. Measured over two full days (2,244 resolved
+    # markets, 7,117 real fills): waiting for the reversal left the lane with
+    # 2 entries/day and no margin (by then the market had repriced), while
+    # the money in these markets changes hands at 0.70-0.90 in the afternoon
+    # BEFORE the extreme is in. The lane now enters in that window again and
+    # bounds its losses with the price stop below instead of trying to be
+    # certain. Set True to restore the "only after the day has turned" mode.
+    paper_probabilistic_extreme_reversal_enabled: bool = False
+    # 2026-09-14: a No on a bin the forecast itself sits on or next to is the
+    # signature of every forecast-lane loss (Atlanta 84-85F with the ensemble
+    # at ~86, Chicago 86-87F at ~88, Munich exactly-22 at 22): a 182-member
+    # ensemble is over-confident about 1-2 degree bins near its own centre.
+    # Require the ensemble median extreme to sit at least this many degrees
+    # (market unit) away from the nearest edge of the bin a No bet needs to
+    # miss. Yes bets (which need the centre INSIDE the bin) are not judged.
+    # Zero disables.
+    paper_probabilistic_min_forecast_center_distance_degrees: Decimal = Field(
+        default=Decimal("2"), ge=0, le=10
+    )
     # Seattle 2026-09-13 10:09 local: the overnight plateau (55F until dawn,
     # 54F after) satisfied the reversal test hours before the afternoon peak
     # the market is actually about -- a morning dip is not the day's extreme
@@ -858,8 +876,15 @@ class Settings(BaseSettings):
     # deep absolute floor) catches it -- rarer but larger losses instead of
     # frequent small ones. Bounded by the lane's own notional cap. Set > 0 to
     # bring the drawdown band back.
+    # 2026-09-14: back ON at 0.08 as the lane's real risk control, and it now
+    # fires even while the ensemble still "supports" the bet -- the ensemble
+    # is exactly what is wrong when a forecast entry goes bad (Chicago 86-87F
+    # read 99.7% right up to the 87.1F print), so a shield keyed on it never
+    # let the stop act. Losses were 100% of the stake (Atlanta -$4.45, Munich
+    # -$4.99, Chicago -$5); the reference wallet's worst loss ever is 6% of
+    # its stake. A sealed reading (`data_still_supports_entry`) still shields.
     paper_probabilistic_entry_max_drawdown: Decimal = Field(
-        default=Decimal(0), ge=0, lt=1
+        default=Decimal("0.08"), ge=0, lt=1
     )
     # An authorised probabilistic signal posted as a passive maker bid below a
     # thin overnight ask just expires unfilled. The reference trader crosses

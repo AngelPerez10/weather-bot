@@ -271,6 +271,7 @@ def _rejection_reason_text(reason: str) -> str:
         "ensemble_probability_below_threshold": "probabilidad del ensemble bajo el umbral",
         "model_probability_below_threshold": "probabilidad del modelo bajo el umbral",
         "extreme_not_yet_passed": "pronóstico: el extremo del día aún no ha pasado (esperando que el termómetro dé la vuelta)",
+        "forecast_center_too_close_to_bin": "el pronóstico cae en ese rango o a menos de 2° de él",
         "ensemble_off_track_vs_observations": "el pronóstico ya fue desmentido por las lecturas de hoy",
         "recent_history_contradicts_forecast": "la estación ya cayó en ese rango esta semana; sólo con sello",
         "maker_bid_too_far_behind_best_bid": "libro ya decidido: nuestra puja quedaría muy detrás de la mejor",

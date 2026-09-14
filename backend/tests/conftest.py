@@ -15,15 +15,3 @@ def _settings_ignore_local_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setitem(Settings.model_config, "env_file", None)
 
-
-@pytest.fixture(autouse=True)
-def _forecast_lane_reversal_gate_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The 2026-09-12 "extreme must have passed" gate blocks every forecast-only
-    entry whose fixture does not stage a cooling reading held for 30 minutes,
-    which is nearly every probabilistic-lane test written before it existed.
-    Those tests exercise other gates, so the reversal gate is off for them and
-    switched on explicitly by the tests that cover it. Production keeps the
-    code default (on)."""
-
-    monkeypatch.setenv("WEATHER_TRADER_PAPER_PROBABILISTIC_EXTREME_REVERSAL_ENABLED", "false")
-

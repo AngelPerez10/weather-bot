@@ -3235,8 +3235,8 @@ def _forecast_yes_candidate(
     )
 
 
-def _forecast_exit_settings() -> Settings:
-    return Settings(
+def _forecast_exit_settings(**overrides: object) -> Settings:
+    base: dict[str, object] = dict(
         execution_mode="paper",
         paper_first_mover_primary_confirmation_seconds=0,
         paper_require_monotonic_confirmation=True,
@@ -3246,7 +3246,44 @@ def _forecast_exit_settings() -> Settings:
         paper_stop_loss_enabled=True,
         paper_stop_loss_price=Decimal("0.50"),
         paper_stop_loss_confirmation_seconds=10,
+        # The 2026-09-06 "exit on the weather, not the price" mode these
+        # tests document; production runs the 0.08 drawdown cap since
+        # 2026-09-14 (see the test right below).
+        paper_probabilistic_entry_max_drawdown=Decimal(0),
     )
+    base.update(overrides)
+    return Settings(**base)
+
+
+def test_a_forecast_position_is_cut_at_the_drawdown_cap_even_while_the_ensemble_still_believes() -> None:
+    """2026-09-14 strategy pivot: the forecast lane's losses are bounded by
+    the price, because the ensemble is precisely what is wrong when such an
+    entry goes bad (Chicago 86-87F read 99.7% right up to the 87.1F print,
+    -100% of the stake). An 8c drawdown held past the confirmation window
+    exits even though the forecast still supports the bet."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        _forecast_exit_settings(paper_probabilistic_entry_max_drawdown=Decimal("0.08"))
+    )
+    engine.cycle([_forecast_yes_candidate(now, ".955", ".965")], now)
+    assert engine.account(now).open_positions == 1
+    entry = engine.positions["market-1"].average_entry
+
+    # Bid inside the band: nothing happens.
+    later = now + timedelta(seconds=20)
+    engine.cycle([_forecast_yes_candidate(later, ".92", ".93")], later)
+    assert engine.account(later).open_positions == 1
+
+    # Bid 0.86 (>8c under entry) held for 15s: cut, loss bounded near -10%.
+    for offset in (40, 56):
+        later = now + timedelta(seconds=offset)
+        engine.cycle([_forecast_yes_candidate(later, ".86", ".87")], later)
+    assert engine.account(later).open_positions == 0
+    trade = engine.closed_trades[-1]
+    assert trade.reason == "stop_loss_protective_exit"
+    assert trade.exit_price == Decimal("0.86")
+    assert entry - trade.exit_price >= Decimal("0.08")
 
 
 def test_a_forecast_position_is_not_cut_by_price_while_the_weather_still_allows_it() -> None:
@@ -5391,7 +5428,7 @@ def _threshold_no_candidate(
             station_id="LFPB",
             local_date=date(2026, 8, 7),
             generated_at=now,
-            member_maxima_celsius=(Decimal("31.3"),) * 178 + (Decimal(33),) * 4,
+            member_maxima_celsius=(Decimal("30.6"),) * 178 + (Decimal(33),) * 4,
             member_minima_celsius=(Decimal(26),) * 182,
             model_count=4,
             bias_celsius=Decimal("0.2"),
@@ -5566,3 +5603,45 @@ def test_reversal_before_the_afternoon_does_not_count_as_the_extreme_passing() -
     engine.cycle([_exact_bucket_yes_candidate(later, Decimal(21))], later)
     assert "extreme_not_yet_passed" not in engine.signals[-1].reasons
     assert engine.account(later).open_positions == 1
+
+
+def test_no_bet_needs_the_forecast_centre_two_degrees_clear_of_the_bin() -> None:
+    """Atlanta 84-85F (ensemble ~86), Chicago 86-87F (ensemble ~88), Munich
+    exactly-22 (ensemble 22): every forecast-lane loss was a No on a bin the
+    ensemble itself sat on or right next to. The median member extreme must
+    clear the nearest bin edge by 2 degrees (market unit)."""
+
+    now = datetime(2026, 8, 7, 16, tzinfo=UTC)
+    settings = Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=False,
+        paper_probabilistic_entry_enabled=True,
+    )
+    calm = tuple((date(2026, 8, 6) - timedelta(days=i), Decimal(29), Decimal(26)) for i in range(7))
+
+    # Threshold "33C or higher" No with the centre at 31.3: 1.7 away -> held.
+    close = _threshold_no_candidate(now, calm)
+    close = replace(close, forecast=replace(close.forecast, member_maxima_celsius=(Decimal("31.3"),) * 182))
+    engine = PaperTradingEngine(settings)
+    engine.cycle([close], now)
+    assert "forecast_center_too_close_to_bin" in engine.signals[-1].reasons
+    assert engine.account(now).open_positions == 0
+
+    # Centre at 30.6: 2.4 away -> fine.
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_threshold_no_candidate(now, calm)], now)
+    assert "forecast_center_too_close_to_bin" not in engine.signals[-1].reasons
+
+    # Exact bucket "exactly 22C" No with the centre ON 22 -> held.
+    on_bin = replace(
+        _exact_bucket_yes_candidate(now, Decimal(19)), token_id="no", outcome="No"
+    )
+    engine = PaperTradingEngine(settings)
+    engine.cycle([on_bin], now)
+    assert "forecast_center_too_close_to_bin" in engine.signals[-1].reasons
+
+    # The same exact bucket as a Yes is not judged by this gate.
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_exact_bucket_yes_candidate(now, Decimal(19))], now)
+    assert "forecast_center_too_close_to_bin" not in engine.signals[-1].reasons
