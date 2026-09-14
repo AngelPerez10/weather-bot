@@ -3767,6 +3767,11 @@ class PaperTradingEngine:
             drawdown = self._settings.paper_probabilistic_entry_max_drawdown
             stop_loss_since = position.stop_loss_since
             stop_loss_ready = False
+            stop_floor = (
+                position.average_entry
+                - drawdown
+                - self._settings.paper_stop_loss_max_slippage
+            )
             # The drawdown band is the forecast lane's loss cap: the ensemble
             # cannot shield it (the ensemble is what is wrong when such an
             # entry goes bad); only a sealed station reading or a locked band
@@ -3791,6 +3796,17 @@ class PaperTradingEngine:
                     or best_ask <= position.average_entry - drawdown / 2
                 )
             )
+            # A stop that could not execute (see below) left the exit order
+            # resting at the floor; once the breach is gone -- the ask came
+            # back, or the station sealed the outcome -- the order goes back
+            # to the normal 0.99 target so a recovery is not sold cheap.
+            if target < self._settings.paper_exit_final and (
+                not drawdown_breached or data_still_supports_entry or band_reading_locked
+            ):
+                target = self._settings.paper_exit_final
+                updated = updated.model_copy(update={"exit_order_price": target})
+                exit_depth = book.bid_depth_at_or_above(target)
+                immediate_bid_ready = False
             if self._settings.paper_stop_loss_enabled and confirmation_elapsed:
                 if (
                     data_still_supports_entry
@@ -3816,20 +3832,35 @@ class PaperTradingEngine:
                     stop_loss_since = None
             updated = updated.model_copy(update={"stop_loss_since": stop_loss_since})
             if stop_loss_ready and best_bid is not None:
-                self._close(
-                    market_id,
-                    updated,
-                    updated.shares,
-                    best_bid,
-                    now,
-                    "stop_loss_protective_exit",
-                )
-                closed += 1
-                continue
+                if entered_on_seal or drawdown <= 0 or best_bid >= stop_floor:
+                    self._close(
+                        market_id,
+                        updated,
+                        updated.shares,
+                        best_bid,
+                        now,
+                        "stop_loss_protective_exit",
+                    )
+                    closed += 1
+                    continue
+                # Air pocket under the band (Miami 2026-09-14: bid 0.51 under
+                # an entry at 0.97): do not dump into it. Rest the exit at the
+                # floor instead; `immediate_bid_ready` below sells the moment
+                # a real buyer reaches it, and the target snaps back to 0.99
+                # if the breach clears first.
+                if target > stop_floor:
+                    target = stop_floor
+                    updated = updated.model_copy(
+                        update={"exit_order_price": target, "exit_status": "stop_resting_at_floor"}
+                    )
+                    self.positions[market_id] = updated
+                    continue
             if not confirmation_elapsed:
                 exit_status = "confirming_entry"
             elif not fresh_post_entry_book:
                 exit_status = "waiting_fresh_book"
+            elif target < self._settings.paper_exit_final and not immediate_bid_ready:
+                exit_status = "stop_resting_at_floor"
             elif immediate_bid_ready:
                 # This is an executable FOK-style path. The passive ask queue
                 # shown in telemetry is irrelevant once a complete real bid
@@ -3846,13 +3877,14 @@ class PaperTradingEngine:
                 # Liquidate the complete position only at the reference's
                 # final target after a separately refreshed book confirms the
                 # FOK-sized buyer. The entry snapshot cannot fill both legs.
+                floored = target < self._settings.paper_exit_final
                 self._close(
                     market_id,
                     updated,
                     updated.shares,
-                    target,
+                    (best_bid if floored and best_bid is not None else target),
                     now,
-                    "full_exit_0.99",
+                    "stop_loss_limit_exit" if floored else "full_exit_0.99",
                 )
                 closed += 1
             else:

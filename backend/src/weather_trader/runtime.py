@@ -175,6 +175,8 @@ def _position_exit_status(value: str) -> str:
         "waiting_buyer_0.99": "Esperando comprador real a 99¢",
         "waiting_full_depth_0.99": "Falta profundidad compradora a 99¢",
         "executable_0.99": "Venta ejecutable a 99¢",
+        "executable_0.99_taker": "Venta ejecutable a 99¢",
+        "stop_resting_at_floor": "Stop armado: venta puesta en el piso (no se malvende en el hueco)",
     }.get(value, "Salida publicada a 99¢")
 
 

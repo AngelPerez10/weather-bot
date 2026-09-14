@@ -136,3 +136,54 @@ def test_a_vanished_bid_under_an_unmoved_ask_is_an_air_pocket_not_a_stop() -> No
     _cycle(engine, start + timedelta(seconds=45), max_c=Decimal(20), bid="0.80", ask="0.84")
     assert engine.account(start + timedelta(seconds=45)).open_positions == 0
     assert engine.closed_trades[-1].reason == "stop_loss_protective_exit"
+
+
+def test_stop_never_dumps_into_an_air_pocket_it_rests_at_the_floor_instead() -> None:
+    """Miami 2026-09-14: the stop confirmed (both sides under the band) and
+    then sold 25.76 shares into the only bid, 0.51, realising -49% on a bet
+    that was winning. The cap must be a cap: with the bid far under the floor
+    (entry - drawdown - slippage) the exit order is re-priced to the floor and
+    rests; it fills only when a real buyer reaches it, and snaps back to 0.99
+    if the breach clears first."""
+
+    start = datetime(2026, 8, 7, 18, tzinfo=UTC)
+    engine = _engine(
+        paper_probabilistic_entry_max_drawdown=Decimal("0.08"),
+        paper_stop_loss_max_slippage=Decimal("0.04"),
+    )
+    _seed(engine, start - timedelta(minutes=5))  # entry 0.90 -> floor 0.78
+
+    # Both sides under the band, held past confirmation, but the only bid is 0.51.
+    _cycle(engine, start, max_c=Decimal(20), bid="0.51", ask="0.84")
+    _cycle(engine, start + timedelta(seconds=15), max_c=Decimal(20), bid="0.51", ask="0.84")
+    position = engine.positions["market-1"]
+    assert not engine.closed_trades
+    assert position.exit_order_price == Decimal("0.78")
+    assert position.exit_status == "stop_resting_at_floor"
+
+    # A real buyer at 0.80 with depth: the resting stop fills there, loss ~-11%.
+    _cycle(engine, start + timedelta(seconds=30), max_c=Decimal(20), bid="0.80", ask="0.84")
+    assert engine.account(start + timedelta(seconds=30)).open_positions == 0
+    trade = engine.closed_trades[-1]
+    assert trade.reason in {"stop_loss_limit_exit", "stop_loss_protective_exit"}
+    assert trade.exit_price == Decimal("0.80")  # bounded: never the 0.51 bid
+
+
+def test_a_floored_stop_snaps_back_to_099_when_the_breach_clears() -> None:
+    start = datetime(2026, 8, 7, 18, tzinfo=UTC)
+    engine = _engine(
+        paper_probabilistic_entry_max_drawdown=Decimal("0.08"),
+        paper_stop_loss_max_slippage=Decimal("0.04"),
+    )
+    _seed(engine, start - timedelta(minutes=5))
+    _cycle(engine, start, max_c=Decimal(20), bid="0.51", ask="0.84")
+    _cycle(engine, start + timedelta(seconds=15), max_c=Decimal(20), bid="0.51", ask="0.84")
+    assert engine.positions["market-1"].exit_order_price == Decimal("0.78")
+
+    # Sellers come back to 0.95: no repricing any more -> target back to 0.99,
+    # and a bid at 0.85 must NOT be taken (it is above the floor but the
+    # position is no longer in stop mode).
+    _cycle(engine, start + timedelta(seconds=30), max_c=Decimal(20), bid="0.85", ask="0.95")
+    position = engine.positions["market-1"]
+    assert position.exit_order_price == Decimal("0.99")
+    assert not engine.closed_trades

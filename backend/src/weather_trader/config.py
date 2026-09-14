@@ -1167,6 +1167,16 @@ class Settings(BaseSettings):
     # 0.50). Shortened to 45s so the sale locks in much closer to the
     # trigger. Still long enough that one bad tick can't fire it alone.
     paper_stop_loss_confirmation_seconds: float = Field(default=45.0, ge=0, le=3600)
+    # 2026-09-14 Miami: the drawdown stop confirmed (ask dipped under the band
+    # for 45s) and then EXECUTED as a market sell into the only bid in the
+    # book -- a bargain-hunter at 0.51 -- realising -49% on a $25 bet that was
+    # winning (minimum 78F against a 74-75F bin, the station at 88F). A loss
+    # cap that can pay 49% is not a cap. The stop may now sell at market only
+    # while the best bid is within this many dollars below the band
+    # (entry - drawdown); further down it instead re-prices the resting exit
+    # order to that floor and waits, so the worst case is bounded by design
+    # (drawdown + this) rather than by whoever happens to be bidding.
+    paper_stop_loss_max_slippage: Decimal = Field(default=Decimal("0.04"), ge=0, le=1)
 
     @field_validator("allowed_resolution_hosts", mode="before")
     @classmethod
