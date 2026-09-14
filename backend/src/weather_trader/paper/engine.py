@@ -3777,12 +3777,25 @@ class PaperTradingEngine:
             # cannot shield it (the ensemble is what is wrong when such an
             # entry goes bad); only a sealed station reading or a locked band
             # can.
+            # A breach needs the market to have actually REPRICED, not just a
+            # bid that vanished: on these thin books the best bid routinely
+            # drops 20-40 points for a minute while the ask never moves
+            # (Shanghai 2026-09-06, bid 0.24 under an ask still at 0.80). If
+            # buyers can still not get in below what we paid minus half the
+            # band, nobody is selling the outcome cheaper -- that is an air
+            # pocket, and selling into it is the whipsaw the user asked
+            # about. No ask at all cannot prove either way, so it counts as a
+            # breach (fail safe).
             drawdown_breached = bool(
                 not entered_on_seal
                 and drawdown > 0
                 and fresh_post_entry_book
                 and best_bid is not None
                 and best_bid <= position.average_entry - drawdown
+                and (
+                    best_ask is None
+                    or best_ask <= position.average_entry - drawdown / 2
+                )
             )
             if self._settings.paper_stop_loss_enabled and confirmation_elapsed:
                 if (

@@ -114,3 +114,25 @@ def test_drawdown_zero_falls_back_to_the_absolute_floor() -> None:
 
     assert engine.account(start + timedelta(seconds=15)).open_positions == 1
     assert not engine.closed_trades
+
+
+def test_a_vanished_bid_under_an_unmoved_ask_is_an_air_pocket_not_a_stop() -> None:
+    """Whipsaw guard (2026-09-14): entry 0.90, bid crashes to 0.60 but the ask
+    still sits at 0.95 -- nobody is selling the outcome cheaper, liquidity
+    just stepped away. Selling into that realises a loss on a bet the market
+    has not repriced. A breach needs the ask under entry minus half the band."""
+
+    start = datetime(2026, 8, 7, 18, tzinfo=UTC)
+    engine = _engine(paper_probabilistic_entry_max_drawdown=Decimal("0.08"))
+    _seed(engine, start - timedelta(minutes=5))
+
+    _cycle(engine, start, max_c=Decimal(20), bid="0.60", ask="0.95")
+    _cycle(engine, start + timedelta(seconds=15), max_c=Decimal(20), bid="0.60", ask="0.95")
+    assert engine.account(start + timedelta(seconds=15)).open_positions == 1
+    assert not engine.closed_trades
+
+    # The ask follows the bid down: a real repricing, the cap acts.
+    _cycle(engine, start + timedelta(seconds=30), max_c=Decimal(20), bid="0.80", ask="0.84")
+    _cycle(engine, start + timedelta(seconds=45), max_c=Decimal(20), bid="0.80", ask="0.84")
+    assert engine.account(start + timedelta(seconds=45)).open_positions == 0
+    assert engine.closed_trades[-1].reason == "stop_loss_protective_exit"
