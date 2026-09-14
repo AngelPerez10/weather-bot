@@ -322,6 +322,28 @@ def _bot_win_probability_line(
     return f"🤖 <b>Prob. de ganar según el bot</b>  {pct:.1f}%  ({basis})"
 
 
+def _position_fair_pnl(position: PaperPosition) -> tuple[Decimal, bool]:
+    """Open P&L at the market's real opinion, and whether the book is an
+    air pocket.
+
+    The engine marks to the best bid: what a forced sale would fetch right
+    now. On these thin books the only bid is often a bargain-hunter at 0.50
+    while sellers still ask 0.96 (Miami 2026-09-14, "-$12" on a bet the
+    sellers valued at 0.96) -- an air pocket, not a repricing. The headline
+    uses the bid/ask midpoint when both sides exist; the forced-sale figure
+    stays available as `unrealized_pnl`.
+    """
+
+    bid, ask = position.best_bid, position.best_ask
+    if bid is not None and ask is not None:
+        mark = (bid + ask) / 2
+        air_pocket = ask - bid >= Decimal("0.15")
+    else:
+        mark = bid if bid is not None else (ask if ask is not None else position.mark_price)
+        air_pocket = False
+    return position.shares * mark - position.cost_basis, air_pocket
+
+
 def _position_market_probability_line(position: PaperPosition) -> str:
     """The market's own current price for this exact bet, reframed as a
     probability -- the number that otherwise has to be looked up by hand on
@@ -4581,7 +4603,7 @@ class DiscoveryRuntime:
             # A portfolio total answers "how exposed am I right now" without
             # making the reader add up the blocks below by hand.
             deployed = sum((item.cost_basis for item in positions), Decimal(0))
-            open_pnl = sum((item.unrealized_pnl for item in positions), Decimal(0))
+            open_pnl = sum((_position_fair_pnl(item)[0] for item in positions), Decimal(0))
             open_pct = (open_pnl / deployed * 100) if deployed > 0 else Decimal(0)
             sealed_count = sum(1 for item in positions if _position_is_sealed(item))
             stopping = sum(1 for item in positions if item.stop_loss_since is not None)
@@ -4600,13 +4622,24 @@ class DiscoveryRuntime:
             blocks: list[list[str]] = []
             for index, position in enumerate(positions, start=1):
                 best_bid = f"{position.best_bid:.2f}" if position.best_bid is not None else "—"
-                pnl_icon = "🟢" if position.unrealized_pnl >= 0 else "🔴"
+                fair_pnl, air_pocket = _position_fair_pnl(position)
+                pnl_icon = "🟢" if fair_pnl >= 0 else "🔴"
                 # Dollars alone do not say whether a move is material: the same
                 # -$2 is noise on a $60 position and a rout on a $5 one.
                 pnl_pct = (
-                    position.unrealized_pnl / position.cost_basis * 100
+                    fair_pnl / position.cost_basis * 100
                     if position.cost_basis > 0
                     else Decimal(0)
+                )
+                air_pocket_line = (
+                    (
+                        f"🫧 <b>Hueco de liquidez</b>: comprador lejos ({position.best_bid:.2f}),"
+                        f" vendedores firmes ({position.best_ask:.2f})"
+                        f"  ·  si vendieras ahora <code>{position.unrealized_pnl:+.2f}</code>"
+                        "  ·  el bot aguanta (el stop exige que también bajen los vendedores)"
+                    )
+                    if air_pocket and position.best_bid is not None and position.best_ask is not None
+                    else None
                 )
                 # A real buyer has not necessarily shown up anywhere near the
                 # 0.99 we are asking -- naming that plainly beats a bare
@@ -4637,9 +4670,10 @@ class DiscoveryRuntime:
                         f"<b>{index}. {_telegram_text(position.city)}</b> · {position.outcome}",
                         title_line,
                         "",
-                        f"{pnl_icon} <b>{position.unrealized_pnl:+.2f}</b>"
-                        f" (<code>{pnl_pct:+.1f}%</code>)"
+                        f"{pnl_icon} <b>{fair_pnl:+.2f}</b>"
+                        f" (<code>{pnl_pct:+.1f}%</code>) a valor de mercado"
                         f"  ·  {position.shares:.2f} acciones @ {position.average_entry:.2f}",
+                        *((air_pocket_line,) if air_pocket_line else ()),
                         _position_market_probability_line(position),
                         _bot_win_probability_line(
                             position.model_probability, sealed=_position_is_sealed(position)

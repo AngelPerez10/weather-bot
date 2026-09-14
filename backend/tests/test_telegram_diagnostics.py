@@ -203,7 +203,10 @@ async def test_positions_lead_with_a_portfolio_total() -> None:
 
     assert "<b>3</b> abiertas" in combined
     assert "$30.57" in combined  # 3 x 10.19 deployed
-    assert "-0.30" in combined  # 3 x -0.10 open P&L
+    # Open P&L is shown at the bid/ask midpoint (0.97 here), not the
+    # forced-sale mark: 3 x (10.5 * 0.97 - 10.19).
+    expected_open = 3 * (Decimal("10.5") * Decimal("0.97") - Decimal("10.19"))
+    assert f"{expected_open:+.2f}" in combined
     # A percentage, because the same -$0.30 means different things at
     # different position sizes.
     assert "%" in combined
@@ -439,3 +442,31 @@ def test_bot_win_probability_line_reads_as_a_percentage_with_its_basis() -> None
     assert "sellada" in sealed
     assert "100.0%" not in _bot_win_probability_line(Decimal("1"), sealed=True)
 
+
+
+def test_position_fair_pnl_uses_the_midpoint_and_flags_air_pockets() -> None:
+    """Miami 2026-09-14: 25.76 shares at 0.971; lone bid 0.51, sellers at 0.96.
+    Forced-sale P&L read -$12 on a bet the sellers valued at 0.96."""
+
+    from weather_trader.paper import PaperPosition
+    from weather_trader.runtime import _position_fair_pnl
+
+    def position(bid, ask):
+        return PaperPosition(
+            position_id="p", market_id="m", token_id="t", title="t", city="Miami",
+            target_date=date(2026, 9, 14), outcome="No",
+            opened_at=datetime(2026, 9, 14, 16, tzinfo=UTC), shares=Decimal("25.76"),
+            average_entry=Decimal("0.971"), cost_basis=Decimal("25.03"), mark_price=Decimal("0.51"),
+            unrealized_pnl=Decimal("-12.21"), best_bid=bid, best_ask=ask,
+        )
+
+    fair, air = _position_fair_pnl(position(Decimal("0.51"), Decimal("0.96")))
+    assert air is True
+    assert Decimal("-6.5") < fair < Decimal("-5.5")  # midpoint 0.735
+
+    fair, air = _position_fair_pnl(position(Decimal("0.93"), Decimal("0.97")))
+    assert air is False
+    assert Decimal("-1") < fair < Decimal("0")
+
+    fair, air = _position_fair_pnl(position(None, None))
+    assert air is False and fair == Decimal("25.76") * Decimal("0.51") - Decimal("25.03")
