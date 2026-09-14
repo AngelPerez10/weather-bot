@@ -3764,13 +3764,7 @@ class PaperTradingEngine:
             # The price-based drawdown stop for forecast entries is opt-in now
             # (`paper_probabilistic_entry_max_drawdown`, default 0 = off); the
             # deep absolute floor below still backstops a genuine collapse.
-            effective_stop_loss_price = self._settings.paper_stop_loss_price
             drawdown = self._settings.paper_probabilistic_entry_max_drawdown
-            if not entered_on_seal and drawdown > 0:
-                effective_stop_loss_price = max(
-                    effective_stop_loss_price,
-                    position.average_entry - drawdown,
-                )
             stop_loss_since = position.stop_loss_since
             stop_loss_ready = False
             # The drawdown band is the forecast lane's loss cap: the ensemble
@@ -3804,11 +3798,14 @@ class PaperTradingEngine:
                     or (forecast_data_still_supports_entry and not drawdown_breached)
                 ):
                     stop_loss_since = None
-                elif (
+                elif drawdown_breached or (
                     fresh_post_entry_book
                     and best_bid is not None
-                    and best_bid <= effective_stop_loss_price
+                    and best_bid <= self._settings.paper_stop_loss_price
                 ):
+                    # Either the forecast-lane band was breached on both sides
+                    # of the book, or the deep absolute floor was hit (which
+                    # needs no repricing proof: a bid that low is the loss).
                     if stop_loss_since is None:
                         stop_loss_since = now
                     elapsed = (now - stop_loss_since).total_seconds()
