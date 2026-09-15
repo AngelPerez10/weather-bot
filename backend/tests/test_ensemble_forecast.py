@@ -146,7 +146,7 @@ def test_ensemble_resilient_batch_isolates_one_invalid_station() -> None:
         provider.forecast_extremes_resilient(requests, batch_size=5, max_concurrency=2)
     )
 
-    assert set(forecasts) == {"KAAA", "KCCC"}
+    assert {f.station_id for f in forecasts.values()} == {"KAAA", "KCCC"}
     assert ("KBAD",) in provider.calls
 
 
@@ -197,7 +197,7 @@ def test_ensemble_batch_does_not_redownload_valid_stations_for_parse_failure() -
         provider.forecast_extremes_resilient(requests, batch_size=5, max_concurrency=2)
     )
 
-    assert set(forecasts) == {"KAAA", "KCCC"}
+    assert {f.station_id for f in forecasts.values()} == {"KAAA", "KCCC"}
     assert provider.payload_calls == 1
     assert provider.station_parse_failure_count == 1
     assert provider.last_station_errors == {
@@ -259,7 +259,7 @@ def test_ensemble_requests_ai_model_land_cell_and_station_elevation() -> None:
 
     forecasts = asyncio.run(CapturingProvider().forecast_extremes_batch((request,)))
 
-    assert forecasts["EDDM"].model_count == 4
+    assert next(iter(forecasts.values())).model_count == 4
     assert "google_weathernext2_ensemble" in captured["models"]
     assert captured["cell_selection"] == "land"
     assert captured["elevation"] == "453"
