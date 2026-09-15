@@ -5687,3 +5687,30 @@ def test_high_confidence_forecast_entries_size_double_and_the_ladder_climbs_and_
     engine._record_ladder_outcome(Decimal("-1"))
     assert engine.sizing_level == 0 and engine.sizing_consecutive_wins == 0
     assert engine._probabilistic_cap(signal("0.985")) == Decimal(5)
+
+
+def test_settlement_taker_survives_the_behind_best_bid_rule_and_is_capped() -> None:
+    """2026-09-15: the maker-behind-best-bid rule zeroed sealed_maker_quote and
+    took the 0.99->1.00 settlement taker down with it. A sealed outcome with a
+    real ask at/under the settlement ceiling is a taker opportunity, not a
+    resting bid; it sizes to its own $20 cap, not the $45 sealed cap."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+            paper_maker_bid_skip_when_behind_best_bid=True,
+            paper_sealed_maker_max_order_notional=Decimal(45),
+            paper_sealed_settlement_max_order_notional=Decimal(20),
+        )
+    )
+    # Crowd bid 0.995 (our maker bid would sit behind it) AND a 0.99 ask.
+    engine.cycle([_candidate(now, "0.995", "0.99", ask_size="200")], now)
+    signal = engine.signals[-1]
+    assert "maker_bid_too_far_behind_best_bid" not in signal.reasons
+    assert engine.account(now).open_positions == 1
+    position = engine.positions["market-1"]
+    assert position.average_entry >= Decimal("0.99")
+    assert position.cost_basis <= Decimal(20) + Decimal("0.05")

@@ -1704,7 +1704,16 @@ class PaperTradingEngine:
             and candidate.book.best_bid - maker_quote
             > self._settings.paper_maker_bid_max_gap_below_best_bid
         )
-        if maker_bid_too_far_behind:
+        # A sealed outcome with a real ask at or under the settlement-taker
+        # ceiling is a TAKER opportunity (buy ~0.99, settle 1.00), not a
+        # resting bid: the behind-best-bid rule must not switch it off.
+        settlement_ask_available = bool(
+            monotonic_confirmation
+            and ask is not None
+            and ask <= self._settings.paper_sealed_settlement_max_ask
+            and self._settings.paper_sealed_settlement_taker_enabled
+        )
+        if maker_bid_too_far_behind and not settlement_ask_available:
             anomaly_maker_quote = False
             sealed_maker_quote = False
             source_reasons.append("maker_bid_too_far_behind_best_bid")
@@ -3066,6 +3075,26 @@ class PaperTradingEngine:
             and settlement_round_trip_net
             >= self._settings.paper_sealed_settlement_min_net_edge
         )
+        if sealed_settlement_taker:
+            # Own size and a lane-wide cap (see paper_sealed_settlement_*).
+            held = sum(
+                (
+                    position.cost_basis
+                    for position in self.positions.values()
+                    if position.average_entry >= Decimal("0.985")
+                    and (position.first_mover_tier != "none" or position.confirming_sources
+                         or position.model_probability >= self._settings.paper_strict_price_min_probability)
+                ),
+                Decimal(0),
+            )
+            if held >= self._settings.paper_sealed_settlement_max_total_notional:
+                sealed_settlement_taker = False
+            else:
+                budget = min(
+                    budget,
+                    self._settings.paper_sealed_settlement_max_order_notional,
+                    self._settings.paper_sealed_settlement_max_total_notional - held,
+                )
         immediate_entry = (
             fast_exit_ready
             or monotonic_flash_ready

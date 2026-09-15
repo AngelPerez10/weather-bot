@@ -1065,6 +1065,16 @@ class Settings(BaseSettings):
     paper_sealed_settlement_min_net_edge: Decimal = Field(
         default=Decimal("0.004"), ge=0, le=1
     )
+    # 2026-09-15 (user: "meter de 99 a 100 para ganar algunas ya seguras"):
+    # this taker path is exactly that, and it had been silently disabled by
+    # the maker-behind-best-bid rule zeroing `sealed_maker_quote`. Re-armed
+    # with its own, smaller size and a lane-wide cap: a 1% win against a 100%
+    # loss needs >99% reliability, and the failure mode here is a
+    # resolution-rule or data misread (Austin 08-31, Seattle 09-02), not the
+    # weather -- so $20 per position and $100 in the lane until it has a
+    # long clean record.
+    paper_sealed_settlement_max_order_notional: Decimal = Field(default=Decimal(20), gt=0)
+    paper_sealed_settlement_max_total_notional: Decimal = Field(default=Decimal(100), gt=0)
     # A resting entry bid should live as long as the evidence behind it, not on
     # an arbitrary clock. `expires_at` is already `min(ttl, weather_deadline)`,
     # so `paper_weather_max_age_seconds` bounds the order the moment the
