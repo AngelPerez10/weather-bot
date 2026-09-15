@@ -275,6 +275,11 @@ class Settings(BaseSettings):
     distribution_take_profit_bid: Decimal = Field(default=Decimal("0.90"), gt=0, le=1)
     distribution_overpriced_margin: Decimal = Field(default=Decimal("0.15"), ge=0, le=1)
     distribution_cut_probability: Decimal = Field(default=Decimal("0.10"), ge=0, le=1)
+    # Pace: at most this many new events per cycle, and never let open cost
+    # exceed this share of the budget -- the first pass (2026-09-15) went
+    # all-in on 16 events in two minutes on one forecast run.
+    distribution_max_events_per_cycle: int = Field(default=3, ge=1, le=50)
+    distribution_max_open_fraction: Decimal = Field(default=Decimal("0.75"), gt=0, le=1)
     distribution_checkpoint_path: str = "/var/lib/weather-trader/distribution-state.json"
     # Master switch for every legacy entry lane in the paper engine
     # (probabilistic, sealed maker, first mover, anomaly, hold-to-resolution).

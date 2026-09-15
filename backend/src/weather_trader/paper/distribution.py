@@ -233,6 +233,8 @@ class DistributionLane:
         overpriced_margin: Decimal,
         cut_probability: Decimal,
         books: Callable[[Iterable[str]], Awaitable[dict[str, LocalOrderBook]]],
+        max_events_per_cycle: int = 3,
+        max_open_fraction: Decimal = Decimal("0.75"),
         notify: Callable[[str], None] | None = None,
         client: httpx.AsyncClient | None = None,
         taker_fee: Callable[[Decimal, Decimal], Decimal] | None = None,
@@ -247,6 +249,8 @@ class DistributionLane:
         self.take_profit_bid = take_profit_bid
         self.overpriced_margin = overpriced_margin
         self.cut_probability = cut_probability
+        self.max_events_per_cycle = max_events_per_cycle
+        self.max_open_fraction = max_open_fraction
         self._books = books
         self._notify = notify or (lambda _: None)
         self._client = client or httpx.AsyncClient(timeout=30, headers={"User-Agent": "Mozilla/5.0"})
@@ -307,8 +311,28 @@ class DistributionLane:
             per_event: dict[tuple[str, date, str], list[tuple[BinMarket, Decimal]]] = {}
             for market, p in candidates:
                 per_event.setdefault(market.event_key, []).append((market, p))
-            for key, bins in per_event.items():
+            # Best-priced events first (highest expected return on the top bin),
+            # a few per cycle, and only while open cost stays under the cap.
+            def _score(item):
+                bins = item[1]
+                best = Decimal(0)
+                for market, p in bins:
+                    book = books.get(market.token_id)
+                    if book is not None and book.best_ask:
+                        best = max(best, p / book.best_ask - 1)
+                return -best
+
+            events_this_cycle = 0
+            for key, bins in sorted(per_event.items(), key=_score):
+                if events_this_cycle >= self.max_events_per_cycle:
+                    break
+                open_cost = sum(p.cost for p in self.ledger.positions.values())
+                if open_cost >= self.ledger.budget * self.max_open_fraction:
+                    self.ledger.skipped_budget += 1
+                    break
                 entered = self._enter_event(now, key, bins, books)
+                if entered:
+                    events_this_cycle += 1
                 stats["entered"] += entered
         self.last_cycle_at = now
         return stats

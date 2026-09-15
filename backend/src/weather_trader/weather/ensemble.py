@@ -389,6 +389,13 @@ class OpenMeteoEnsembleProvider:
             -self._max_bias_celsius,
             min(self._max_bias_celsius, raw_bias),
         )
+        if not merge_observed:
+            # A future day gets the raw ensemble. Today's bias is a statement
+            # about today's air mass; carrying it across a front is how the
+            # first distribution pass (2026-09-15) read Paris' next-day
+            # minimum as 16C at 51% while every model said 13C -- and bought
+            # the bin at 0.027 against a market that was right.
+            bias = Decimal(0)
 
         maxima: list[Decimal] = []
         minima: list[Decimal] = []

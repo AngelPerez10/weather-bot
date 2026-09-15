@@ -292,6 +292,7 @@ def test_ensemble_projects_tomorrow_whole_without_merging_todays_extremes() -> N
         latest_temperature_celsius=Decimal("25.5"),  # median member now = 24.5 -> bias +1
     )
     assert forecast.local_date == date(2026, 8, 9)
-    assert forecast.bias_celsius == Decimal(1)
-    assert forecast.member_maxima_celsius == (Decimal(32), Decimal(31))  # 31+1, 30+1 -- not 35
-    assert forecast.member_minima_celsius == (Decimal(19), Decimal(18))  # 18+1, 17+1 -- not 10
+    # Today's +1C bias is NOT carried into tomorrow: raw members, whole day.
+    assert forecast.bias_celsius == Decimal(0)
+    assert forecast.member_maxima_celsius == (Decimal(31), Decimal(30))  # not 35 either
+    assert forecast.member_minima_celsius == (Decimal(18), Decimal(17))  # not 10

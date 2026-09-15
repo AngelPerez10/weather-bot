@@ -807,6 +807,8 @@ class DiscoveryRuntime:
                 take_profit_bid=settings.distribution_take_profit_bid,
                 overpriced_margin=settings.distribution_overpriced_margin,
                 cut_probability=settings.distribution_cut_probability,
+                max_events_per_cycle=settings.distribution_max_events_per_cycle,
+                max_open_fraction=settings.distribution_max_open_fraction,
                 books=self._clob.books,
                 notify=self._telegram.notify,
             )
