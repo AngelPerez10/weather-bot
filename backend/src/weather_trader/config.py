@@ -280,6 +280,16 @@ class Settings(BaseSettings):
     # all-in on 16 events in two minutes on one forecast run.
     distribution_max_events_per_cycle: int = Field(default=3, ge=1, le=50)
     distribution_max_open_fraction: Decimal = Field(default=Decimal("0.75"), gt=0, le=1)
+    # "Too good to be true" gate: when the market prices a bin at a tenth of
+    # our probability, the likelier explanation is our error, not theirs
+    # (2026-09-15: Miami 86-87F at 0.06 against our 35% -- KMIA runs ~2C above
+    # the grid and the market knew). Skip above this expected return.
+    distribution_max_expected_return: Decimal = Field(default=Decimal("2.5"), gt=0, le=100)
+    # Per-station climatological bias (observed extreme minus raw ensemble
+    # median over the last N complete local days) applied to tomorrow's
+    # members before pricing bins. Refreshed daily from the ensemble archive.
+    distribution_station_bias_days: int = Field(default=7, ge=0, le=14)
+    distribution_station_bias_max_celsius: Decimal = Field(default=Decimal("3"), ge=0, le=10)
     distribution_checkpoint_path: str = "/var/lib/weather-trader/distribution-state.json"
     # Master switch for every legacy entry lane in the paper engine
     # (probabilistic, sealed maker, first mover, anomaly, hold-to-resolution).

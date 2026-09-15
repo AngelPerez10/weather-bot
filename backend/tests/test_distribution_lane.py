@@ -172,3 +172,25 @@ def test_ledger_round_trips_through_its_checkpoint() -> None:
     assert restored.trades[0].pnl is None
     assert restored.entered_events == ledger.entered_events
     register_station_zone("RPLL", "Asia/Manila")
+
+
+def test_station_bias_shifts_tomorrows_members_but_not_todays() -> None:
+    """KMIA runs ~2C above the grid: with the learned shift, 'exactly 31' is
+    what the raw 29 members become. The running day already carries the live
+    bias from the provider, so the shift is not applied when extrema exist."""
+
+    fc = _forecast([29] * 182)
+    rep31 = QuestionTemperatureRange(lower=Decimal(31), upper=Decimal(31), unit="C", kind="maximum")
+    assert bin_probability(fc, rep31, None) == Decimal(0)
+    assert bin_probability(fc, rep31, None, (Decimal(2), Decimal(0))) == Decimal(1)
+    today = StationExtrema("RPLL", DAY, Decimal(27), Decimal(24), datetime(2026, 9, 16, 3, tzinfo=UTC))
+    assert bin_probability(fc, rep31, today, (Decimal(2), Decimal(0))) == Decimal(0)
+
+
+async def test_lane_refuses_a_bin_the_market_prices_ten_times_cheaper_than_we_do() -> None:
+    now = datetime(2026, 9, 15, 12, tzinfo=UTC)
+    fc = _forecast([30] * 100 + [31] * 82)  # P(30) = 0.55
+    lane = _lane({"t30": _book("t30", "0.03", "0.05")})  # +1000% "return"
+    stats = await lane.cycle(now, [_bin("t30", 30)], lambda st, d: fc, lambda st, tz, d: None)
+    assert stats["entered"] == 0
+    assert lane.ledger.skipped_too_good == 1

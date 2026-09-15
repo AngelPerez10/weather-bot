@@ -162,10 +162,6 @@ export interface PaperPosition {
   book_received_at?: string | null;
   exit_status?: string;
   station_id?: string;
-  /** The bot's own probability that this bet wins (for the outcome held), 0-1. */
-  model_probability?: string | number;
-  first_mover_tier?: "none" | "contractual" | "two_source" | "single_source";
-  confirming_sources?: string[];
 }
 
 export interface PaperClosedTrade {
@@ -197,3 +193,61 @@ export interface PnlCurvePoint {
   outcome?: string;
   market_id?: string;
 }
+
+/** /v1/distribution — the distribution lane's ledger and scoreboard. */
+export interface DistributionPosition {
+  token_id: string;
+  market_id: string;
+  condition_id: string;
+  title: string;
+  city: string;
+  station_id: string;
+  local_date: string;
+  kind: string;
+  shares: string;
+  cost: string;
+  avg_price: string;
+  probability_at_entry: string;
+  opened_at: string;
+  last_probability: string;
+}
+
+export interface DistributionTrade {
+  token_id: string;
+  title: string;
+  city: string;
+  side: string;
+  shares: string;
+  price: string;
+  pnl: string | null;
+  probability: string;
+  at: string;
+  reason: string;
+  hold_hours: number;
+}
+
+export interface DistributionSnapshot {
+  enabled: boolean;
+  budget: string;
+  cash: string;
+  realized_pnl: string;
+  positions: DistributionPosition[];
+  trades: DistributionTrade[];
+  dist_open_positions: number;
+  dist_open_cost: number;
+  dist_realized_pnl: number;
+  dist_closed: number;
+  dist_wins: number;
+  dist_losses: number;
+  dist_avg_win: number | null;
+  dist_avg_loss: number | null;
+  dist_events_entered: number;
+  dist_skipped_price: number;
+  dist_skipped_return: number;
+  dist_skipped_depth: number;
+  dist_skipped_budget: number;
+  dist_skipped_too_good?: number;
+  dist_last_cycle_at: string | null;
+  dist_last_error: string | null;
+}
+

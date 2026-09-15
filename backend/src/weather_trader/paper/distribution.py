@@ -117,6 +117,7 @@ class DistLedger:
     skipped_return: int = 0
     skipped_depth: int = 0
     skipped_budget: int = 0
+    skipped_too_good: int = 0
     entered_events: dict[str, str] = field(default_factory=dict)  # event key -> first entry iso
     started_at: datetime | None = None
 
@@ -136,6 +137,7 @@ class DistLedger:
             "skipped_return": self.skipped_return,
             "skipped_depth": self.skipped_depth,
             "skipped_budget": self.skipped_budget,
+            "skipped_too_good": self.skipped_too_good,
             "entered_events": dict(self.entered_events),
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "positions": [{k: enc(v) for k, v in p.__dict__.items()} for p in self.positions.values()],
@@ -146,7 +148,7 @@ class DistLedger:
     def restore(cls, payload: dict[str, Any], budget: Decimal) -> DistLedger:
         ledger = cls(budget=budget, cash=Decimal(str(payload.get("cash", budget))))
         ledger.realized_pnl = Decimal(str(payload.get("realized_pnl", "0")))
-        for k in ("skipped_price", "skipped_return", "skipped_depth", "skipped_budget"):
+        for k in ("skipped_price", "skipped_return", "skipped_depth", "skipped_budget", "skipped_too_good"):
             setattr(ledger, k, int(payload.get(k, 0)))
         ledger.entered_events = dict(payload.get("entered_events", {}))
         started = payload.get("started_at")
@@ -174,6 +176,7 @@ def bin_probability(
     forecast: EnsembleExtremeForecast | None,
     represented: QuestionTemperatureRange,
     extrema: StationExtrema | None,
+    station_bias: tuple[Decimal, Decimal] | None = None,
 ) -> Decimal | None:
     """Share of ensemble members landing in the bin, sharpened by today's
     running extreme when the market day is under way."""
@@ -207,9 +210,14 @@ def bin_probability(
     )
     if not members:
         return None
+    shift = Decimal(0)
+    if station_bias is not None and extrema is None:
+        # Only a future day takes the climatological shift; the running day
+        # already carries the live bias from the provider.
+        shift = station_bias[0] if represented.kind == "maximum" else station_bias[1]
     hits = 0
     for member in members:
-        value = celsius_to_unit(member, represented.unit).to_integral_value(rounding=ROUND_HALF_UP)
+        value = celsius_to_unit(member + shift, represented.unit).to_integral_value(rounding=ROUND_HALF_UP)
         if (represented.lower is None or value >= represented.lower) and (
             represented.upper is None or value <= represented.upper
         ):
@@ -235,6 +243,7 @@ class DistributionLane:
         books: Callable[[Iterable[str]], Awaitable[dict[str, LocalOrderBook]]],
         max_events_per_cycle: int = 3,
         max_open_fraction: Decimal = Decimal("0.75"),
+        max_expected_return: Decimal = Decimal("2.5"),
         notify: Callable[[str], None] | None = None,
         client: httpx.AsyncClient | None = None,
         taker_fee: Callable[[Decimal, Decimal], Decimal] | None = None,
@@ -251,6 +260,8 @@ class DistributionLane:
         self.cut_probability = cut_probability
         self.max_events_per_cycle = max_events_per_cycle
         self.max_open_fraction = max_open_fraction
+        self.max_expected_return = max_expected_return
+        self.station_bias: dict[str, tuple[Decimal, Decimal]] = {}
         self._books = books
         self._notify = notify or (lambda _: None)
         self._client = client or httpx.AsyncClient(timeout=30, headers={"User-Agent": "Mozilla/5.0"})
@@ -286,7 +297,12 @@ class DistributionLane:
                 if market.local_date == local_today
                 else None
             )
-            p = bin_probability(forecast_for(market.station_id, market.local_date), market.represented, extrema)
+            p = bin_probability(
+                forecast_for(market.station_id, market.local_date),
+                market.represented,
+                extrema,
+                self.station_bias.get(market.station_id),
+            )
             if p is None:
                 continue
             probabilities[market.token_id] = p
@@ -352,6 +368,11 @@ class DistributionLane:
             expected_return = p / ask - 1
             if expected_return < self.min_expected_return:
                 self.ledger.skipped_return += 1
+                continue
+            if expected_return > self.max_expected_return:
+                # The market disagrees with us by an order of magnitude:
+                # treat our number as the suspect one.
+                self.ledger.skipped_too_good += 1
                 continue
             target = min(self.max_position_notional, self.event_budget * p / total_p)
             depth = book.ask_depth_at_or_below(min(self.max_entry_price, ask + Decimal("0.03")))
@@ -490,6 +511,8 @@ class DistributionLane:
             "dist_skipped_return": self.ledger.skipped_return,
             "dist_skipped_depth": self.ledger.skipped_depth,
             "dist_skipped_budget": self.ledger.skipped_budget,
+            "dist_skipped_too_good": self.ledger.skipped_too_good,
+            "dist_station_bias_count": len(self.station_bias),
             "dist_last_cycle_at": self.last_cycle_at.isoformat() if self.last_cycle_at else None,
             "dist_last_error": self.last_error,
             "dist_started_at": self.ledger.started_at.isoformat() if self.ledger.started_at else None,

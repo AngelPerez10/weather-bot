@@ -209,6 +209,64 @@ class OpenMeteoEnsembleProvider:
                 self.last_station_errors[station_id] = str(error)
         return results
 
+    async def past_member_extremes(
+        self,
+        *,
+        station: StationMetadata,
+        timezone: str,
+        past_days: int = 7,
+    ) -> dict[date, tuple[list[Decimal], list[Decimal]]]:
+        """Raw member daily maxima/minima for the last ``past_days`` local
+        days (no bias), keyed by local date. Feeds the per-station bias the
+        distribution lane applies to tomorrow's projection: compared with the
+        observed extremes of the same days it says how much hotter/colder the
+        station runs than the grid (KMIA reads ~2C above the models, Milan
+        Linate too), which is exactly what the market already prices in."""
+
+        if station.latitude is None or station.longitude is None:
+            raise EnsembleForecastError("station_coordinates_unavailable")
+        params = {
+            "latitude": str(station.latitude),
+            "longitude": str(station.longitude),
+            "hourly": "temperature_2m",
+            "models": self._models,
+            "forecast_days": "1",
+            "past_days": str(past_days),
+            "timezone": timezone,
+            "cell_selection": "land",
+        }
+        if station.elevation_meters is not None:
+            params["elevation"] = str(station.elevation_meters)
+        payload = await self._request_payload(params)
+        if isinstance(payload, list):
+            payload = payload[0] if payload else {}
+        hourly = payload.get("hourly") if isinstance(payload, dict) else None
+        if not isinstance(hourly, dict) or not isinstance(hourly.get("time"), list):
+            raise EnsembleForecastError("ensemble_hourly_missing")
+        times = [datetime.fromisoformat(str(value)) for value in hourly["time"]]
+        member_keys = sorted(
+            key for key, values in hourly.items()
+            if key.startswith("temperature_2m_member") and isinstance(values, list)
+        )
+        by_day: dict[date, list[int]] = {}
+        for index, value in enumerate(times):
+            by_day.setdefault(value.date(), []).append(index)
+        out: dict[date, tuple[list[Decimal], list[Decimal]]] = {}
+        for day, indices in by_day.items():
+            if len(indices) < 20:
+                continue  # partial day (today) -- not a full day of members
+            maxima: list[Decimal] = []
+            minima: list[Decimal] = []
+            for key in member_keys:
+                values = hourly[key]
+                vals = [Decimal(str(values[i])) for i in indices if i < len(values) and values[i] is not None]
+                if vals:
+                    maxima.append(max(vals))
+                    minima.append(min(vals))
+            if maxima:
+                out[day] = (maxima, minima)
+        return out
+
     async def forecast_extremes_resilient(
         self,
         requests: Sequence[EnsembleForecastRequest],

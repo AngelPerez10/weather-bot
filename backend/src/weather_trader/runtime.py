@@ -809,6 +809,7 @@ class DiscoveryRuntime:
                 cut_probability=settings.distribution_cut_probability,
                 max_events_per_cycle=settings.distribution_max_events_per_cycle,
                 max_open_fraction=settings.distribution_max_open_fraction,
+                max_expected_return=settings.distribution_max_expected_return,
                 books=self._clob.books,
                 notify=self._telegram.notify,
             )
@@ -3616,12 +3617,63 @@ class DiscoveryRuntime:
             )
         return out
 
+    async def _refresh_station_bias(self, now: datetime) -> None:
+        """Observed daily extreme minus raw ensemble median, per station, over
+        the last complete local days -- the amount a station runs hotter or
+        colder than the grid, which tomorrow's projection must include."""
+
+        assert self._distribution is not None
+        days = self._settings.distribution_station_bias_days
+        if days <= 0:
+            return
+        cap = self._settings.distribution_station_bias_max_celsius
+        timezones: dict[str, str] = {}
+        for spec in self._read_model.specs.values():
+            sid = (spec.station_id or "").upper()
+            if sid and spec.timezone and sid not in timezones:
+                timezones[sid] = spec.timezone
+        learned = 0
+        for station_id, recent in list(self._recent_extremes_cache.items()):
+            metadata = self._station_metadata_cache.get(station_id)
+            if metadata is None or not recent:
+                continue
+            try:
+                past = await self._forecast.past_member_extremes(
+                    station=metadata, timezone=timezones.get(station_id, "UTC"), past_days=days
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Station bias: ensemble archive unavailable for %s: %s", station_id, type(exc).__name__)
+                continue
+            max_errors: list[Decimal] = []
+            min_errors: list[Decimal] = []
+            for local_date, observed_max, observed_min in recent:
+                members = past.get(local_date)
+                if not members:
+                    continue
+                maxima, minima = members
+                max_errors.append(observed_max - sorted(maxima)[len(maxima) // 2])
+                min_errors.append(observed_min - sorted(minima)[len(minima) // 2])
+            if len(max_errors) >= 3:
+                bias_max = max(-cap, min(cap, sum(max_errors) / len(max_errors)))
+                bias_min = max(-cap, min(cap, sum(min_errors) / len(min_errors)))
+                self._distribution.station_bias[station_id] = (bias_max, bias_min)
+                learned += 1
+            await asyncio.sleep(0.2)
+        self._distribution_bias_refreshed_at = now
+        logger.info("Station bias learned for %d stations", learned)
+
     async def _run_distribution(self) -> None:
         assert self._distribution is not None
         cycles = 0
+        self._distribution_bias_refreshed_at: datetime | None = None
         while True:
             try:
                 now = datetime.now(UTC)
+                if self._recent_extremes_cache and (
+                    self._distribution_bias_refreshed_at is None
+                    or (now - self._distribution_bias_refreshed_at).total_seconds() > 6 * 3600
+                ):
+                    await self._refresh_station_bias(now)
                 markets = self._distribution_markets(now)
                 stats = await self._distribution.cycle(
                     now,
@@ -4803,6 +4855,11 @@ class DiscoveryRuntime:
                     f"<code>{trade_sign}${trade.pnl:.2f}</code>  ·  {trade.exit_price:.2f}"
                 )
             return "\n".join(lines)
+        if command == "/posiciones" and self._distribution is not None and not self._paper.positions:
+            # The distribution lane is the strategy now; with the legacy
+            # account idle, /posiciones shows its book so the user's habit
+            # keeps working.
+            return await self._handle_telegram_command("/distribucion")
         if command == "/posiciones":
             if not self._paper.positions:
                 recent_trades = sorted(
@@ -4935,10 +4992,17 @@ class DiscoveryRuntime:
                 f" · profundidad {m['dist_skipped_depth']} · presupuesto {m['dist_skipped_budget']}",
                 "━━━━━━━━━━━━━━━━━━",
             ]
-            for pos in sorted(ledger.positions.values(), key=lambda x: x.opened_at)[:15]:
+            for pos in sorted(ledger.positions.values(), key=lambda x: x.opened_at)[:20]:
+                fair = pos.shares * pos.last_probability - pos.cost
+                icon = (
+                    "🟢" if fair >= 0
+                    else ("🔴" if pos.last_probability <= self._settings.distribution_cut_probability else "🟡")
+                )
                 lines.append(
-                    f"• {_telegram_text(pos.title[9:72])}  {pos.shares:.1f} @ {pos.avg_price:.2f}"
-                    f"  prob {pos.last_probability:.0%} (entró {pos.probability_at_entry:.0%})"
+                    f"{icon} <b>{_telegram_text(pos.city)}</b> {pos.local_date:%d/%m} · "
+                    f"{_telegram_text(pos.title[9:72])}" + "\n"
+                    f"   pagó ${pos.cost:.2f} @ {pos.avg_price:.3f} · prob {pos.probability_at_entry:.0%} → <b>{pos.last_probability:.0%}</b>"
+                    f" · valor esperado <code>{fair:+.2f}</code>"
                 )
             return "\n".join(lines)
         if command == "/espejo":
