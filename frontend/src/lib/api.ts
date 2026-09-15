@@ -1,6 +1,5 @@
 import type {
   DiscoveredMarket,
-  DistributionSnapshot,
   HealthResponse,
   ResolutionSpec,
   ShadowProposal,
@@ -74,8 +73,3 @@ export const getPaperTrades = (signal?: AbortSignal) =>
 
 export const getPaperSignals = (signal?: AbortSignal) =>
   request<PaperSignal[]>("/v1/paper/signals", signal);
-
-export function getDistribution(signal?: AbortSignal): Promise<DistributionSnapshot> {
-  return request<DistributionSnapshot>("/v1/distribution", signal);
-}
-
