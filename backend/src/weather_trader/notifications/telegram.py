@@ -185,7 +185,7 @@ class TelegramNotifier:
         return {
             "keyboard": [
                 [{"text": "/estado"}, {"text": "/diagnostico"}],
-                [{"text": "/posiciones"}, {"text": "/ordenes"}],
+                [{"text": "/posiciones"}, {"text": "/ordenes"}, {"text": "/espejo"}],
                 [{"text": "/hoy"}, {"text": "/ayuda"}],
             ],
             "resize_keyboard": True,

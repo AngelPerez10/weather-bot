@@ -46,6 +46,7 @@ from weather_trader.market_data import (
     merge_complementary_liquidity,
 )
 from weather_trader.notifications import TelegramNotifier
+from weather_trader.paper.mirror import MirrorLane, MirrorLedger
 from weather_trader.paper import (
     PaperCandidate,
     PaperCheckpointStore,
@@ -767,6 +768,26 @@ class DiscoveryRuntime:
         self._paper_actionable_station_promotions = 0
         self._paper_checkpoint = PaperCheckpointStore(settings.paper_checkpoint_path)
         self._paper_checkpoint_lock = asyncio.Lock()
+        self._mirror: MirrorLane | None = (
+            MirrorLane(
+                wallets=settings.mirror_wallets.split(","),
+                budget=settings.mirror_budget,
+                scale=settings.mirror_scale,
+                min_notional=settings.mirror_min_notional,
+                max_notional=settings.mirror_max_notional,
+                max_slippage=settings.mirror_max_slippage,
+                max_trade_age_seconds=settings.mirror_max_trade_age_seconds,
+                books=self._clob.books,
+                notify=self._telegram.notify,
+            )
+            if settings.mirror_enabled and settings.mirror_wallets.strip()
+            else None
+        )
+        self._mirror_store = (
+            PaperCheckpointStore(settings.mirror_checkpoint_path)
+            if settings.mirror_checkpoint_path
+            else None
+        )
         # Observation history survives restarts through its own snapshot file
         # (see `weather_cache_checkpoint_path`); it is far bigger than the
         # portfolio aggregate and changes every few seconds, so it must not
@@ -959,6 +980,11 @@ class DiscoveryRuntime:
                         name="weather-observation-cache-checkpoint",
                     )
                 )
+            if self._mirror is not None:
+                await self._restore_mirror()
+                self._tasks.append(
+                    asyncio.create_task(self._run_mirror(), name="weather-mirror-lane")
+                )
             self._tasks.append(asyncio.create_task(self._run_paper(), name="weather-paper-shadow"))
             self._tasks.append(
                 asyncio.create_task(
@@ -1092,6 +1118,7 @@ class DiscoveryRuntime:
         # one last snapshot keeps the day's running extremes across the
         # restart that is about to happen.
         await self._save_weather_cache(force=True)
+        await self._save_mirror()
 
         for stop_event in self._market_stream_stops:
             stop_event.set()
@@ -3471,6 +3498,55 @@ class DiscoveryRuntime:
             f" ({_telegram_text(extrema.station_id)}){peak_note}",
         )
 
+    async def _restore_mirror(self) -> None:
+        if self._mirror is None or self._mirror_store is None:
+            return
+        try:
+            payload = await self._mirror_store.load()
+        except (OSError, TypeError, ValueError):
+            logger.exception("Mirror lane checkpoint is invalid; starting fresh")
+            return
+        if payload:
+            self._mirror.ledger = MirrorLedger.restore(payload, self._settings.mirror_budget)
+            logger.info(
+                "Mirror lane restored: %d open positions, %d trades",
+                len(self._mirror.ledger.positions),
+                len(self._mirror.ledger.trades),
+            )
+
+    async def _save_mirror(self) -> None:
+        if self._mirror is None or self._mirror_store is None:
+            return
+        try:
+            await self._mirror_store.save(
+                {**self._mirror.ledger.snapshot(), "checkpointed_at": datetime.now(UTC).isoformat()}
+            )
+        except OSError:
+            logger.exception("Mirror lane checkpoint write failed")
+
+    async def _run_mirror(self) -> None:
+        assert self._mirror is not None
+        cycles = 0
+        while True:
+            try:
+                mirrored = await self._mirror.poll(datetime.now(UTC))
+                cycles += 1
+                if cycles % 20 == 0:
+                    await self._mirror.settle_resolved(datetime.now(UTC))
+                if mirrored or cycles % 10 == 0:
+                    await self._save_mirror()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep the lane alive
+                self._mirror.last_error = type(exc).__name__
+                logger.exception("Mirror lane cycle failed")
+            await asyncio.sleep(float(self._settings.mirror_poll_seconds))
+
+    def mirror_snapshot(self) -> dict[str, object]:
+        if self._mirror is None:
+            return {"enabled": False}
+        return {"enabled": True, **self._mirror.metrics(), **self._mirror.ledger.snapshot()}
+
     async def _restore_weather_cache(self, now: datetime) -> None:
         """Reload the observation history snapshot written by the previous run.
 
@@ -4495,6 +4571,7 @@ class DiscoveryRuntime:
                 "<code>/diagnostico</code> · salud del bot y por qué no opera\n"
                 "<code>/hoy</code> · operaciones cerradas\n"
                 "<code>/posiciones</code> · posiciones abiertas\n"
+                "<code>/espejo</code> · carril espejo (copia al líder)\n"
                 "<code>/ordenes</code> · órdenes abiertas\n"
                 "<code>/ayuda</code> · esta ayuda"
             )
@@ -4691,6 +4768,32 @@ class DiscoveryRuntime:
                     ]
                 )
             return _paginate_telegram_blocks(header, blocks)
+        if command == "/espejo":
+            if self._mirror is None:
+                return "🪞 El carril espejo está apagado."
+            m = self._mirror.metrics()
+            ledger = self._mirror.ledger
+            capture = m["mirror_capture_ratio"]
+            lines = [
+                "<b>🪞 CARRIL ESPEJO · PAPER</b>",
+                f"<code>siguiendo {m['mirror_wallets']}</code>",
+                "━━━━━━━━━━━━━━━━━━",
+                f"💵 Realizado <b>{ledger.realized_pnl:+.2f}</b>"
+                f"  ·  líder en las mismas posiciones {ledger.leader_realized_pnl:+.2f}"
+                + (f"  ·  capturamos <b>{capture:.0%}</b>" if capture is not None else ""),
+                f"📊 Cerradas {m['mirror_closed']} (✅ {m['mirror_wins']} · 🔴 {m['mirror_losses']})"
+                f"  ·  abiertas {m['mirror_open_positions']} (${m['mirror_open_cost']:.0f})"
+                f"  ·  caja ${ledger.cash:.0f}",
+                f"⏭ Saltadas: precio {m['mirror_skipped_price']} · profundidad {m['mirror_skipped_depth']}"
+                f" · presupuesto {m['mirror_skipped_budget']}",
+                "━━━━━━━━━━━━━━━━━━",
+            ]
+            for pos in list(ledger.positions.values())[:12]:
+                lines.append(
+                    f"• {_telegram_text(pos.title[9:70])} · {pos.outcome}  "
+                    f"{pos.shares:.1f} @ {pos.our_avg_price:.2f} (líder {pos.leader_avg_price:.2f}, +{pos.lag_seconds:.0f}s)"
+                )
+            return "\n".join(lines)
         if command == "/ordenes":
             orders = [
                 order
@@ -5214,6 +5317,7 @@ class DiscoveryRuntime:
             "paper_weather_source_counts": ",".join(
                 f"{source}:{count}" for source, count in weather_source_counts.most_common()
             ),
+            **(self._mirror.metrics() if self._mirror is not None else {"mirror_enabled": 0}),
             "paper_weather_cache_count": len(self._weather_cache),
             "paper_recent_history_station_count": len(self._recent_extremes_cache),
             "paper_recent_history_refreshed_at": (

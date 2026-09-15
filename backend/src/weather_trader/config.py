@@ -239,6 +239,22 @@ class Settings(BaseSettings):
     # The local aggregate checkpoint keeps the portfolio recoverable while a
     # hosted database is suspended, and the bounded queue prevents an OOM.
     paper_checkpoint_path: str = "/var/lib/weather-trader/paper-state.json"
+    # --- Mirror lane (2026-09-15): follow forecast-style leader wallets in
+    # paper and measure how much of their per-position return survives our
+    # lag. See paper/mirror.py and AGENTS.md (s). Wallets are comma-separated
+    # proxy addresses; the default is the wallet the three-day census found
+    # (9 straight profitable days, 18h median holds, 80% of sold positions
+    # winning). Scale = our size as a fraction of the leader's fill size.
+    mirror_enabled: bool = True
+    mirror_wallets: str = "0xbf13934a1fec7d3211fc15c138d84ac2a691b91a"
+    mirror_poll_seconds: int = Field(default=30, ge=10, le=600)
+    mirror_budget: Decimal = Field(default=Decimal(300), gt=0)
+    mirror_scale: Decimal = Field(default=Decimal("0.25"), gt=0, le=10)
+    mirror_min_notional: Decimal = Field(default=Decimal(2), gt=0)
+    mirror_max_notional: Decimal = Field(default=Decimal(25), gt=0)
+    mirror_max_slippage: Decimal = Field(default=Decimal("0.02"), ge=0, le=1)
+    mirror_max_trade_age_seconds: int = Field(default=180, ge=30, le=3600)
+    mirror_checkpoint_path: str = "/var/lib/weather-trader/mirror-state.json"
     # The observation cache (every METAR/synoptic row of the last 54h) used to
     # live only in memory, so each restart wiped the day's running extremes
     # and the secondary sources re-derived "today's minimum" from whatever
