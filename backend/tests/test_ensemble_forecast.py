@@ -296,3 +296,33 @@ def test_ensemble_projects_tomorrow_whole_without_merging_todays_extremes() -> N
     assert forecast.bias_celsius == Decimal(0)
     assert forecast.member_maxima_celsius == (Decimal(31), Decimal(30))  # not 35 either
     assert forecast.member_minima_celsius == (Decimal(18), Decimal(17))  # not 10
+
+
+def test_batch_keeps_today_and_tomorrow_for_the_same_station() -> None:
+    """2026-09-15 regression: results keyed by station alone let tomorrow's
+    forecast overwrite today's, and the forecast lane saw
+    ensemble_forecast_unavailable on every live market."""
+
+    provider = OpenMeteoEnsembleProvider(max_bias_celsius=Decimal(3))
+    hourly = {
+        "time": ["2026-08-08T10:00", "2026-08-08T11:00", "2026-08-09T02:00", "2026-08-09T14:00"],
+        "temperature_2m_member01_icon_seamless_eps": [25, 27, 18, 31],
+        "temperature_2m_member01_ncep_gefs025": [24, 26, 17, 30],
+    }
+
+    async def fake_payload(params):
+        return [{"hourly": hourly}, {"hourly": hourly}]
+
+    provider._request_payload = fake_payload  # type: ignore[method-assign]
+    station = StationMetadata(station_id="LTBA", name="x", latitude=Decimal("41"), longitude=Decimal("28"))
+    now = datetime(2026, 8, 8, 7, 20, tzinfo=UTC)
+    requests = [
+        EnsembleForecastRequest(station=station, timezone="Europe/Istanbul", target_date=date(2026, 8, 8), now=now,
+                                observed_maximum_celsius=Decimal(26), observed_minimum_celsius=Decimal(20),
+                                latest_temperature_celsius=Decimal(25)),
+        EnsembleForecastRequest(station=station, timezone="Europe/Istanbul", target_date=date(2026, 8, 9), now=now,
+                                observed_maximum_celsius=Decimal(26), observed_minimum_celsius=Decimal(20),
+                                latest_temperature_celsius=Decimal(25)),
+    ]
+    results = asyncio.run(provider.forecast_extremes_batch(requests))
+    assert {f.local_date for f in results.values()} == {date(2026, 8, 8), date(2026, 8, 9)}

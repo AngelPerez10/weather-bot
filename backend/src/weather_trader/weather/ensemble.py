@@ -144,7 +144,7 @@ class OpenMeteoEnsembleProvider:
         )
         forecasts = await self.forecast_extremes_batch((request,))
         try:
-            return forecasts[station.station_id.upper()]
+            return forecasts[f"{station.station_id.upper()}|{target_date.isoformat()}"]
         except KeyError as error:
             raise EnsembleForecastError("ensemble_station_missing") from error
 
@@ -190,8 +190,14 @@ class OpenMeteoEnsembleProvider:
         results: dict[str, EnsembleExtremeForecast] = {}
         for request, item in zip(requests, payloads, strict=True):
             station_id = request.station.station_id.upper()
+            # Keyed by station AND day: the same station is requested for
+            # today and tomorrow in one refresh (2026-09-15), and keying by
+            # station alone let tomorrow's forecast overwrite today's -- the
+            # forecast lane then saw `ensemble_forecast_unavailable` on every
+            # live market.
+            result_key = f"{station_id}|{request.target_date.isoformat()}"
             try:
-                results[station_id] = self._parse(
+                results[result_key] = self._parse(
                     item,
                     station_id=request.station.station_id,
                     timezone=request.timezone,
