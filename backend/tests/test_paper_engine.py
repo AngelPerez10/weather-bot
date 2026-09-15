@@ -2664,6 +2664,7 @@ def test_probabilistic_lane_cap_grows_with_profit_too() -> None:
         paper_require_monotonic_confirmation=False,
         paper_require_rapid_exit_book=True,
         paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_high_confidence_multiplier=Decimal(1),
         paper_probabilistic_entry_max_order_notional=Decimal(10),
         paper_max_order_notional=Decimal(100),
         paper_edge_scaled_sizing_floor=Decimal(1),
@@ -3004,6 +3005,7 @@ def test_probabilistic_entry_lane_enters_capped_when_enabled() -> None:
             paper_require_monotonic_confirmation=False,
             paper_require_rapid_exit_book=True,
             paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_high_confidence_multiplier=Decimal(1),
             paper_probabilistic_entry_max_order_notional=Decimal(10),
         )
     )
@@ -3138,6 +3140,7 @@ def test_probabilistic_entry_lane_fires_despite_the_mandatory_monotonic_gate() -
             paper_require_monotonic_confirmation=True,
             paper_require_rapid_exit_book=True,
             paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_high_confidence_multiplier=Decimal(1),
             paper_probabilistic_entry_max_order_notional=Decimal(10),
         )
     )
@@ -5645,3 +5648,42 @@ def test_no_bet_needs_the_forecast_centre_two_degrees_clear_of_the_bin() -> None
     engine = PaperTradingEngine(settings)
     engine.cycle([_exact_bucket_yes_candidate(now, Decimal(19))], now)
     assert "forecast_center_too_close_to_bin" not in engine.signals[-1].reasons
+
+
+def test_high_confidence_forecast_entries_size_double_and_the_ladder_climbs_and_falls() -> None:
+    """2026-09-15 (user): >=99% forecast entries size 2x; 25 straight wins lift
+    every forecast-lane cap x1.5, one loss drops a level and resets the streak."""
+
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_probabilistic_entry_max_order_notional=Decimal(5),
+            paper_sizing_ladder_step_wins=3,
+        )
+    )
+    now = datetime(2026, 9, 15, 20, tzinfo=UTC)
+    sig = engine.signals  # unused; build signals directly
+    from weather_trader.paper import PaperSignal
+
+    def signal(p: str) -> PaperSignal:
+        return PaperSignal(
+            signal_id="s", market_id="m", token_id="t", title="t", city="c", target_date=date(2026, 9, 15),
+            outcome="No", generated_at=now, model_probability=Decimal(p), ask_price=Decimal("0.95"),
+            fair_price=Decimal(p), net_edge=Decimal("0.03"), expected_value=Decimal("0.03"),
+            weather_age_seconds=60, observed_extreme=Decimal(20), observed_unit="C", model_version="v",
+            allowed=True, reasons=(), probabilistic_entry=True,
+        )
+
+    assert engine._probabilistic_cap(signal("0.985")) == Decimal(5)
+    assert engine._probabilistic_cap(signal("0.995")) == Decimal(10)
+
+    for _ in range(3):
+        engine._record_ladder_outcome(Decimal("0.2"))
+    assert engine.sizing_level == 1 and engine.sizing_consecutive_wins == 0
+    assert engine._probabilistic_cap(signal("0.985")) == Decimal("7.5")
+    assert engine._probabilistic_cap(signal("0.995")) == Decimal(15)
+
+    engine._record_ladder_outcome(Decimal("0.2"))
+    engine._record_ladder_outcome(Decimal("-1"))
+    assert engine.sizing_level == 0 and engine.sizing_consecutive_wins == 0
+    assert engine._probabilistic_cap(signal("0.985")) == Decimal(5)

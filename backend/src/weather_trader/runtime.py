@@ -3873,6 +3873,8 @@ class DiscoveryRuntime:
                 wins=int(str(payload["wins"])),
                 losses=int(str(payload["losses"])),
                 fills_today=int(str(payload.get("fills_today", 0))),
+                sizing_level=int(str(payload.get("sizing_level", 0))),
+                sizing_consecutive_wins=int(str(payload.get("sizing_consecutive_wins", 0))),
                 orders=[PaperOrder.model_validate(item) for item in raw_orders],
                 positions=[PaperPosition.model_validate(item) for item in raw_positions],
                 closed_trades=[PaperClosedTrade.model_validate(item) for item in raw_closed],
@@ -4034,6 +4036,8 @@ class DiscoveryRuntime:
             "wins": self._paper.wins,
             "losses": self._paper.losses,
             "fills_today": self._paper.fills_today,
+            "sizing_level": self._paper.sizing_level,
+            "sizing_consecutive_wins": self._paper.sizing_consecutive_wins,
             "account": self._paper.account().model_dump(mode="json"),
             "analytics": self._paper.analytics.snapshot(),
             "forecast_usage": self._forecast.usage_snapshot(),
@@ -4896,6 +4900,15 @@ class DiscoveryRuntime:
                 f"  <code>{open_pnl:+.2f}</code>  (<code>{open_pct:+.1f}%</code>)",
                 f"🔒 <b>Selladas</b>  {sealed_count}/{len(positions)}"
                 + (f"  ·  ⚠️ <b>stop activo</b>  {stopping}" if stopping else ""),
+                *(
+                    (
+                        f"🪜 <b>Escalera</b> nivel {self._paper.sizing_level}"
+                        f" (×{self._paper.sizing_ladder_multiplier():.2f})"
+                        f"  ·  racha {self._paper.sizing_consecutive_wins}/{self._settings.paper_sizing_ladder_step_wins}",
+                    )
+                    if hasattr(self._paper, "sizing_ladder_multiplier")
+                    else ()
+                ),
                 "━━━━━━━━━━━━━━━━━━",
             ]
             blocks: list[list[str]] = []
@@ -5549,6 +5562,9 @@ class DiscoveryRuntime:
             ),
             **(self._mirror.metrics() if self._mirror is not None else {"mirror_enabled": 0}),
             **(self._distribution.metrics() if self._distribution is not None else {"dist_enabled": 0}),
+            "paper_sizing_level": self._paper.sizing_level,
+            "paper_sizing_multiplier": float(self._paper.sizing_ladder_multiplier()),
+            "paper_sizing_consecutive_wins": self._paper.sizing_consecutive_wins,
             "paper_weather_cache_count": len(self._weather_cache),
             "paper_recent_history_station_count": len(self._recent_extremes_cache),
             "paper_recent_history_refreshed_at": (

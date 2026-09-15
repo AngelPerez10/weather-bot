@@ -219,6 +219,9 @@ class PaperTradingEngine:
         # Raw realized P&L drives bankroll sizing. The baseline lets the
         # operator reset displayed/session metrics without falsifying risk.
         self.metrics_realized_baseline = Decimal(0)
+        # Sizing ladder state (see paper_sizing_ladder_*).
+        self.sizing_level = 0
+        self.sizing_consecutive_wins = 0
         self.high_water_realized_profit = Decimal(0)
         self.wins = 0
         self.losses = 0
@@ -241,10 +244,14 @@ class PaperTradingEngine:
         positions: list[PaperPosition],
         closed_trades: list[PaperClosedTrade],
         analytics: dict[str, object] | None = None,
+        sizing_level: int = 0,
+        sizing_consecutive_wins: int = 0,
     ) -> None:
         self.cash = cash
         self.realized_pnl = realized_pnl
         self.metrics_realized_baseline = metrics_realized_baseline
+        self.sizing_level = max(0, min(sizing_level, self._settings.paper_sizing_ladder_max_level))
+        self.sizing_consecutive_wins = max(0, sizing_consecutive_wins)
         self.high_water_realized_profit = high_water_realized_profit
         self.wins = wins
         self.losses = losses
@@ -2892,9 +2899,7 @@ class PaperTradingEngine:
                 # lane's cap (user: "que las que mete pueda meter mucho más
                 # dinero") -- this lane produces ~95% of fills and was the
                 # only one still frozen at its base.
-                self._lane_max_order_notional(
-                    self._settings.paper_probabilistic_entry_max_order_notional
-                )
+                self._probabilistic_cap(signal)
                 if signal.probabilistic_entry
                 else self._max_order_notional()
             ),
@@ -3920,6 +3925,7 @@ class PaperTradingEngine:
         self.wins += int(pnl > 0)
         self.losses += int(pnl < 0)
         self.fills_today += 1
+        self._record_ladder_outcome(pnl)
         self.closed_trades.append(
             PaperClosedTrade(
                 trade_id=self._id(market_id, now.isoformat(), str(shares)),
@@ -4267,6 +4273,31 @@ class PaperTradingEngine:
             self._settings.paper_max_order_notional
             + max(self.realized_pnl, Decimal(0)) * self._settings.paper_profit_order_share
         )
+
+    def sizing_ladder_multiplier(self) -> Decimal:
+        return self._settings.paper_sizing_ladder_multiplier ** self.sizing_level
+
+    def _probabilistic_cap(self, signal: PaperSignal) -> Decimal:
+        """Forecast-lane cap: base (grown with profit) x confidence tier x ladder."""
+
+        cap = self._lane_max_order_notional(
+            self._settings.paper_probabilistic_entry_max_order_notional
+        )
+        if signal.model_probability >= self._settings.paper_probabilistic_high_confidence_probability:
+            cap *= self._settings.paper_probabilistic_high_confidence_multiplier
+        return cap * self.sizing_ladder_multiplier()
+
+    def _record_ladder_outcome(self, pnl: Decimal) -> None:
+        if pnl > 0:
+            self.sizing_consecutive_wins += 1
+            if self.sizing_consecutive_wins >= self._settings.paper_sizing_ladder_step_wins:
+                self.sizing_consecutive_wins = 0
+                self.sizing_level = min(
+                    self._settings.paper_sizing_ladder_max_level, self.sizing_level + 1
+                )
+        elif pnl < 0:
+            self.sizing_consecutive_wins = 0
+            self.sizing_level = max(0, self.sizing_level - 1)
 
     def _lane_max_order_notional(self, base: Decimal) -> Decimal:
         """Grow a per-lane order cap at the same rate `_max_order_notional`

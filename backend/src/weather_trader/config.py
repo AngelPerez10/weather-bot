@@ -949,6 +949,24 @@ class Settings(BaseSettings):
     # depth, and a small partial fill is allowed (the per-lane drawdown stop
     # bounds it, not a fast 0.99 flip). Set false to keep it maker-only.
     paper_probabilistic_entry_taker: bool = True
+    # 2026-09-15 (user's request): a forecast entry the model rates at or
+    # above this probability sizes to the lane cap times the multiplier
+    # ($5 -> $10 in production). Not "100% sure" -- 60/60 so far at >=99%
+    # only bounds the failure rate below ~5% -- which is why it is 2x, not 10x.
+    paper_probabilistic_high_confidence_probability: Decimal = Field(
+        default=Decimal("0.99"), ge=0, le=1
+    )
+    paper_probabilistic_high_confidence_multiplier: Decimal = Field(
+        default=Decimal("2"), ge=1, le=10
+    )
+    # Automatic sizing ladder (2026-09-15, user's request): every
+    # `step_wins` consecutive winning closes lift the forecast lane's caps
+    # one level (x multiplier per level, up to max_level); any losing close
+    # drops one level and restarts the streak. Growth is earned by results
+    # and undone by the first miss, without anyone watching the screen.
+    paper_sizing_ladder_step_wins: int = Field(default=25, ge=1, le=1000)
+    paper_sizing_ladder_multiplier: Decimal = Field(default=Decimal("1.5"), ge=1, le=5)
+    paper_sizing_ladder_max_level: int = Field(default=6, ge=0, le=20)
     paper_first_mover_confirmation_sources: str = (
         "noaa_aviation_weather,checkwx_metar,twc_currents_on_demand,"
         "nws_tgftp_metar,synoptic_data"
