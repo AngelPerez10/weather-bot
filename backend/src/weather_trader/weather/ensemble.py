@@ -170,7 +170,9 @@ class OpenMeteoEnsembleProvider:
             "longitude": ",".join(str(item.station.longitude) for item in requests),
             "hourly": "temperature_2m",
             "models": self._models,
-            "forecast_days": "1",
+            # Two days: the distribution lane prices tomorrow's bins the
+            # evening before (2026-09-15); today's projection is unchanged.
+            "forecast_days": "2",
             "timezone": ",".join(item.timezone for item in requests),
             # Temperature markets resolve over land. This prevents coastal
             # stations from being projected onto a nearby sea grid cell.
@@ -350,10 +352,13 @@ class OpenMeteoEnsembleProvider:
         times = [datetime.fromisoformat(str(value)) for value in hourly["time"]]
         local_now = now.astimezone(ZoneInfo(timezone)).replace(tzinfo=None)
         current_hour = local_now.replace(minute=0, second=0, microsecond=0)
+        # A future day is projected whole; only the running day merges the
+        # extremes already observed and drops the hours already gone.
+        merge_observed = target_date <= local_now.date()
         relevant_indices = [
             index
             for index, value in enumerate(times)
-            if value.date() == target_date and value >= current_hour
+            if value.date() == target_date and (value >= current_hour or not merge_observed)
         ]
         if not relevant_indices:
             raise EnsembleForecastError("ensemble_no_remaining_hours")
@@ -367,7 +372,9 @@ class OpenMeteoEnsembleProvider:
             raise EnsembleForecastError("ensemble_members_missing")
         model_count = len({self._model_family(key) for key in member_keys})
 
-        current_index = relevant_indices[0]
+        # Bias is always measured at the current hour against the live reading.
+        now_indices = [index for index, value in enumerate(times) if value == current_hour]
+        current_index = now_indices[0] if now_indices else relevant_indices[0]
         current_values = [
             Decimal(str(hourly[key][current_index]))
             for key in member_keys
@@ -394,8 +401,12 @@ class OpenMeteoEnsembleProvider:
             ]
             if not projected:
                 continue
-            maxima.append(max(observed_maximum_celsius, max(projected)))
-            minima.append(min(observed_minimum_celsius, min(projected)))
+            if merge_observed:
+                maxima.append(max(observed_maximum_celsius, max(projected)))
+                minima.append(min(observed_minimum_celsius, min(projected)))
+            else:
+                maxima.append(max(projected))
+                minima.append(min(projected))
         if not maxima or len(maxima) != len(minima):
             raise EnsembleForecastError("ensemble_extremes_missing")
         return EnsembleExtremeForecast(

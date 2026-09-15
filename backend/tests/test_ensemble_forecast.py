@@ -263,3 +263,35 @@ def test_ensemble_requests_ai_model_land_cell_and_station_elevation() -> None:
     assert "google_weathernext2_ensemble" in captured["models"]
     assert captured["cell_selection"] == "land"
     assert captured["elevation"] == "453"
+
+
+def test_ensemble_projects_tomorrow_whole_without_merging_todays_extremes() -> None:
+    """Distribution lane (2026-09-15): a tomorrow request uses every hour of
+    that day, applies the bias measured NOW against the live reading, and
+    must not fold today's observed maximum/minimum into tomorrow's members."""
+
+    provider = OpenMeteoEnsembleProvider(max_bias_celsius=Decimal(3))
+    payload = {
+        "hourly": {
+            "time": [
+                "2026-08-08T10:00", "2026-08-08T11:00",
+                "2026-08-09T02:00", "2026-08-09T14:00", "2026-08-09T23:00",
+            ],
+            "temperature_2m_member01_icon_seamless_eps": [25, 27, 18, 31, 20],
+            "temperature_2m_member01_ncep_gefs025": [24, 26, 17, 30, 19],
+        }
+    }
+    forecast = provider._parse(
+        payload,
+        station_id="LTBA",
+        timezone="Europe/Istanbul",
+        target_date=date(2026, 8, 9),
+        now=datetime(2026, 8, 8, 7, 20, tzinfo=UTC),  # 10:20 local on the 8th
+        observed_maximum_celsius=Decimal(35),  # today's extremes: must be ignored
+        observed_minimum_celsius=Decimal(10),
+        latest_temperature_celsius=Decimal("25.5"),  # median member now = 24.5 -> bias +1
+    )
+    assert forecast.local_date == date(2026, 8, 9)
+    assert forecast.bias_celsius == Decimal(1)
+    assert forecast.member_maxima_celsius == (Decimal(32), Decimal(31))  # 31+1, 30+1 -- not 35
+    assert forecast.member_minima_celsius == (Decimal(19), Decimal(18))  # 18+1, 17+1 -- not 10

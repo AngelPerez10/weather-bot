@@ -771,6 +771,11 @@ class PaperTradingEngine:
     def _evaluate_entries(
         self, candidates: list[PaperCandidate], decision_time: datetime
     ) -> set[str]:
+        if not self._settings.paper_engine_entries_enabled:
+            # 2026-09-15: every legacy lane is retired in favour of the
+            # distribution lane (paper/distribution.py); signals are still
+            # evaluated for telemetry, but nothing is bought here.
+            return set()
         # Keep two sets with different semantics. A market traded earlier
         # today must not be re-entered, but it must stop counting toward the
         # concurrent-open-market cap once its position/order is closed. The

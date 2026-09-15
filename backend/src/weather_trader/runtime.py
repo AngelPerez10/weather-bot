@@ -47,6 +47,12 @@ from weather_trader.market_data import (
 )
 from weather_trader.notifications import TelegramNotifier
 from weather_trader.paper.mirror import MirrorLane, MirrorLedger
+from weather_trader.paper.distribution import (
+    BinMarket,
+    DistLedger,
+    DistributionLane,
+    register_station_zone,
+)
 from weather_trader.paper import (
     PaperCandidate,
     PaperCheckpointStore,
@@ -788,6 +794,30 @@ class DiscoveryRuntime:
             if settings.mirror_checkpoint_path
             else None
         )
+        self._distribution: DistributionLane | None = (
+            DistributionLane(
+                budget=settings.distribution_budget,
+                event_budget=settings.distribution_event_budget,
+                max_position_notional=settings.distribution_max_position_notional,
+                min_notional=settings.distribution_min_notional,
+                max_bins_per_event=settings.distribution_max_bins_per_event,
+                min_probability=settings.distribution_min_probability,
+                max_entry_price=settings.distribution_max_entry_price,
+                min_expected_return=settings.distribution_min_expected_return,
+                take_profit_bid=settings.distribution_take_profit_bid,
+                overpriced_margin=settings.distribution_overpriced_margin,
+                cut_probability=settings.distribution_cut_probability,
+                books=self._clob.books,
+                notify=self._telegram.notify,
+            )
+            if settings.distribution_enabled
+            else None
+        )
+        self._distribution_store = (
+            PaperCheckpointStore(settings.distribution_checkpoint_path)
+            if settings.distribution_checkpoint_path
+            else None
+        )
         # Observation history survives restarts through its own snapshot file
         # (see `weather_cache_checkpoint_path`); it is far bigger than the
         # portfolio aggregate and changes every few seconds, so it must not
@@ -985,6 +1015,11 @@ class DiscoveryRuntime:
                 self._tasks.append(
                     asyncio.create_task(self._run_mirror(), name="weather-mirror-lane")
                 )
+            if self._distribution is not None:
+                await self._restore_distribution()
+                self._tasks.append(
+                    asyncio.create_task(self._run_distribution(), name="weather-distribution-lane")
+                )
             self._tasks.append(asyncio.create_task(self._run_paper(), name="weather-paper-shadow"))
             self._tasks.append(
                 asyncio.create_task(
@@ -1119,6 +1154,7 @@ class DiscoveryRuntime:
         # restart that is about to happen.
         await self._save_weather_cache(force=True)
         await self._save_mirror()
+        await self._save_distribution()
 
         for stop_event in self._market_stream_stops:
             stop_event.set()
@@ -3065,7 +3101,14 @@ class DiscoveryRuntime:
         requestable = {
             station_date
             for station_date, timezone in stations.items()
-            if (extrema := self._extrema(station_date[0], timezone, station_date[1])) is not None
+            if (
+                extrema := self._extrema(
+                    station_date[0],
+                    timezone,
+                    min(station_date[1], now.astimezone(ZoneInfo(timezone)).date()),
+                )
+            )
+            is not None
             and extrema.latest_temperature_celsius is not None
         }
         self._forecast_attempted_station_ids.update(requestable)
@@ -3086,7 +3129,10 @@ class DiscoveryRuntime:
 
         requests: list[EnsembleForecastRequest] = []
         for (station_id, target_date), timezone in sorted(stations.items()):
-            extrema = self._extrema(station_id, timezone, target_date)
+            local_today = now.astimezone(ZoneInfo(timezone)).date()
+            # A tomorrow request still needs today's live reading for the
+            # bias term; the provider ignores the observed extremes for it.
+            extrema = self._extrema(station_id, timezone, min(target_date, local_today))
             if extrema is None or extrema.latest_temperature_celsius is None:
                 continue
             metadata = self._station_metadata_cache.get(station_id)
@@ -3162,10 +3208,12 @@ class DiscoveryRuntime:
         }
 
     def _active_forecast_stations(self, now: datetime) -> dict[tuple[str, date], str]:
+        # Tomorrow's dates are included for the distribution lane, which
+        # prices tomorrow's bins the evening before.
         return {
             (spec.station_id.upper(), spec.local_date): spec.timezone
             for spec in self._read_model.specs.values()
-            if self._is_market_local_today(spec, now)
+            if (self._is_market_local_today(spec, now) or self._is_market_local_tomorrow(spec, now))
             and spec.local_date
             and spec.station_id
             and spec.timezone
@@ -3173,6 +3221,16 @@ class DiscoveryRuntime:
             and spec.station_id.isalpha()
             and spec.station_id not in {"NOAA", "METAR"}
         }
+
+    @staticmethod
+    def _is_market_local_tomorrow(spec: ResolutionSpec, now: datetime) -> bool:
+        if spec.local_date is None or not spec.timezone:
+            return False
+        try:
+            local_date = now.astimezone(ZoneInfo(spec.timezone)).date()
+        except (KeyError, ValueError):
+            return False
+        return spec.local_date == local_date + timedelta(days=1)
 
     @staticmethod
     def _is_market_local_today(spec: ResolutionSpec, now: datetime) -> bool:
@@ -3497,6 +3555,95 @@ class DiscoveryRuntime:
             f" · hace <code>{_short_duration(age)}</code>"
             f" ({_telegram_text(extrema.station_id)}){peak_note}",
         )
+
+    async def _restore_distribution(self) -> None:
+        if self._distribution is None or self._distribution_store is None:
+            return
+        try:
+            payload = await self._distribution_store.load()
+        except (OSError, TypeError, ValueError):
+            logger.exception("Distribution lane checkpoint is invalid; starting fresh")
+            return
+        if payload:
+            self._distribution.ledger = DistLedger.restore(payload, self._settings.distribution_budget)
+            logger.info(
+                "Distribution lane restored: %d open positions, %d trades",
+                len(self._distribution.ledger.positions),
+                len(self._distribution.ledger.trades),
+            )
+
+    async def _save_distribution(self) -> None:
+        if self._distribution is None or self._distribution_store is None:
+            return
+        try:
+            await self._distribution_store.save(
+                {**self._distribution.ledger.snapshot(), "checkpointed_at": datetime.now(UTC).isoformat()}
+            )
+        except OSError:
+            logger.exception("Distribution lane checkpoint write failed")
+
+    def _distribution_markets(self, now: datetime) -> list[BinMarket]:
+        """Every Yes-token bin of today's and tomorrow's temperature events."""
+
+        out: list[BinMarket] = []
+        for market in self._read_model.markets.values():
+            spec = self._read_model.specs.get(market.market_id)
+            if spec is None or not spec.station_id or not spec.timezone or spec.local_date is None:
+                continue
+            if not (self._is_market_local_today(spec, now) or self._is_market_local_tomorrow(spec, now)):
+                continue
+            represented = self._question_parser.parse(market.question)
+            if represented is None:
+                continue
+            yes = next((o for o in market.outcomes if o.label.casefold() == "yes"), None)
+            if yes is None or not market.condition_id:
+                continue
+            register_station_zone(spec.station_id.upper(), spec.timezone)
+            out.append(
+                BinMarket(
+                    market_id=market.market_id,
+                    condition_id=market.condition_id,
+                    token_id=yes.token_id,
+                    title=market.question,
+                    city=spec.city or "",
+                    station_id=spec.station_id.upper(),
+                    timezone=spec.timezone,
+                    local_date=spec.local_date,
+                    represented=represented,
+                )
+            )
+        return out
+
+    async def _run_distribution(self) -> None:
+        assert self._distribution is not None
+        cycles = 0
+        while True:
+            try:
+                now = datetime.now(UTC)
+                markets = self._distribution_markets(now)
+                stats = await self._distribution.cycle(
+                    now,
+                    markets,
+                    lambda station, day: self._forecast_cache.get((station, day)),
+                    lambda station, tz, day: self._extrema(station, tz, day),
+                )
+                cycles += 1
+                if cycles % 10 == 0:
+                    await self._distribution.settle_resolved(now)
+                if stats["entered"] or stats["exited"] or cycles % 5 == 0:
+                    await self._save_distribution()
+                self._distribution.last_error = None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep the lane alive
+                self._distribution.last_error = type(exc).__name__
+                logger.exception("Distribution lane cycle failed")
+            await asyncio.sleep(float(self._settings.distribution_poll_seconds))
+
+    def distribution_snapshot(self) -> dict[str, object]:
+        if self._distribution is None:
+            return {"enabled": False}
+        return {"enabled": True, **self._distribution.metrics(), **self._distribution.ledger.snapshot()}
 
     async def _restore_mirror(self) -> None:
         if self._mirror is None or self._mirror_store is None:
@@ -4571,7 +4718,8 @@ class DiscoveryRuntime:
                 "<code>/diagnostico</code> · salud del bot y por qué no opera\n"
                 "<code>/hoy</code> · operaciones cerradas\n"
                 "<code>/posiciones</code> · posiciones abiertas\n"
-                "<code>/espejo</code> · carril espejo (copia al líder)\n"
+                "<code>/distribucion</code> · carril de distribución (la estrategia)\n"
+                "<code>/espejo</code> · carril espejo (benchmark, apagado)\n"
                 "<code>/ordenes</code> · órdenes abiertas\n"
                 "<code>/ayuda</code> · esta ayuda"
             )
@@ -4768,6 +4916,29 @@ class DiscoveryRuntime:
                     ]
                 )
             return _paginate_telegram_blocks(header, blocks)
+        if command == "/distribucion":
+            if self._distribution is None:
+                return "🎯 El carril de distribución está apagado."
+            m = self._distribution.metrics()
+            ledger = self._distribution.ledger
+            lines = [
+                "<b>🎯 DISTRIBUCIÓN · PAPER</b>",
+                "<code>compra bins probables barato, vende cuando el mercado converge</code>",
+                "━━━━━━━━━━━━━━━━━━",
+                f"💵 Realizado <b>{ledger.realized_pnl:+.2f}</b>  ·  caja ${ledger.cash:.0f} de ${ledger.budget:.0f}",
+                f"📊 Cerradas {m['dist_closed']} (✅ {m['dist_wins']} · 🔴 {m['dist_losses']})"
+                + (f"  ·  gana {m['dist_avg_win']:+.2f} / pierde {m['dist_avg_loss']:+.2f} de media" if m['dist_avg_win'] is not None and m['dist_avg_loss'] is not None else ""),
+                f"📦 Abiertas {m['dist_open_positions']} (${m['dist_open_cost']:.0f})  ·  eventos tomados {m['dist_events_entered']}",
+                f"⏭ Saltadas: caro {m['dist_skipped_price']} · poco retorno {m['dist_skipped_return']}"
+                f" · profundidad {m['dist_skipped_depth']} · presupuesto {m['dist_skipped_budget']}",
+                "━━━━━━━━━━━━━━━━━━",
+            ]
+            for pos in sorted(ledger.positions.values(), key=lambda x: x.opened_at)[:15]:
+                lines.append(
+                    f"• {_telegram_text(pos.title[9:72])}  {pos.shares:.1f} @ {pos.avg_price:.2f}"
+                    f"  prob {pos.last_probability:.0%} (entró {pos.probability_at_entry:.0%})"
+                )
+            return "\n".join(lines)
         if command == "/espejo":
             if self._mirror is None:
                 return "🪞 El carril espejo está apagado."
@@ -5318,6 +5489,7 @@ class DiscoveryRuntime:
                 f"{source}:{count}" for source, count in weather_source_counts.most_common()
             ),
             **(self._mirror.metrics() if self._mirror is not None else {"mirror_enabled": 0}),
+            **(self._distribution.metrics() if self._distribution is not None else {"dist_enabled": 0}),
             "paper_weather_cache_count": len(self._weather_cache),
             "paper_recent_history_station_count": len(self._recent_extremes_cache),
             "paper_recent_history_refreshed_at": (

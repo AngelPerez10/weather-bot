@@ -135,6 +135,10 @@ def create_app() -> FastAPI:
             for item in app.state.read_model.paper_trades
         ]
 
+    @app.get("/v1/distribution")
+    async def distribution() -> dict[str, object]:
+        return cast(dict[str, object], app.state.runtime.distribution_snapshot())
+
     @app.get("/v1/mirror")
     async def mirror() -> dict[str, object]:
         return cast(dict[str, object], app.state.runtime.mirror_snapshot())

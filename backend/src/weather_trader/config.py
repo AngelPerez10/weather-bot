@@ -245,7 +245,9 @@ class Settings(BaseSettings):
     # proxy addresses; the default is the wallet the three-day census found
     # (9 straight profitable days, 18h median holds, 80% of sold positions
     # winning). Scale = our size as a fraction of the leader's fill size.
-    mirror_enabled: bool = True
+    # 2026-09-15: off by default -- the user does not want to copy anyone;
+    # kept as an optional benchmark. See paper/mirror.py.
+    mirror_enabled: bool = False
     mirror_wallets: str = "0xbf13934a1fec7d3211fc15c138d84ac2a691b91a"
     mirror_poll_seconds: int = Field(default=30, ge=10, le=600)
     mirror_budget: Decimal = Field(default=Decimal(300), gt=0)
@@ -255,6 +257,29 @@ class Settings(BaseSettings):
     mirror_max_slippage: Decimal = Field(default=Decimal("0.02"), ge=0, le=1)
     mirror_max_trade_age_seconds: int = Field(default=180, ge=30, le=3600)
     mirror_checkpoint_path: str = "/var/lib/weather-trader/mirror-state.json"
+    # --- Distribution lane (2026-09-15): THE strategy. Buy the probable bins
+    # of each temperature event cheaply (mostly the day before) using our own
+    # ensemble, sell as the market converges, cut dying bins. See
+    # paper/distribution.py and AGENTS.md (t). The legacy engine lanes are
+    # switched off with paper_engine_entries_enabled=False.
+    distribution_enabled: bool = True
+    distribution_poll_seconds: int = Field(default=60, ge=15, le=600)
+    distribution_budget: Decimal = Field(default=Decimal(300), gt=0)
+    distribution_event_budget: Decimal = Field(default=Decimal(30), gt=0)
+    distribution_max_position_notional: Decimal = Field(default=Decimal(20), gt=0)
+    distribution_min_notional: Decimal = Field(default=Decimal(2), gt=0)
+    distribution_max_bins_per_event: int = Field(default=3, ge=1, le=6)
+    distribution_min_probability: Decimal = Field(default=Decimal("0.20"), ge=0, le=1)
+    distribution_max_entry_price: Decimal = Field(default=Decimal("0.70"), gt=0, lt=1)
+    distribution_min_expected_return: Decimal = Field(default=Decimal("0.30"), ge=0, le=10)
+    distribution_take_profit_bid: Decimal = Field(default=Decimal("0.90"), gt=0, le=1)
+    distribution_overpriced_margin: Decimal = Field(default=Decimal("0.15"), ge=0, le=1)
+    distribution_cut_probability: Decimal = Field(default=Decimal("0.10"), ge=0, le=1)
+    distribution_checkpoint_path: str = "/var/lib/weather-trader/distribution-state.json"
+    # Master switch for every legacy entry lane in the paper engine
+    # (probabilistic, sealed maker, first mover, anomaly, hold-to-resolution).
+    # Exits/settlement of any existing position keep working.
+    paper_engine_entries_enabled: bool = True
     # The observation cache (every METAR/synoptic row of the last 54h) used to
     # live only in memory, so each restart wiped the day's running extremes
     # and the secondary sources re-derived "today's minimum" from whatever
