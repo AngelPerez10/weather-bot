@@ -4855,7 +4855,11 @@ class DiscoveryRuntime:
                     f"<code>{trade_sign}${trade.pnl:.2f}</code>  ·  {trade.exit_price:.2f}"
                 )
             return "\n".join(lines)
-        if command == "/posiciones" and self._distribution is not None and not self._paper.positions:
+        if (
+            command == "/posiciones"
+            and getattr(self, "_distribution", None) is not None
+            and not self._paper.positions
+        ):
             # The distribution lane is the strategy now; with the legacy
             # account idle, /posiciones shows its book so the user's habit
             # keeps working.
