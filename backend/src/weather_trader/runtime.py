@@ -4772,8 +4772,6 @@ class DiscoveryRuntime:
                 "<code>/diagnostico</code> · salud del bot y por qué no opera\n"
                 "<code>/hoy</code> · operaciones cerradas\n"
                 "<code>/posiciones</code> · posiciones abiertas\n"
-                "<code>/distribucion</code> · carril de distribución (la estrategia)\n"
-                "<code>/espejo</code> · carril espejo (benchmark, apagado)\n"
                 "<code>/ordenes</code> · órdenes abiertas\n"
                 "<code>/ayuda</code> · esta ayuda"
             )
@@ -4855,15 +4853,6 @@ class DiscoveryRuntime:
                     f"<code>{trade_sign}${trade.pnl:.2f}</code>  ·  {trade.exit_price:.2f}"
                 )
             return "\n".join(lines)
-        if (
-            command == "/posiciones"
-            and getattr(self, "_distribution", None) is not None
-            and not self._paper.positions
-        ):
-            # The distribution lane is the strategy now; with the legacy
-            # account idle, /posiciones shows its book so the user's habit
-            # keeps working.
-            return await self._handle_telegram_command("/distribucion")
         if command == "/posiciones":
             if not self._paper.positions:
                 recent_trades = sorted(
