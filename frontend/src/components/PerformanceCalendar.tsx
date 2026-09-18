@@ -76,7 +76,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
 
   return (
     <section
-      className="station-panel motion-safe:animate-rise flex h-full min-h-0 flex-col overflow-hidden"
+      className="station-panel motion-safe:animate-rise flex h-full min-h-[20rem] flex-col overflow-hidden sm:min-h-[22rem] lg:min-h-0"
       style={{ animationDelay: "280ms" }}
       aria-label="Calendario de rendimiento"
     >
@@ -110,10 +110,10 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
           <button
             type="button"
             onClick={() => shiftMonth(-1)}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-none border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10"
+            className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-none border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10 dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark"
             aria-label="Mes anterior"
           >
-            <ChevronLeft size={15} strokeWidth={1.75} />
+            <ChevronLeft size={15} strokeWidth={1.75} aria-hidden />
           </button>
           <p className="m-0 text-center text-sm font-semibold tracking-tight">
             {monthLabel(cursor.year, cursor.month)}
@@ -121,10 +121,10 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
           <button
             type="button"
             onClick={() => shiftMonth(1)}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-none border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10"
+            className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-none border border-ink/10 bg-white/40 text-ink transition hover:bg-white/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost dark:border-white/10 dark:bg-white/5 dark:text-ink-inv dark:hover:bg-white/10 dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark"
             aria-label="Mes siguiente"
           >
-            <ChevronRight size={15} strokeWidth={1.75} />
+            <ChevronRight size={15} strokeWidth={1.75} aria-hidden />
           </button>
         </div>
       </div>

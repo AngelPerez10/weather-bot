@@ -141,12 +141,12 @@ export function WeatherMarketsPanel({
 
   return (
     <section
-      className="station-panel flex h-[min(52rem,88dvh)] min-w-0 flex-col overflow-hidden motion-safe:animate-rise sm:h-[min(60rem,90dvh)]"
+      className="station-panel desk-panel-h flex min-w-0 flex-col overflow-hidden motion-safe:animate-rise"
       style={{ animationDelay: "160ms" }}
       aria-labelledby="watched-bets-title"
     >
-      <div className="shrink-0 border-b border-ink/8 px-4 py-4 sm:px-5 dark:border-white/8">
-        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
+      <div className="shrink-0 border-b border-ink/8 px-3 py-3 sm:px-5 sm:py-4 dark:border-white/8">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-x-4">
           <div className="flex min-w-0 items-start gap-3">
             <IconBadge icon={ThermometerSun} className="mt-0.5" />
             <div className="min-w-0">
@@ -168,7 +168,7 @@ export function WeatherMarketsPanel({
           </div>
 
           <div
-            className="flex shrink-0 rounded-md border border-ink/12 p-0.5 dark:border-white/12"
+            className="flex w-full shrink-0 rounded-md border border-ink/12 p-0.5 sm:w-auto dark:border-white/12"
             role="group"
             aria-label="Filtrar por tipo de contrato"
           >
@@ -180,7 +180,7 @@ export function WeatherMarketsPanel({
                   type="button"
                   onClick={() => setLane(item.id)}
                   aria-pressed={on}
-                  className={`chip min-h-9 cursor-pointer border-0 px-3 py-1.5 transition-all duration-200 active:scale-95 ${
+                  className={`chip min-h-10 flex-1 cursor-pointer border-0 px-3 py-1.5 transition-all duration-200 active:scale-95 sm:min-h-9 sm:flex-none ${
                     on
                       ? "bg-edge text-frost shadow-[0_2px_10px_-2px_rgba(31,138,90,0.5)] dark:bg-edge-dark dark:text-frost-dark dark:shadow-[0_2px_10px_-2px_rgba(74,214,154,0.4)]"
                       : "bg-transparent text-muted hover:bg-cold/12 dark:text-muted-inv dark:hover:bg-cold-dark/12"
@@ -249,19 +249,19 @@ export function WeatherMarketsPanel({
               return (
                 <li
                   key={market.market_id}
-                  className="station-row border-b border-ink/8 px-4 py-3 motion-safe:animate-rise sm:px-5 dark:border-white/8"
+                  className="station-row border-b border-ink/8 px-3 py-3 motion-safe:animate-rise sm:px-5 dark:border-white/8"
                   style={{ animationDelay: `${Math.min(index, 12) * 28}ms` }}
                 >
-                  <div className="flex gap-3 sm:gap-4">
+                  <div className="flex gap-2.5 sm:gap-4">
                     <span
                       className={`mt-1 w-0.5 shrink-0 self-stretch rounded-full ${railClass}`}
                       aria-hidden
                     />
 
                     <div className="min-w-0 flex-1">
-                      <div className="grid grid-cols-[3.25rem_minmax(0,1fr)_auto] items-start gap-3 sm:grid-cols-[3.75rem_minmax(0,1fr)_auto_auto] sm:gap-4">
+                      <div className="grid grid-cols-[2.75rem_minmax(0,1fr)_auto] items-start gap-2 sm:grid-cols-[3.75rem_minmax(0,1fr)_auto_auto] sm:gap-4">
                         <span
-                          className={`pt-0.5 text-right font-tape text-xl leading-none tabular-nums sm:text-2xl ${toneClass}`}
+                          className={`pt-0.5 text-right font-tape text-lg leading-none tabular-nums sm:text-2xl ${toneClass}`}
                           title={readingLabel}
                           aria-label={readingLabel}
                         >

@@ -18,6 +18,13 @@ export default function App() {
   const bot = useBotState();
   const { theme, toggle } = useTheme();
   const pnl = useMemo(() => buildPnlFromTrades(bot.trades), [bot.trades]);
+  const timezoneByMarketId = useMemo(() => {
+    const map: Record<string, string | null | undefined> = {};
+    for (const market of bot.markets) {
+      map[market.market_id] = market.resolution_spec?.timezone ?? null;
+    }
+    return map;
+  }, [bot.markets]);
 
   return (
     <>
@@ -41,7 +48,7 @@ export default function App() {
         )}
 
         {/* 1 — Control del bot: estado del servicio y el dinero que gobierna. */}
-        <section className="mt-6 sm:mt-8" aria-labelledby="section-control">
+        <section className="mt-6 scroll-mt-4 sm:mt-8" aria-labelledby="section-control">
           <SectionHeading
             id="section-control"
             icon={SlidersHorizontal}
@@ -56,29 +63,34 @@ export default function App() {
               updatedAt={bot.updatedAt}
               onRefresh={() => void bot.refresh()}
             />
-            <PnlStrip account={bot.account} />
+            <PnlStrip account={bot.account} positions={bot.positions} />
           </div>
         </section>
 
         {/* 2 — Mercados en vivo: lo que el desk vigila junto a lo que ya sostiene. */}
-        <section className="mt-8 sm:mt-10" aria-labelledby="section-markets">
+        <section className="mt-8 scroll-mt-4 sm:mt-10" aria-labelledby="section-markets">
           <SectionHeading id="section-markets" icon={Signal} step="02" title="Mercados en vivo" />
-          <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:items-stretch">
+          <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-2 lg:items-stretch xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] 2xl:gap-6">
             <WeatherMarketsPanel
               markets={bot.markets}
               signals={bot.signals}
               targetDate={bot.targetDate}
             />
-            <PositionsPanel positions={bot.positions} account={bot.account} />
+            <PositionsPanel
+              positions={bot.positions}
+              account={bot.account}
+              signals={bot.signals}
+              timezoneByMarketId={timezoneByMarketId}
+            />
           </div>
         </section>
 
         {/* 3 — Historial: cierres, calendario y curva de banca. */}
-        <section className="mt-8 sm:mt-10" aria-labelledby="section-history">
+        <section className="mt-8 scroll-mt-4 sm:mt-10" aria-labelledby="section-history">
           <SectionHeading id="section-history" icon={History} step="03" title="Historial" />
           <div className="space-y-3 sm:space-y-5">
             <ClosedTradesTable trades={bot.trades} />
-            <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.35fr)] lg:items-stretch lg:min-h-[24rem]">
+            <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.3fr)] lg:items-stretch lg:min-h-[22rem] xl:min-h-[28rem] 2xl:min-h-[32rem] 2xl:gap-6">
               <PerformanceCalendar history={pnl.daily} />
               <PnlChart
                 history={pnl.daily}

@@ -221,7 +221,7 @@ export function PnlChart({
 
   return (
     <section
-      className="station-panel motion-safe:animate-rise flex h-full min-h-0 flex-col overflow-hidden"
+      className="station-panel motion-safe:animate-rise flex h-full min-h-[20rem] flex-col overflow-hidden sm:min-h-[22rem] lg:min-h-0"
       style={{ animationDelay: "280ms" }}
       aria-label="Beneficio y pérdida"
     >

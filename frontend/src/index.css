@@ -170,6 +170,8 @@
     min-width: 0;
     overflow-x: hidden;
     -webkit-text-size-adjust: 100%;
+    scroll-behavior: smooth;
+    scroll-padding-top: 1.25rem;
   }
   html.dark {
     color-scheme: dark;
@@ -181,7 +183,8 @@
     min-width: 0;
     overflow-x: hidden;
     font-family: var(--font-sans);
-    font-size: clamp(0.8125rem, 0.79rem + 0.1vw, 0.875rem);
+    /* Scales from phone (~14px) to large monitors (~17px) without jumping. */
+    font-size: clamp(0.875rem, 0.82rem + 0.28vw, 1.0625rem);
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     color: var(--color-ink);
@@ -320,7 +323,7 @@
   }
   .desk-shell {
     width: 100%;
-    max-width: 1440px;
+    max-width: 90rem; /* 1440px — laptop / small desktop */
     margin-inline: auto;
     min-width: 0;
     padding-inline: max(0.75rem, env(safe-area-inset-left))
@@ -340,6 +343,45 @@
       padding-inline: max(2rem, env(safe-area-inset-left))
         max(2rem, env(safe-area-inset-right));
       padding-block: 2rem 2.5rem;
+    }
+  }
+  @media (min-width: 1536px) {
+    .desk-shell {
+      max-width: 110rem; /* 1760px — large monitors */
+      padding-inline: max(2.5rem, env(safe-area-inset-left))
+        max(2.5rem, env(safe-area-inset-right));
+    }
+  }
+  @media (min-width: 1920px) {
+    .desk-shell {
+      max-width: 125rem; /* 2000px — 32" / ultrawide without looking sparse */
+      padding-inline: max(3rem, env(safe-area-inset-left))
+        max(3rem, env(safe-area-inset-right));
+      padding-block: 2.5rem 3rem;
+    }
+  }
+  /* Shared scroll-panel height: short on phones, taller side-by-side on desktop. */
+  .desk-panel-h {
+    height: min(26rem, 58dvh);
+  }
+  @media (min-width: 640px) {
+    .desk-panel-h {
+      height: min(34rem, 64dvh);
+    }
+  }
+  @media (min-width: 1024px) {
+    .desk-panel-h {
+      height: min(42rem, 70dvh);
+    }
+  }
+  @media (min-width: 1536px) {
+    .desk-panel-h {
+      height: min(48rem, 74dvh);
+    }
+  }
+  @media (min-width: 1920px) {
+    .desk-panel-h {
+      height: min(52rem, 76dvh);
     }
   }
   .label-mono {

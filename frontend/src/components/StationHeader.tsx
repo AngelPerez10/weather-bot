@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { HealthResponse } from "@/lib/types";
-import { Activity, Menu, Moon, Sun, WifiOff } from "lucide-react";
+import { Activity, Moon, Sun, WifiOff } from "lucide-react";
 
 function formatClock(date: Date) {
   return date.toLocaleTimeString("es-MX", {
@@ -47,16 +47,20 @@ export function StationHeader({
 
   return (
     <header className="relative z-10 min-w-0 border-b border-ink/12 dark:border-white/12">
-      <div className="flex min-h-14 flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <Menu size={18} strokeWidth={1.75} className="icon-muted shrink-0 md:hidden" aria-hidden />
-          <span className="font-display shrink-0 text-lg uppercase tracking-tight">Weather</span>
-          <nav aria-label="Secciones" className="hidden min-w-0 items-center gap-5 md:flex">
+      <div className="flex min-h-14 flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
+          <span className="font-display shrink-0 text-base uppercase tracking-tight sm:text-lg">
+            Weather
+          </span>
+          <nav
+            aria-label="Secciones"
+            className="-mx-1 flex min-w-0 max-w-full items-center gap-1 overflow-x-auto px-1 sm:gap-2 md:gap-5"
+          >
             {NAV_LINKS.map((link) => (
               <a
                 key={link.href}
                 href={link.href}
-                className="label-mono text-muted transition hover:text-ink dark:text-muted-inv dark:hover:text-ink-inv"
+                className="label-mono inline-flex min-h-9 shrink-0 items-center px-2 text-muted transition hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost dark:text-muted-inv dark:hover:text-ink-inv dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark"
               >
                 {link.label}
               </a>
@@ -64,17 +68,18 @@ export function StationHeader({
           </nav>
         </div>
 
-        <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 sm:gap-x-5">
           <span className="label-mono flex items-center gap-1.5">
             <span
               className={live ? "live-dot" : "inline-block h-2 w-2 rounded-full bg-warm dark:bg-warm-dark"}
               aria-hidden
             />
             <StatusIcon size={13} strokeWidth={1.75} className="icon-muted" aria-hidden />
-            {statusTitle}
+            <span className="hidden min-[380px]:inline">{statusTitle}</span>
+            <span className="min-[380px]:hidden">{offline ? "Off" : live ? "On" : "…"}</span>
           </span>
           <time
-            className="label-mono tabular-nums"
+            className="label-mono hidden tabular-nums sm:inline"
             dateTime={new Date().toISOString()}
           >
             {now}
@@ -82,7 +87,7 @@ export function StationHeader({
           <button
             type="button"
             onClick={onToggleTheme}
-            className="label-mono inline-flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-muted transition hover:text-ink active:scale-95 dark:text-muted-inv dark:hover:text-ink-inv"
+            className="label-mono inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1.5 border-0 bg-transparent px-2 text-muted transition hover:text-ink active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost dark:text-muted-inv dark:hover:text-ink-inv dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark"
             aria-label={theme === "dark" ? "Cambiar a modo día" : "Cambiar a modo noche"}
           >
             <span key={theme} className="inline-flex motion-safe:animate-icon-pop">
@@ -92,7 +97,7 @@ export function StationHeader({
                 <Sun size={14} strokeWidth={1.75} aria-hidden />
               )}
             </span>
-            {theme === "dark" ? "Noche" : "Día"}
+            <span className="hidden sm:inline">{theme === "dark" ? "Noche" : "Día"}</span>
           </button>
         </div>
       </div>

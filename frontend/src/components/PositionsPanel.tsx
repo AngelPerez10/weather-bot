@@ -2,8 +2,10 @@ import { useMemo } from "react";
 import { BriefcaseBusiness, ExternalLink } from "lucide-react";
 import { IconBadge } from "@/components/IconBadge";
 import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
+import { useNow } from "@/hooks/useNow";
+import { formatCityLocalTime } from "@/lib/localTime";
 import { polymarketEventHref } from "@/lib/polymarketLinks";
-import type { PaperAccount, PaperPosition } from "@/lib/types";
+import type { PaperAccount, PaperPosition, PaperSignal } from "@/lib/types";
 
 function formatUsd(n: number, signed = false): string {
   const sign = signed ? (n >= 0 ? "+" : "−") : n < 0 ? "−" : "";
@@ -62,9 +64,15 @@ function exitStatusLabel(status?: string): string {
 export function PositionsPanel({
   positions,
   account,
+  signals = [],
+  timezoneByMarketId = {},
 }: {
   positions: PaperPosition[];
   account: PaperAccount | null;
+  /** Live weather reads keyed indirectly via market_id (desk evaluation). */
+  signals?: PaperSignal[];
+  /** IANA zones keyed by market_id (from discovery resolution_spec). */
+  timezoneByMarketId?: Record<string, string | null | undefined>;
 }) {
   const ordered = useMemo(
     () =>
@@ -76,13 +84,26 @@ export function PositionsPanel({
     [positions],
   );
 
+  // Prefer the "No" leg when both exist — same rule as the stations panel.
+  const signalByMarket = useMemo(() => {
+    const map = new Map<string, PaperSignal>();
+    for (const signal of signals) {
+      const existing = map.get(signal.market_id);
+      if (!existing || (existing.outcome !== "No" && signal.outcome === "No")) {
+        map.set(signal.market_id, signal);
+      }
+    }
+    return map;
+  }, [signals]);
+
   const metaByMarket = useGammaMarketMeta(ordered.map((p) => p.market_id));
+  const now = useNow();
 
   const deployed = Number(account?.deployed ?? 0);
 
   return (
     <section
-      className="station-panel flex h-[min(52rem,88dvh)] w-full min-w-0 flex-col overflow-hidden motion-safe:animate-rise sm:h-[min(60rem,90dvh)]"
+      className="station-panel desk-panel-h flex w-full min-w-0 flex-col overflow-hidden motion-safe:animate-rise"
       style={{ animationDelay: "240ms" }}
       aria-label="Posiciones abiertas"
     >
@@ -135,9 +156,36 @@ export function PositionsPanel({
               const queueAhead = Number(position.exit_queue_ahead_shares ?? 0);
               const readyPct =
                 bestBid == null ? null : Math.round(Math.max(0, Math.min(100, (bestBid / exitPrice) * 100)));
-              const pnl = Number(position.unrealized_pnl);
+              // The backend marks to the best bid: what a forced sale would
+              // fetch RIGHT NOW. On these thin books the only bid is often a
+              // bargain-hunter at 0.50 while sellers still ask 0.96 -- an air
+              // pocket, not a repricing (Miami 2026-09-14: "-$12" on a bet
+              // the sellers valued at 0.96). The headline number is therefore
+              // the market's real opinion -- the midpoint when both sides
+              // exist -- and the forced-sale figure is shown as a secondary
+              // "si vendieras ahora" only when it differs materially.
+              const forcedPnl = Number(position.unrealized_pnl);
+              const fairMark =
+                bestBid != null && bestAsk != null
+                  ? (bestBid + bestAsk) / 2
+                  : bestBid ?? bestAsk ?? Number(position.mark_price);
+              const pnl = shares * fairMark - paid;
+              const airPocket =
+                bestBid != null && bestAsk != null && bestAsk - bestBid >= 0.15;
               const meta = metaByMarket[position.market_id];
               const href = polymarketEventHref(meta?.eventSlug, meta?.slug);
+              const localTime = formatCityLocalTime(
+                timezoneByMarketId[position.market_id],
+                now,
+              );
+              const weather = signalByMarket.get(position.market_id);
+              const reading = weather
+                ? `${Number(weather.observed_extreme).toFixed(
+                    Number.isInteger(Number(weather.observed_extreme)) ? 0 : 1,
+                  )}°${weather.observed_unit || ""}`
+                : null;
+              const station =
+                weather?.station_id || position.station_id || null;
 
               return (
                 <li
@@ -160,6 +208,14 @@ export function PositionsPanel({
                       <span className="truncate font-tape text-base leading-tight">
                         {position.city || "Ciudad"}
                       </span>
+                      {localTime ? (
+                        <span
+                          className="shrink-0 text-xs tabular-nums text-muted dark:text-muted-inv"
+                          title={`Hora local (${timezoneByMarketId[position.market_id]})`}
+                        >
+                          {localTime.label}
+                        </span>
+                      ) : null}
                       {position.target_date ? (
                         <span className="shrink-0 text-xs tabular-nums text-muted dark:text-muted-inv">
                           {formatDay(position.target_date)}
@@ -174,11 +230,21 @@ export function PositionsPanel({
                             ? "text-warm dark:text-warm-dark"
                             : "text-muted dark:text-muted-inv"
                       }`}
-                      title="Cuánto va ganando o perdiendo ahora mismo"
+                      title="Valor de mercado ahora (punto medio entre comprador y vendedor) menos lo pagado"
                     >
                       {formatUsd(pnl, true)}
                     </p>
                   </div>
+                  {airPocket ? (
+                    <p
+                      className="m-0 mt-1 text-xs text-muted dark:text-muted-inv"
+                      title="Hay un hueco entre lo que ofrece el único comprador y lo que piden los vendedores. Vender ahora regalaría la apuesta; el bot no vende en un hueco así (el stop exige que también bajen los vendedores)."
+                    >
+                      Hueco de liquidez: comprador lejos ({bestBid == null ? "—" : `${Math.round(bestBid * 100)}¢`}),
+                      vendedores firmes ({bestAsk == null ? "—" : `${Math.round(bestAsk * 100)}¢`}). Si vendieras ahora:{" "}
+                      <span className="font-tape">{formatUsd(forcedPnl, true)}</span> — el bot aguanta.
+                    </p>
+                  ) : null}
 
                   {/* Second line: the two numbers that matter, plus how close
                       to cashing out — all inline, nothing stacked. */}
@@ -236,12 +302,16 @@ export function PositionsPanel({
                   )}
 
                   <details className="mt-1.5 text-sm">
-                    <summary className="label-mono m-0 inline cursor-pointer select-none [&::-webkit-details-marker]:hidden">
+                    <summary className="label-mono m-0 inline min-h-9 cursor-pointer select-none py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark [&::-webkit-details-marker]:hidden">
                       Detalles técnicos
                     </summary>
-                    <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 border-t border-ink/8 pt-2 tabular-nums text-muted dark:border-white/8 dark:text-muted-inv">
+                    <div className="mt-2 grid grid-cols-1 gap-x-3 gap-y-1 border-t border-ink/8 pt-2 tabular-nums text-muted min-[420px]:grid-cols-2 dark:border-white/8 dark:text-muted-inv">
                       <span>Estado {exitStatusLabel(position.exit_status)}</span>
                       <span>Abierta hace {formatDuration(position.opened_at)}</span>
+                      <span title="Extremo del día que usa la fuente contractual de resolución">
+                        Temp. estación {reading ?? "—"}
+                        {station ? ` · ${station}` : ""}
+                      </span>
                       <span>Comprador {bestBid == null ? "—" : `${Math.round(bestBid * 100)}¢`}</span>
                       <span>Vendedor {bestAsk == null ? "—" : `${Math.round(bestAsk * 100)}¢`}</span>
                       <span>Precio de compra {cents}¢</span>

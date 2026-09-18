@@ -25,7 +25,7 @@ export function SectionHeading({
         {step}
       </span>
       <Icon size={15} strokeWidth={1.75} className="icon-accent shrink-0" aria-hidden />
-      <h2 id={id} className="section-title min-w-0 shrink-0 whitespace-nowrap">
+      <h2 id={id} className="section-title min-w-0 truncate sm:shrink-0 sm:whitespace-nowrap">
         {title}
       </h2>
       <span

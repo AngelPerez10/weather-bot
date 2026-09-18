@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { PaperAccount } from "@/lib/types";
+import type { PaperAccount, PaperPosition } from "@/lib/types";
 import {
   Landmark,
   Scale,
@@ -20,14 +20,34 @@ function signedUsd(n: number): string {
   return `${sign}$${n.toFixed(2)}`;
 }
 
-export function PnlStrip({ account }: { account: PaperAccount | null }) {
+/** Open P&L at the market's real opinion (bid/ask midpoint) rather than the
+ * backend's forced-sale mark (best bid), which on thin books swings to a lone
+ * bargain bid at 0.50 while sellers still ask 0.96 -- see PositionsPanel. */
+function fairUnrealized(positions: PaperPosition[] | undefined, fallback: number): number {
+  if (!positions || positions.length === 0) return fallback;
+  return positions.reduce((total, position) => {
+    const bid = position.best_bid == null ? null : Number(position.best_bid);
+    const ask = position.best_ask == null ? null : Number(position.best_ask);
+    const mark =
+      bid != null && ask != null ? (bid + ask) / 2 : bid ?? ask ?? Number(position.mark_price);
+    return total + Number(position.shares) * mark - Number(position.cost_basis);
+  }, 0);
+}
+
+export function PnlStrip({
+  account,
+  positions,
+}: {
+  account: PaperAccount | null;
+  positions?: PaperPosition[];
+}) {
   const k = useCountUp();
   const equity = Number(account?.equity ?? 0);
   const bank = Number(account?.starting_bankroll ?? equity) + Number(account?.realized_pnl ?? 0);
   const deployed = Number(account?.deployed ?? 0);
   const reserved = Number(account?.reserved_for_orders ?? 0);
   const realized = Number(account?.realized_pnl ?? 0);
-  const unrealized = Number(account?.unrealized_pnl ?? 0);
+  const unrealized = fairUnrealized(positions, Number(account?.unrealized_pnl ?? 0));
   const net = realized + unrealized;
   const wins = account?.wins ?? 0;
   const losses = account?.losses ?? 0;
