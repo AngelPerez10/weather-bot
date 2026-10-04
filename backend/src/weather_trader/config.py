@@ -406,13 +406,40 @@ class Settings(BaseSettings):
     # more) sizes at the full cap. Set to 1.00 to disable (every signal sizes
     # at the full cap again, the pre-2026-09-07 behaviour).
     paper_edge_scaled_sizing_floor: Decimal = Field(default=Decimal("0.40"), ge=0, le=1)
+    # 2026-09-21 (user request: "que vaya subiendo o bajando lo que apuesta
+    # dependiendo del bank"): every per-order/per-lane/per-city cap below is
+    # multiplied by current equity / paper_bankroll (see `_bankroll_scale`).
+    # Before this, `_max_order_notional`/`_lane_max_order_notional` only ever
+    # grew from `max(realized_pnl, 0)` -- a ratchet that floors at the base
+    # cap and never gives it back, so a bank that shrank from losses kept
+    # sizing as if nothing happened. Equity captures wins AND losses, so
+    # sizing now genuinely tracks the bank in both directions. Floored (not
+    # let run to zero) so a drawdown cannot compound into a bank too small to
+    # ever size a trade large enough to recover from it.
+    paper_bankroll_scale_floor: Decimal = Field(default=Decimal("0.5"), ge=0, le=1)
     paper_max_order_notional: Decimal = Field(default=Decimal(12), gt=0)
     paper_min_order_notional: Decimal = Field(default=Decimal(10), gt=0)
     # Different temperature strikes in the same city are separate contracts;
     # this remains a per-city concentration guard, independent of the global
     # simultaneous-position setting.
-    paper_max_city_notional: Decimal = Field(default=Decimal(60), gt=0)
-    paper_max_city_date_notional: Decimal = Field(default=Decimal(60), gt=0)
+    # Lowered 60->30 on 2026-09-20: with realized PnL running near +$2-3 and
+    # an average winning close of ~$0.25 (48 wins @ 0.99 exits), a single $60
+    # position is 20-240x the edge actually banked so far and dwarfs the
+    # entire realized cushion on its own (Manila 2026-09-20 opened at ~$40
+    # notional and, marked to a collapsed thin bid, briefly showed more
+    # unrealized drawdown than 48 wins had earned combined).
+    # Raised 30->45 on 2026-09-21 (user: sizing felt too small right after a
+    # metrics reset zeroed realized P&L, "tiene que ser rentable para lo que
+    # gasto") now that _bankroll_scale makes every one of these caps shrink
+    # automatically after a realized loss instead of only ever growing --
+    # the protection the $30 cap existed for is now handled dynamically, so
+    # the static ceiling can match the already-tuned lane bases (45) instead
+    # of being the tightest bottleneck on every lane at once. This caps
+    # single-trade and single-city-day size without touching any entry gate,
+    # so it does not reduce how many signals qualify or fire -- only how
+    # large the biggest ones can get relative to money actually realized.
+    paper_max_city_notional: Decimal = Field(default=Decimal(45), gt=0)
+    paper_max_city_date_notional: Decimal = Field(default=Decimal(45), gt=0)
     # Zero means unlimited simultaneous paper markets. Capital, order size,
     # edge, book quality, liquidity and correlated exposure remain in force.
     paper_max_open_markets: int = Field(default=0, ge=0, le=1000)
@@ -498,6 +525,15 @@ class Settings(BaseSettings):
     # positive edge, executable entry depth, a fresh book and valid weather.
     paper_forecast_flash_entry: bool = True
     paper_allow_ensemble_confirmation: bool = True
+    # Master switch for the Open-Meteo ensemble integration. Off when there is
+    # no active paid subscription: skips the refresh loop entirely (no wasted
+    # HTTP calls against an API key that will only ever 400) and drops
+    # forecast_provider_unhealthy from shadow-live readiness, since that
+    # blocker can never clear while the subscription stays lapsed. Ensemble
+    # evidence is advisory-only (paper_require_monotonic_confirmation gates
+    # entries independently of it), so disabling it does not change which
+    # trades the monotonic/first-mover lanes take.
+    paper_forecast_ensemble_enabled: bool = True
     # Ensemble model runs change far more slowly than the CLOB. Ten-minute
     # refreshes preserve fresh bias calibration while staying inside a 5M
     # weighted-call monthly budget; books still react over WebSocket in <1s.

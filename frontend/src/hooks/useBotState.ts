@@ -9,6 +9,24 @@ function localDateKey(date = new Date()) {
   return `${year}-${month}-${day}`;
 }
 
+// The engine evaluates "today" in each market's own city timezone, not the
+// browser's. A city far enough ahead of the browser (Wellington, Tokyo,
+// Seoul...) can already be on tomorrow's calendar date while the browser is
+// still on today's -- querying /v1/markets for only the browser's date then
+// silently drops every such market from the panel, even while the engine is
+// actively trading it (2026-09-21, user-reported: cities they knew were
+// trading never showed up in "Mercados"). The reverse happens right after
+// the browser's midnight for a city still finishing its previous day.
+// Querying yesterday/today/tomorrow relative to the browser and merging
+// covers the full timezone spread (UTC-12..UTC+14 is under 2 calendar days).
+function adjacentLocalDateKeys(date = new Date()) {
+  return [-1, 0, 1].map((offsetDays) => {
+    const shifted = new Date(date);
+    shifted.setDate(shifted.getDate() + offsetDays);
+    return localDateKey(shifted);
+  });
+}
+
 export function useBotState() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [markets, setMarkets] = useState<DiscoveredMarket[]>([]);
@@ -43,20 +61,26 @@ export function useBotState() {
     setRefreshing(true);
     try {
       const nextTargetDate = localDateKey();
-      const [nextHealth, nextMarkets, nextAccount, nextPositions, nextTrades, nextSignals] =
+      const dateWindow = adjacentLocalDateKeys();
+      const [nextHealth, marketsByDate, nextAccount, nextPositions, nextTrades, nextSignals] =
         await Promise.all([
           getHealth(),
-          getMarkets(nextTargetDate),
+          Promise.all(dateWindow.map((day) => getMarkets(day))),
           getPaperAccount(),
           getPaperPositions(),
           getPaperTrades(),
           getPaperSignals(),
         ]);
-      const todayMarkets = nextMarkets.filter(
-        (market) => market.resolution_spec?.local_date === nextTargetDate,
-      );
+      // Merge the 3-day window and dedupe by market_id -- the same market can
+      // come back from more than one day's query near a rollover.
+      const mergedMarkets = new Map<string, DiscoveredMarket>();
+      for (const dayMarkets of marketsByDate) {
+        for (const market of dayMarkets) {
+          mergedMarkets.set(market.market_id, market);
+        }
+      }
       setHealth(nextHealth);
-      setMarkets(todayMarkets);
+      setMarkets(Array.from(mergedMarkets.values()));
       setAccount(nextAccount);
       // The trading engine evaluates "today" in each market's local timezone.
       // At night in Mexico, Asian and European positions can already belong to

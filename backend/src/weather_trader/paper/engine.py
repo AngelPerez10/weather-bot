@@ -2932,10 +2932,15 @@ class PaperTradingEngine:
                 else self._max_order_notional()
             ),
             self._available_to_deploy(),
-            max(Decimal(0), self._settings.paper_max_city_notional - city_deployed),
             max(
                 Decimal(0),
-                self._settings.paper_max_city_date_notional - city_date_deployed,
+                self._settings.paper_max_city_notional * self._bankroll_scale()
+                - city_deployed,
+            ),
+            max(
+                Decimal(0),
+                self._settings.paper_max_city_date_notional * self._bankroll_scale()
+                - city_date_deployed,
             ),
         )
         # Personalize within that ceiling by how good THIS bet's own edge is
@@ -3233,6 +3238,7 @@ class PaperTradingEngine:
             confirming_sources=signal.confirming_sources,
             monotonic_at_submit=not signal.probabilistic_entry,
             reference_score=reference_score,
+            sealed_settlement_entry=sealed_settlement_taker,
         )
 
     def _revalidate_resting_entry(
@@ -3452,6 +3458,7 @@ class PaperTradingEngine:
                 quick_exit_expected_seconds=order.quick_exit_expected_seconds,
                 first_mover_tier=order.first_mover_tier,
                 confirming_sources=order.confirming_sources,
+                sealed_settlement_entry=order.sealed_settlement_entry,
             )
             return True
         total_shares = position.shares + shares
@@ -3474,6 +3481,29 @@ class PaperTradingEngine:
         )
         return True
 
+    def _holds_for_settlement(self, position: PaperPosition) -> bool:
+        """Whether this position should ride to actual Gamma settlement
+        (1.00, or 0.00 if wrong) instead of being flipped to a market buyer
+        near 0.99.
+
+        True for a sealed-settlement-taker fill (see that field's docstring)
+        and, more generally, for any position whose own entry price already
+        sits at or above the fast lane's floor (paper_fast_entry_floor,
+        0.97 by default): at that point the 0.99 flip only has a cent or two
+        of margin left over the entry price, most of which per-share fee
+        drag and rounding eat, while the settlement payout (1.00, no exit
+        fee) keeps the rest. A cheaper hold-to-resolution entry (<=0.94, its
+        own separate lane) is deliberately excluded -- there the 0.99 flip
+        already captures most of the edge in seconds, and recycling that
+        capital quickly into the next signal is worth more than the extra
+        cent a multi-hour hold to settlement would add.
+        """
+
+        return bool(
+            position.sealed_settlement_entry
+            or position.average_entry >= self._settings.paper_fast_entry_floor
+        )
+
     def _arm_exit_orders(self, books: dict[str, LocalOrderBook], now: datetime) -> None:
         """Post a paper GTC SELL for 100% of every filled position at 0.99 --
         or higher, if the position itself was filled above 0.99.
@@ -3489,6 +3519,17 @@ class PaperTradingEngine:
 
         for market_id, position in list(self.positions.items()):
             if position.exit_order_submitted_at is not None:
+                continue
+            if self._holds_for_settlement(position):
+                # Bought near 0.99 -- either through the sealed-settlement
+                # taker or any other lane -- so little of the 0.99 flip's
+                # edge is left over the entry price that it is worth more to
+                # hold for the 1.00 settlement instead. Arming a sell at
+                # entry + $0.001 here would give away nearly the entire edge
+                # (2026-09-21, user-reported: a 0.983 entry sold at 0.99 six
+                # seconds later for +$0.001 -- Tel Aviv). The price stop-loss
+                # and reconcile_closed_market still protect and settle it;
+                # only the competing GTC sell is skipped.
                 continue
             target = max(
                 self._settings.paper_exit_final,
@@ -3684,6 +3725,7 @@ class PaperTradingEngine:
             )
             immediate_bid_ready = bool(
                 self._settings.paper_exit_use_immediate_bid
+                and not self._holds_for_settlement(position)
                 and best_bid is not None
                 and best_bid >= target
                 and exit_depth >= updated.shares
@@ -4295,13 +4337,31 @@ class PaperTradingEngine:
             + self.realized_pnl * self._settings.paper_profit_deploy_share,
         )
 
-    def _max_order_notional(self) -> Decimal:
-        """Grow each paper ticket gradually from locked-in profits only."""
+    def _bankroll_scale(self) -> Decimal:
+        """How far current locked-in P&L has grown -- or shrunk -- the base
+        sizing, as a multiplier: 1.0 at breakeven, >1 after realized profit,
+        <1 (down to the floor) after a realized loss.
 
-        return (
-            self._settings.paper_max_order_notional
-            + max(self.realized_pnl, Decimal(0)) * self._settings.paper_profit_order_share
-        )
+        Applied to every per-order, per-lane and per-city notional cap so
+        position sizing genuinely tracks the bank in both directions.
+        Before this, `_max_order_notional` grew only from
+        `max(realized_pnl, 0)` -- a ratchet that floors at the base cap and
+        never gives it back, so a bank that shrank from losses kept sizing
+        as if nothing happened. Mirrors `_deploy_limit`, which already scales
+        the *total* deployable capital the same way; this extends the same
+        idea to how big any *one* ticket is allowed to be. Floored well
+        above zero so a drawdown cannot compound into a bank too small to
+        ever size a trade large enough to recover from it.
+        """
+
+        base = self._settings.paper_max_order_notional
+        grown = base + self.realized_pnl * self._settings.paper_profit_order_share
+        return max(self._settings.paper_bankroll_scale_floor, grown / base)
+
+    def _max_order_notional(self) -> Decimal:
+        """Grow or shrink each paper ticket with locked-in P&L."""
+
+        return self._settings.paper_max_order_notional * self._bankroll_scale()
 
     def sizing_ladder_multiplier(self) -> Decimal:
         return self._settings.paper_sizing_ladder_multiplier ** self.sizing_level
@@ -4329,21 +4389,21 @@ class PaperTradingEngine:
             self.sizing_level = max(0, self.sizing_level - 1)
 
     def _lane_max_order_notional(self, base: Decimal) -> Decimal:
-        """Grow a per-lane order cap at the same rate `_max_order_notional`
+        """Scale a per-lane order cap at the same rate `_max_order_notional`
 
-        grows the general one. Found 2026-09-11: the per-lane caps
-        (sealed_maker, hold_to_resolution, monotonic_single_source, and
-        first_mover_single_source when separately configured) were plain
-        `Decimal` settings, so raising them on 2026-09-10 ("apostar más")
-        was a one-time bump that then sat frozen while realized profit kept
-        growing the *general* cap right past them -- these lanes carry the
-        highest-confidence signals (sealed/monotonic reads) yet were the
-        ones stuck unable to size up with the bankroll. Same formula,
-        same `paper_profit_order_share`, just anchored to the lane's own
-        base instead of the general one.
+        scales the general one -- see `_bankroll_scale`. Found 2026-09-11:
+        the per-lane caps (sealed_maker, hold_to_resolution,
+        monotonic_single_source, and first_mover_single_source when
+        separately configured) were plain `Decimal` settings, so raising
+        them on 2026-09-10 ("apostar más") was a one-time bump that then sat
+        frozen while realized profit kept growing the *general* cap right
+        past them -- these lanes carry the highest-confidence signals
+        (sealed/monotonic reads) yet were the ones stuck unable to size up
+        with the bankroll. Same scale factor, just anchored to the lane's
+        own base instead of the general one.
         """
 
-        return base + max(self.realized_pnl, Decimal(0)) * self._settings.paper_profit_order_share
+        return base * self._bankroll_scale()
 
     def _min_edge_reference(self, signal: PaperSignal) -> Decimal:
         """The minimum net edge THIS signal's own lane required to authorize

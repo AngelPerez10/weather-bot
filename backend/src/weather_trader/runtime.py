@@ -1393,8 +1393,11 @@ class DiscoveryRuntime:
                             or now - self._forecast_refreshed_at
                             >= timedelta(seconds=self._settings.paper_forecast_refresh_seconds)
                         )
-                        if forecast_due or not requestable.issubset(
-                            self._forecast_attempted_station_ids
+                        if self._settings.paper_forecast_ensemble_enabled and (
+                            forecast_due
+                            or not requestable.issubset(
+                                self._forecast_attempted_station_ids
+                            )
                         ):
                             await self._refresh_forecasts(now)
                             await self._persist_forecast_usage_checkpoint()
@@ -4505,7 +4508,10 @@ class DiscoveryRuntime:
             shadow_live_blockers.append("paper_cycle_stale")
         if self._paper_weather_refresh_error:
             shadow_live_blockers.append("weather_provider_unhealthy")
-        if self._paper_forecast_refresh_error:
+        if (
+            self._settings.paper_forecast_ensemble_enabled
+            and self._paper_forecast_refresh_error
+        ):
             shadow_live_blockers.append("forecast_provider_unhealthy")
         if self._paper_resolution_error:
             shadow_live_blockers.append("resolution_provider_unhealthy")

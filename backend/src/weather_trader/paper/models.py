@@ -133,6 +133,15 @@ class PaperOrder(BaseModel):
     # possible score so an older checkpoint reloads with orders that are
     # eligible to be preempted rather than accidentally protected.
     reference_score: Decimal = Decimal("-999")
+    # True for a sealed-settlement-taker fill: bought an ask up to ~0.995 on
+    # an already-sealed outcome specifically to hold for the 1.00 settlement
+    # (see paper_sealed_settlement_*), not to flip back to a market buyer for
+    # a fraction of a cent. Distinct from hold_to_resolution_entry (a cheap,
+    # <=0.94 entry) where flipping at ~0.99 already captures most of the
+    # available edge and recycling the capital quickly is the better trade.
+    # Carried onto the resulting position so `_arm_exit_orders` knows to skip
+    # it. Defaults False so an older checkpoint reloads unaffected.
+    sealed_settlement_entry: bool = False
 
 
 class PaperPosition(BaseModel):
@@ -177,6 +186,13 @@ class PaperPosition(BaseModel):
     # threshold, held continuously. Cleared the moment the bid recovers above
     # it, so one bad tick can never trigger the exit on its own.
     stop_loss_since: datetime | None = None
+    # True for a sealed-settlement-taker fill (bought near 0.99 specifically
+    # to hold for 1.00 settlement, not to flip). `_arm_exit_orders` skips
+    # these so they are not sold back to a market buyer for a fraction of a
+    # cent; the price stop-loss and `reconcile_closed_market` still
+    # protect/settle them. Defaults False so an older checkpoint reloads
+    # unaffected.
+    sealed_settlement_entry: bool = False
 
 
 class PaperClosedTrade(BaseModel):

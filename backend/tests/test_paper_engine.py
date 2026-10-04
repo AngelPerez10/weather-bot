@@ -363,7 +363,12 @@ def test_exit_target_never_sells_below_what_a_position_paid() -> None:
     while every entry was priced below 0.99, but `_sealed_maker_ceiling` can
     now price an entry above it (settlement-based economics, same day). The
     first 0.99 bid then flipped the position out for LESS than its own cost.
-    The armed target must never sit below what the position paid.
+
+    2026-09-21: this is no longer mitigated by bumping the armed target above
+    cost -- an entry this close to par (>= paper_fast_entry_floor) now skips
+    the competing sell entirely (`_holds_for_settlement`) and rides to actual
+    settlement instead, which structurally prevents the loss rather than
+    capping it.
     """
 
     opened_at = datetime(2026, 8, 7, 20, tzinfo=UTC)
@@ -392,8 +397,7 @@ def test_exit_target_never_sells_below_what_a_position_paid() -> None:
     engine._arm_exit_orders({"no": book}, call_time)
 
     armed = engine.positions["market-1"]
-    assert armed.exit_order_price > Decimal("0.99")
-    assert armed.exit_order_price > position.average_entry
+    assert armed.exit_order_submitted_at is None
 
     # The exact scenario that caused the real loss: a bid arrives at the OLD
     # flat target (0.99), which is below what the position paid. It must not
@@ -2617,6 +2621,33 @@ def test_profit_scales_full_deploy_limit_without_reserve() -> None:
     assert engine._max_order_notional() == Decimal(13)
 
 
+def test_realized_loss_shrinks_order_size_down_to_the_floor() -> None:
+    """2026-09-21, user-reported: "que vaya subiendo o bajando lo que apuesta
+    dependiendo del bank". Before this, `_max_order_notional` only ever grew
+    from `max(realized_pnl, 0)` -- a realized loss left it sitting at the
+    unchanged base cap, sizing every subsequent trade as if the bank had not
+    shrunk at all. It must now shrink too, bounded by
+    paper_bankroll_scale_floor so a drawdown cannot compound into a bank too
+    small to ever size a trade large enough to recover from it.
+    """
+
+    settings = Settings(execution_mode="paper", paper_bankroll_scale_floor=Decimal("0.5"))
+    engine = PaperTradingEngine(settings)
+
+    # A large realized loss: profit_order_share (0.10) x -100 would drive the
+    # raw ratio well under the floor, so the floor governs.
+    engine.realized_pnl = Decimal(-100)
+    assert engine._max_order_notional() == settings.paper_max_order_notional * Decimal("0.5")
+    assert engine._lane_max_order_notional(Decimal(45)) == Decimal(45) * Decimal("0.5")
+
+    # A small realized loss stays above the floor and shrinks proportionally
+    # instead of clamping.
+    engine.realized_pnl = Decimal(-6)
+    # base 12 + (-6 * 0.10) = 11.4 -> scale 11.4/12 = 0.95
+    expected = settings.paper_max_order_notional * Decimal("0.95")
+    assert abs(engine._max_order_notional() - expected) < Decimal("0.0001")
+
+
 def test_lane_specific_order_caps_grow_with_profit_same_as_the_general_cap() -> None:
     """2026-09-11: sealed_maker/hold_to_resolution/monotonic_single_source
 
@@ -2624,15 +2655,22 @@ def test_lane_specific_order_caps_grow_with_profit_same_as_the_general_cap() -> 
     to (raised once, 2026-09-10, "apostar más") while realized profit kept
     growing only the *general* cap past them -- the highest-confidence
     lanes were the ones stuck unable to size up with the bankroll.
+
+    2026-09-21: the growth rate itself became a multiplicative scale factor
+    (`_bankroll_scale`, shared with `_max_order_notional`) instead of an
+    additive one, so every lane's cap now shrinks in a realized drawdown too,
+    not just grows from profit.
     """
 
     engine = PaperTradingEngine(Settings(execution_mode="paper"))
     engine.realized_pnl = Decimal(100)
 
-    # Default paper_profit_order_share is 0.10 -- $100 profit grows any
-    # lane's own base by $10, same rate the general cap grows by.
-    assert engine._lane_max_order_notional(Decimal(45)) == Decimal(55)
-    assert engine._lane_max_order_notional(Decimal(0)) == Decimal(10)
+    # Default paper_max_order_notional is 12 and paper_profit_order_share is
+    # 0.10 -- $100 profit grows the general cap to 12 + 10 = 22, an 11/6x
+    # scale factor applied to every lane's own base the same way.
+    expected = Decimal(45) * Decimal(22) / Decimal(12)
+    assert abs(engine._lane_max_order_notional(Decimal(45)) - expected) < Decimal("0.0001")
+    assert engine._lane_max_order_notional(Decimal(0)) == Decimal(0)
 
 
 def test_probabilistic_lane_cap_grows_with_profit_too() -> None:
@@ -4467,6 +4505,97 @@ def test_the_sealed_settlement_taker_can_be_switched_off() -> None:
 
     # Falls back to the resting maker bid below the ask.
     assert _open_entry_order(engine).limit_price == Decimal("0.98")
+
+
+def test_the_sealed_settlement_taker_is_not_flipped_back_at_099() -> None:
+    """The whole point of paying up to ~0.99 for an already-sealed outcome is
+    to hold it for the 1.00 settlement (~+0.0095/share, no exit fee) instead
+    of the usual ~0.99 flip. `_arm_exit_orders` used to post a competing GTC
+    sell for every position regardless of lane, so the first buyer at
+    entry + $0.001 (well under the true 1.00 payout) would take it and this
+    lane's entire economic reason for reaching above paper_max_entry_price
+    was thrown away. 2026-09-20, user-reported: "las apuestas que mete en 99
+    las cierra en 99, las tiene que cerrar en 100"."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+        )
+    )
+
+    engine.cycle([_candidate(now, "0.98", "0.99", ask_size="40")], now)
+
+    assert engine.account(now).open_positions == 1
+    position = engine.positions["market-1"]
+    assert position.sealed_settlement_entry is True
+    assert position.exit_order_submitted_at is None
+
+
+def test_any_near_par_entry_holds_for_settlement_not_just_the_taker_lane() -> None:
+    """2026-09-21, user-reported (Tel Aviv): a plain two_source entry at
+    0.983 -- not the sealed-settlement taker, just an ordinary fast/monotonic
+    fill that happened to land close to par -- sold at 0.99 six seconds
+    later for +$0.001. `_holds_for_settlement` generalizes the taker lane's
+    fix to any position whose own entry price already sits at or above
+    paper_fast_entry_floor, regardless of which lane produced it."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    position = PaperPosition(
+        position_id="p1",
+        market_id="market-1",
+        token_id="no",
+        title="Will the highest temperature in Tel Aviv be 27C or below on September 21?",
+        city="Tel Aviv",
+        target_date=date(2026, 9, 21),
+        outcome="No",
+        opened_at=now,
+        shares=Decimal("0.16"),
+        average_entry=Decimal("0.983"),
+        cost_basis=Decimal("0.15728"),
+        mark_price=Decimal("0.983"),
+        unrealized_pnl=Decimal(0),
+    )
+    engine.positions[position.market_id] = position
+    book = _one_sided_candidate(now, "0.99").book
+
+    engine._arm_exit_orders({"no": book}, now)
+
+    assert engine.positions["market-1"].exit_order_submitted_at is None
+
+
+def test_the_sealed_settlement_taker_stays_open_even_with_a_099_buyer_present() -> None:
+    """`_mark_and_exit` reads `position.exit_order_price` (a bare Pydantic
+    default of 0.99) regardless of whether `_arm_exit_orders` ever ran, so
+    skipping `_arm_exit_orders` alone is not enough -- `immediate_bid_ready`
+    would still fire and liquidate the position the moment a book shows a
+    full-depth 0.99 bid. Confirms that path is closed too."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_rapid_exit_book=True,
+            paper_exit_confirmation_seconds=3,
+        )
+    )
+
+    engine.cycle([_candidate(now, "0.98", "0.99", ask_size="40")], now)
+    position = engine.positions["market-1"]
+    assert position.sealed_settlement_entry is True
+
+    later = now + timedelta(seconds=10)
+    engine.cycle(
+        [_candidate(later, "0.99", "1.00", bid_size="100", ask_size="100")],
+        later,
+    )
+
+    assert engine.account(later).open_positions == 1
+    assert not engine.closed_trades
 
 
 def test_the_sealed_settlement_taker_needs_the_settlement_round_trip_to_pay() -> None:
