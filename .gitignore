@@ -50,7 +50,8 @@ Thumbs.db
 pnpm-dev*.log
 frontend/pnpm-dev*.log
 
-# Local design-tool artifacts (screenshots, mocks, question state, hook cache).impeccable/hook.cache.json
+# Local design-tool artifacts
+.impeccable/
 .impeeccable/
 .claude/
 

@@ -27,3 +27,14 @@ export function polymarketEventHref(
   if (!slug) return null;
   return `https://polymarket.com/event/${encodeURIComponent(slug)}`;
 }
+
+/** Open the event with the specific temperature bucket selected. */
+export function polymarketMarketHref(
+  eventSlug?: string | null,
+  marketSlug?: string | null,
+): string | null {
+  const eventHref = polymarketEventHref(eventSlug, marketSlug);
+  if (!eventHref) return null;
+  const slug = (marketSlug || "").trim();
+  return slug ? `${eventHref}/${encodeURIComponent(slug)}` : eventHref;
+}

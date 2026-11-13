@@ -257,6 +257,12 @@
   .boleto-decisions .decision-copy { min-width: 0; }
   .boleto-decisions .what { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
   .boleto-decisions .why { margin: 3px 0 0; font-size: 13px; color: var(--color-muted); overflow-wrap: anywhere; }
+  .boleto-decisions .decision-market-link { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; max-width: 100%; border-radius: 6px; color: var(--color-t6); font-size: 13px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+  .boleto-decisions .decision-market-link svg { flex-shrink: 0; }
+  .boleto-decisions .decision-market-unavailable { display: block; margin-top: 8px; color: var(--color-muted); font-size: 13px; }
+  @media (hover: hover) {
+    .boleto-decisions .decision-market-link:hover { color: var(--color-t8); }
+  }
   .boleto-decisions .fig { font-family: var(--font-mono); font-size: 13px; font-variant-numeric: tabular-nums; text-align: right; color: var(--color-muted); white-space: nowrap; }
   .boleto-decisions .tally { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 22px 20px; }
   .boleto-decisions .tally span { display: inline-flex; gap: 8px; align-items: center; min-height: 28px; max-width: 100%; padding: 4px 10px; border-radius: 14px; background: var(--color-t1); font-size: 13px; overflow-wrap: anywhere; }

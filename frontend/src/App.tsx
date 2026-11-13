@@ -60,7 +60,7 @@ export default function App() {
               signals={bot.signals}
               timezoneByMarketId={timezoneByMarketId}
             />
-            <BotDecisions signals={bot.signals} />
+            <BotDecisions signals={bot.signals} markets={bot.markets} />
           </div>
           <div id="section-markets" className="boleto-anchor">
             <WeatherMarketsPanel markets={bot.markets} signals={bot.signals} targetDate={bot.targetDate} />

@@ -1,4 +1,7 @@
-import type { PaperSignal } from "@/lib/types";
+import { ExternalLink } from "lucide-react";
+import type { DiscoveredMarket, PaperSignal } from "@/lib/types";
+import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
+import { polymarketMarketHref } from "@/lib/polymarketLinks";
 import { botVerdict, reasonLabel, topReasons } from "@/lib/reasons";
 import { contractDegree, laneOf } from "@/components/WeatherMarketsPanel";
 
@@ -19,11 +22,22 @@ function percent(value: string | number): string {
   return Number.isFinite(number) ? (number * 100).toFixed(1) : "—";
 }
 
-export function BotDecisions({ signals }: { signals: PaperSignal[] }) {
+export function BotDecisions({
+  signals,
+  markets,
+}: {
+  signals: PaperSignal[];
+  markets: DiscoveredMarket[];
+}) {
   const recent = [...signals]
     .sort((a, b) => Date.parse(b.generated_at) - Date.parse(a.generated_at))
     .slice(0, 6);
   const reasons = topReasons(signals, 4);
+  const marketById = new Map(markets.map((market) => [market.market_id, market]));
+  const metaById = useGammaMarketMeta(
+    recent.filter((signal) => !marketById.get(signal.market_id)?.slug)
+      .map((signal) => signal.market_id),
+  );
 
   return (
     <section className="boleto-decisions" aria-labelledby="bot-decisions-title">
@@ -41,6 +55,12 @@ export function BotDecisions({ signals }: { signals: PaperSignal[] }) {
               const lane = laneOf(signal.title);
               const kind = lane === "max" ? "máxima" : lane === "min" ? "mínima" : "temperatura";
               const title = `${signal.city} · ${kind} ${contractDegree(signal.title)} · ${signal.outcome === "Yes" ? "SÍ" : "NO"}`;
+              const market = marketById.get(signal.market_id);
+              const meta = metaById[signal.market_id];
+              const href = polymarketMarketHref(
+                market?.event_slug || meta?.eventSlug,
+                market?.slug || meta?.slug,
+              );
               // An accepted signal carries no reasons; show the reading that
               // backed it instead of an empty line.
               const why =
@@ -59,6 +79,20 @@ export function BotDecisions({ signals }: { signals: PaperSignal[] }) {
                   <div className="decision-copy">
                     <div className="what" title={title}>{title}</div>
                     <p className="why">{why}</p>
+                    {href ? (
+                      <a
+                        className="decision-market-link"
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={`Abrir en Polymarket: ${title}, ${signal.target_date} (nueva pestaña)`}
+                      >
+                        Abrir en Polymarket
+                        <ExternalLink size={14} strokeWidth={2} aria-hidden="true" />
+                      </a>
+                    ) : (
+                      <span className="decision-market-unavailable">Enlace no disponible</span>
+                    )}
                   </div>
                   <div className="fig">
                     <div>p {percent(signal.model_probability)}%</div>

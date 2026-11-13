@@ -3,7 +3,7 @@ import type { DiscoveredMarket, PaperSignal } from "@/lib/types";
 import { ExternalLink, Search } from "lucide-react";
 import { signalForMarket } from "@/lib/reasons";
 import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
-import { polymarketEventHref } from "@/lib/polymarketLinks";
+import { polymarketMarketHref } from "@/lib/polymarketLinks";
 
 type Lane = "all" |"max" |"min";
 
@@ -204,7 +204,7 @@ export function WeatherMarketsPanel({
               const kind = laneOf(market.question) === "min" ? "Mínima" : "Máxima";
               const city = spec?.city || "Ciudad desconocida";
               const meta = metaByMarket[market.market_id];
-              const href = polymarketEventHref(
+              const href = polymarketMarketHref(
                 market.event_slug || meta?.eventSlug,
                 market.slug || meta?.slug,
               );
@@ -238,7 +238,7 @@ export function WeatherMarketsPanel({
                                 href={href}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                aria-label={`Abrir mercado de Polymarket: ${city} (nueva pestaña)`}
+                                aria-label={`Abrir mercado de Polymarket: ${market.question} (nueva pestaña)`}
                                 title={market.question}
                                 className="group inline-flex min-h-7 max-w-full cursor-pointer items-center gap-1 truncate text-sm font-semibold leading-tight text-ink underline decoration-current/25 underline-offset-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-t6 focus-visible:ring-offset-2 focus-visible:ring-offset-t0 sm:text-[0.95rem]"
                               >
