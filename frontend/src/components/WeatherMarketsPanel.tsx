@@ -37,9 +37,11 @@ function sourceHost(url: string | null | undefined): string {
  * Range markets ("between 90-91") keep the lower bound as the anchor.
  */
 export function contractDegree(question: string): string {
-  const match = question.match(/(-?\d+)\s*°\s*([CF])/i);
-  if (!match) return"—";
-  return `${match[1]}°`;
+  // A hyphen is a minus sign only when no digit precedes it: in "68-69°F" it
+  // joins a band, and reading it as "-69" showed impossible negative degrees.
+  const match = question.match(/(?<!\d)(-?\d+)\s*(?:[-–]\s*(-?\d+)\s*)?°\s*[CF]/i);
+  if (!match) return "—";
+  return match[2] ? `${match[1]}–${match[2]}°` : `${match[1]}°`;
 }
 
 /** Whether the contract is about the daily high or the daily low. */

@@ -161,11 +161,11 @@
 
 @layer components {
 
-  .desk-panel-h { height: min(26rem, 58dvh); }
-  @media (width >= 640px) { .desk-panel-h { height: min(34rem, 64dvh); } }
-  @media (width >= 1024px) { .desk-panel-h { height: min(42rem, 70dvh); } }
-  @media (width >= 1536px) { .desk-panel-h { height: min(48rem, 74dvh); } }
-  @media (width >= 1920px) { .desk-panel-h { height: min(52rem, 76dvh); } }
+  .desk-panel-h { max-height: min(26rem, 58dvh); }
+  @media (width >= 640px) { .desk-panel-h { max-height: min(34rem, 64dvh); } }
+  @media (width >= 1024px) { .desk-panel-h { max-height: min(42rem, 70dvh); } }
+  @media (width >= 1536px) { .desk-panel-h { max-height: min(48rem, 74dvh); } }
+  @media (width >= 1920px) { .desk-panel-h { max-height: min(52rem, 76dvh); } }
   .boleto-shell { position: relative; z-index: 1; width: 100%; max-width: 1440px; margin: -120px auto 0; padding: 0 32px 28px; display: flex; flex-direction: column; gap: 24px; }
   .boleto-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 24px; align-items: start; }
   .boleto-stack { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
