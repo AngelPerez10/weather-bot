@@ -215,7 +215,9 @@
   .range-button[aria-selected="true"] { background: var(--color-t1); color: var(--color-t8); }
   .boleto-chart svg { display: block; width: 100%; }
   .boleto-chart { display: flex; flex-direction: column; min-height: 20rem; }
-  .boleto-chart-empty { align-self: start; min-height: auto; height: auto; }
+  /* Empty: the panel keeps the row height beside the calendar; the message
+     sits centred in it instead of the panel shrinking to its content. */
+  .boleto-chart-empty .chart-empty-message { margin: auto; text-align: center; }
   .boleto-chart .chart-title { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .boleto-chart .chart-title svg { width: 14px; height: 14px; flex-shrink: 0; }
   .chart-empty-message { display: flex; align-items: center; justify-content: center; height: 12rem; margin: 0; padding: 16px; text-align: center; }
