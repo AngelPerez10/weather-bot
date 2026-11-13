@@ -67,35 +67,35 @@ function smoothPath(points: { x: number; y: number }[]): {
 
 function rangeCaption(range: PnlRange): string {
   switch (range) {
-    case "1D":
-      return "Hoy";
-    case "1S":
-      return "Última semana";
-    case "1M":
-      return "Último mes";
-    case "1A":
-      return "Último año";
-    case "YTD":
-      return "Año en curso";
-    case "TODO":
-      return "Todo el historial";
+    case"1D":
+      return"Hoy";
+    case"1S":
+      return"Última semana";
+    case"1M":
+      return"Último mes";
+    case"1A":
+      return"Último año";
+    case"YTD":
+      return"Año en curso";
+    case"TODO":
+      return"Todo el historial";
   }
 }
 
 function formatStamp(when: Date): string {
   const months = [
-    "ene",
-    "feb",
-    "mar",
-    "abr",
-    "may",
-    "jun",
-    "jul",
-    "ago",
-    "sep",
-    "oct",
-    "nov",
-    "dic",
+"ene",
+"feb",
+"mar",
+"abr",
+"may",
+"jun",
+"jul",
+"ago",
+"sep",
+"oct",
+"nov",
+"dic",
   ];
   const timePart = when
     .toLocaleTimeString("es-MX", {
@@ -221,53 +221,52 @@ export function PnlChart({
 
   return (
     <section
-      className="station-panel motion-safe:animate-rise flex h-full min-h-[20rem] flex-col overflow-hidden sm:min-h-[22rem] lg:min-h-0"
-      style={{ animationDelay: "280ms" }}
+      className="boleto-panel boleto-chart flex h-full min-h-[20rem] flex-col overflow-hidden sm:min-h-[22rem] lg:min-h-0"
       aria-label="Beneficio y pérdida"
     >
       {/* Polymarket-style header */}
-      <div className="flex min-w-0 items-start justify-between gap-3 px-4 pt-4 sm:px-5 sm:pt-5">
+      <div className="chart-heading">
         <div className="min-w-0">
-          <p className="m-0 flex items-center gap-1.5 text-base font-medium text-muted dark:text-muted-inv">
+          <h2 className="section-title m-0 flex items-center gap-1.5">
             <TrendIcon
               size={14}
               strokeWidth={2.25}
               className={
                 up
-                  ? "text-edge dark:text-edge-dark"
+                  ? "text-t6"
                   : down
-                    ? "text-warm dark:text-warm-dark"
-                    : "text-muted dark:text-muted-inv"
+                    ? "text-serial"
+                    : "text-muted"
               }
               aria-hidden
             />
             Beneficio / pérdida
-          </p>
+          </h2>
           <p
-            className={`font-tape m-0 mt-1.5 text-xl leading-none sm:text-2xl ${
+            className={`font-mono m-0 mt-1.5 text-xl leading-none sm:text-2xl ${
               up
-                ? "text-edge dark:text-edge-dark"
+                ? "text-t6"
                 : down
-                  ? "text-warm dark:text-warm-dark"
-                  : "text-ink dark:text-ink-inv"
+                  ? "text-serial"
+                  : "text-ink"
             }`}
           >
             {formatUsdSigned(displayValue)}
           </p>
-          <p className="m-0 mt-2 text-base tabular-nums text-muted dark:text-muted-inv">
+          <p className="m-0 mt-2 text-base tabular-nums text-muted">
             {stamp}
             {stepHint}
           </p>
-          <p className="m-0 mt-3 flex gap-4 text-base tabular-nums text-muted dark:text-muted-inv">
+          <p className="m-0 mt-3 flex gap-4 text-base tabular-nums text-muted">
             <span>
               Ganadas{" "}
-              <strong className="font-semibold text-edge dark:text-edge-dark">
+              <strong className="font-semibold text-t6">
                 {wins}
               </strong>
             </span>
             <span>
               Perdidas{" "}
-              <strong className="font-semibold text-warm dark:text-warm-dark">
+              <strong className="font-semibold text-serial">
                 {losses}
               </strong>
             </span>
@@ -275,7 +274,7 @@ export function PnlChart({
         </div>
 
         <div
-          className="flex shrink-0 flex-wrap justify-end gap-0.5"
+          className="ranges"
           role="tablist"
           aria-label="Rango"
         >
@@ -287,14 +286,11 @@ export function PnlChart({
                 type="button"
                 role="tab"
                 aria-selected={on}
+                aria-pressed={on}
                 onClick={() => setRange(r.id)}
-                className={`min-h-8 rounded-sm px-2.5 text-sm font-semibold uppercase tracking-wide transition ${
-                  on
-                    ? "bg-cold/15 text-cold dark:bg-[#1a3a6e] dark:text-[#5b9fff]"
-                    : "text-muted hover:text-ink dark:text-muted-inv dark:hover:text-ink-inv"
-                }`}
+                className="range-button"
               >
-                {r.label}
+                {r.id === "1S" ? "7 d" : r.id === "1M" ? "30 d" : r.id === "TODO" ? "Todo" : r.label}
               </button>
             );
           })}
@@ -318,30 +314,21 @@ export function PnlChart({
             onPointerLeave={() => setHoverIdx(null)}
           >
             <defs>
-              <linearGradient id={`stroke-${gid}`} x1="0" y1="0" x2="1" y2="0">
-                <stop offset="0%" stopColor="#7c3aed" />
-                <stop offset="45%" stopColor="#3b82f6" />
-                <stop offset="100%" stopColor="#38bdf8" />
-              </linearGradient>
               <linearGradient id={`fill-${gid}`} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#3b82f6" stopOpacity="0.35" />
-                <stop offset="55%" stopColor="#3b82f6" stopOpacity="0.08" />
-                <stop offset="100%" stopColor="#3b82f6" stopOpacity="0" />
+                <stop offset="0%" stopColor={chart.positive ? "var(--color-t6)" : "var(--color-serial)"} stopOpacity="0.35" />
+                <stop offset="55%" stopColor={chart.positive ? "var(--color-t6)" : "var(--color-serial)"} stopOpacity="0.08" />
+                <stop offset="100%" stopColor={chart.positive ? "var(--color-t6)" : "var(--color-serial)"} stopOpacity="0" />
               </linearGradient>
             </defs>
 
             <path d={chart.paths.area} fill={`url(#fill-${gid})`} />
-            {/* The bank curve draws itself once on mount; the dash length is a
-                generous over-estimate so any real path finishes the sweep. */}
             <path
               d={chart.paths.line}
               fill="none"
-              stroke={`url(#stroke-${gid})`}
+              stroke={chart.positive ? "var(--color-t6)" : "var(--color-serial)"}
               strokeWidth="2.75"
               strokeLinecap="round"
               strokeLinejoin="round"
-              className="motion-safe:animate-draw"
-              style={{ strokeDasharray: 2600, ["--spark-len" as string]: 2600 }}
             />
 
             {active ? (
@@ -358,8 +345,8 @@ export function PnlChart({
                   cx={active.x}
                   cy={active.y}
                   r="5.5"
-                  className="fill-frost dark:fill-[#0b1220]"
-                  stroke="#38bdf8"
+                  className="fill-t0"
+                  stroke={chart.positive ? "var(--color-t6)" : "var(--color-serial)"}
                   strokeWidth="2.5"
                 />
               </>

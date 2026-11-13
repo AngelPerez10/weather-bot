@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
-import { ChevronLeft, ChevronRight, ExternalLink, ListChecks } from "lucide-react";
-import { IconBadge } from "@/components/IconBadge";
+import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
 import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
 import { polymarketEventHref } from "@/lib/polymarketLinks";
 import { closedTradeEventLabel } from "@/lib/tradeLabels";
@@ -31,11 +30,11 @@ function TradeMarketLink({
           width={24}
           height={24}
           loading="lazy"
-          className="h-6 w-6 shrink-0 border border-ink/10 object-cover dark:border-white/10"
+          className="h-6 w-6 shrink-0 border border-t2 object-cover"
         />
       ) : (
         <span
-          className="h-6 w-6 shrink-0 border border-ink/10 bg-ink/5 dark:border-white/10 dark:bg-white/5"
+          className="h-6 w-6 shrink-0 border border-t2 bg-ink/5"
           aria-hidden
         />
       )}
@@ -46,7 +45,7 @@ function TradeMarketLink({
           rel="noopener noreferrer"
           title={trade.title}
           aria-label={`Abrir mercado: ${label} (nueva pestaña)`}
-          className="inline-flex min-w-0 items-center gap-1 underline decoration-current/25 underline-offset-2 hover:decoration-current focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark"
+          className="inline-flex min-w-0 items-center gap-1 underline decoration-current/25 underline-offset-2  focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-t6 focus-visible:ring-offset-2 focus-visible:ring-offset-t0"
         >
           <span className="truncate">{label}</span>
           <ExternalLink size={11} strokeWidth={2} className="icon-muted shrink-0" aria-hidden />
@@ -88,37 +87,20 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
   const canPrev = safePage > 0;
   const canNext = safePage < totalPages - 1 && total > 0;
 
-  const navBtn =
-    "inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center border border-ink/12 bg-transparent text-ink transition-colors duration-150 hover:bg-cold/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent dark:border-white/12 dark:text-ink-inv dark:hover:bg-cold-dark/10 dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark dark:disabled:hover:bg-transparent";
+  const navBtn = "boleto-button";
 
   return (
-    <section
-      className="station-panel w-full min-w-0 overflow-hidden motion-safe:animate-rise"
-      style={{ animationDelay: "280ms" }}
-      aria-label="Apuestas cerradas ganadas y perdidas"
-    >
-      <div className="border-b border-ink/8 px-4 py-3 sm:px-5 dark:border-white/8">
-        <div className="flex min-w-0 items-start gap-3">
-          <IconBadge icon={ListChecks} className="mt-0.5" />
-          <div className="min-w-0">
-            <p className="label-mono m-0 mb-1">Historial</p>
-            <h2 className="section-title">Redeems cerrados</h2>
-            <p className="plain m-0 mt-1.5">
-              Apuestas meteorológicas liquidadas o cerradas, de 10 en 10.
-            </p>
-          </div>
-        </div>
-      </div>
-
+    <section className="boleto-panel boleto-history" aria-label="Apuestas cerradas ganadas y perdidas">
+      <header className="boleto-panel-heading">
+        <h2 className="section-title">Talones cobrados</h2>
+        <p className="plain m-0 mt-1.5">Apuestas meteorológicas liquidadas o cerradas, de 10 en 10.</p>
+      </header>
       {total === 0 ? (
-        <p className="plain m-0 px-4 py-10 text-center text-sm sm:px-5">
-          Todavía no hay apuestas cerradas.
-        </p>
+        <p className="plain m-0 px-4 py-10 text-center text-sm sm:px-5">Todavía no hay apuestas cerradas.</p>
       ) : (
         <>
-          {/* Mobile / narrow: stacked cards — no forced horizontal scroll. */}
-          <ul className="m-0 list-none divide-y divide-ink/8 p-0 md:hidden dark:divide-white/8">
-            {pageTrades.map((trade, i) => {
+          <ul className="m-0 list-none divide-y divide-t2 p-0 md:hidden">
+            {pageTrades.map((trade) => {
               const pnl = Number(trade.pnl);
               const win = pnl >= 0;
               const shares = Number(trade.shares);
@@ -127,77 +109,38 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
               const meta = metaByMarket[trade.market_id];
               const href = polymarketEventHref(meta?.eventSlug, meta?.slug);
               return (
-                <li
-                  key={trade.trade_id}
-                  style={{
-                    animationDelay: `${320 + i * 45}ms`,
-                    boxShadow: `inset 3px 0 0 0 ${win ? "var(--color-edge)" : "var(--color-warm)"}`,
-                  }}
-                  className="station-row motion-safe:animate-rise px-4 py-3.5 sm:px-5"
-                >
+                <li key={trade.trade_id} className="boleto-row px-4 py-3.5 sm:px-5">
                   <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                    <span
-                      className={`font-semibold ${
-                        win ? "text-edge dark:text-edge-dark" : "text-warm dark:text-warm-dark"
-                      }`}
-                    >
-                      {win ? "Ganada" : "Perdida"}
+                    <span className={`font-semibold ${win ? "text-t6" : "text-serial"}`}>
+                      {win ? <><span className="torn" aria-hidden /> Ganada</> : "Perdida"}
                     </span>
-                    <span
-                      className={`font-tape tabular-nums ${
-                        win ? "text-edge dark:text-edge-dark" : "text-warm dark:text-warm-dark"
-                      }`}
-                    >
+                    <span className={`font-mono tabular-nums ${win ? "text-t6" : "text-serial"}`}>
                       {win ? "+" : ""}${pnl.toFixed(2)}
                     </span>
                   </div>
-                  <div className="mt-2 min-w-0">
-                    <TradeMarketLink trade={trade} href={href} image={meta?.image} />
-                  </div>
-                  <dl className="meta m-0 mt-2.5 grid grid-cols-2 gap-x-3 gap-y-1 tabular-nums">
-                    <div>
-                      <dt className="sr-only">Lado</dt>
-                      <dd className="m-0">Lado {trade.outcome}</dd>
-                    </div>
-                    <div>
-                      <dt className="sr-only">Apostado</dt>
-                      <dd className="m-0">${invested.toFixed(2)}</dd>
-                    </div>
-                    <div>
-                      <dt className="sr-only">Entrada</dt>
-                      <dd className="m-0">Entrada {formatCents(entry)}</dd>
-                    </div>
+                  <div className="mt-2 min-w-0"><TradeMarketLink trade={trade} href={href} image={meta?.image} /></div>
+                  <dl className="meta m-0 mt-2.5 grid grid-cols-2 gap-x-3 gap-y-1 font-mono tabular-nums">
+                    <div><dt className="sr-only">Lado</dt><dd className="m-0">Lado {trade.outcome}</dd></div>
+                    <div><dt className="sr-only">Apostado</dt><dd className="m-0">${invested.toFixed(2)}</dd></div>
+                    <div><dt className="sr-only">Entrada</dt><dd className="m-0">Entrada {formatCents(entry)}</dd></div>
                     <div>
                       <dt className="sr-only">Cierre</dt>
-                      <dd className="m-0">
-                        {new Date(trade.closed_at).toLocaleString("es-MX", {
-                          dateStyle: "short",
-                          timeStyle: "short",
-                        })}
-                      </dd>
+                      <dd className="m-0">{new Date(trade.closed_at).toLocaleString("es-MX", { dateStyle: "short", timeStyle: "short" })}</dd>
                     </div>
                   </dl>
                 </li>
               );
             })}
           </ul>
-
-          {/* Desktop / tablet landscape: full table. */}
           <div className="hidden overflow-x-auto md:block">
             <table className="w-full min-w-[48rem] border-collapse text-left text-sm">
-              <thead className="bg-frost/60 dark:bg-frost-dark/60">
-                <tr className="border-b border-ink/8 dark:border-white/8">
-                  {["Resultado", "Mercado", "Lado", "Apostado", "Entrada", "PnL", "Cierre"].map(
-                    (heading) => (
-                      <th key={heading} className="label-mono px-4 py-2.5 font-medium sm:px-5">
-                        {heading}
-                      </th>
-                    ),
-                  )}
-                </tr>
+              <thead>
+                <tr>{["Resultado", "Mercado", "Lado", "Apostado", "Entrada", "PnL", "Cierre"].map((heading) => (
+                  <th key={heading} scope="col">{heading}</th>
+                ))}</tr>
               </thead>
               <tbody>
-                {pageTrades.map((trade, i) => {
+                {pageTrades.map((trade) => {
                   const pnl = Number(trade.pnl);
                   const win = pnl >= 0;
                   const shares = Number(trade.shares);
@@ -206,39 +149,16 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
                   const meta = metaByMarket[trade.market_id];
                   const href = polymarketEventHref(meta?.eventSlug, meta?.slug);
                   return (
-                    <tr
-                      key={trade.trade_id}
-                      style={{
-                        animationDelay: `${320 + i * 45}ms`,
-                        boxShadow: `inset 3px 0 0 0 ${win ? "var(--color-edge)" : "var(--color-warm)"}`,
-                      }}
-                      className="station-row motion-safe:animate-rise border-b border-ink/6 dark:border-white/6"
-                    >
-                      <td
-                        className={`px-4 py-3 font-semibold sm:px-5 ${
-                          win ? "text-edge dark:text-edge-dark" : "text-warm dark:text-warm-dark"
-                        }`}
-                      >
-                        {win ? "Ganada" : "Perdida"}
+                    <tr key={trade.trade_id} className="boleto-row">
+                      <td className={`font-semibold ${win ? "text-t6" : "text-serial"}`}>
+                        {win ? <><span className="torn" aria-hidden /> Ganada</> : "Perdida"}
                       </td>
-                      <td className="max-w-md px-4 py-3 font-medium sm:px-5">
-                        <TradeMarketLink trade={trade} href={href} image={meta?.image} />
-                      </td>
-                      <td className="px-4 py-3">{trade.outcome}</td>
-                      <td className="px-4 py-3 tabular-nums" title={`${shares.toFixed(2)} acciones`}>
-                        ${invested.toFixed(2)}
-                      </td>
-                      <td className="px-4 py-3 tabular-nums">{formatCents(entry)}</td>
-                      <td
-                        className={`px-4 py-3 font-semibold tabular-nums ${
-                          win ? "text-edge dark:text-edge-dark" : "text-warm dark:text-warm-dark"
-                        }`}
-                      >
-                        {win ? "+" : ""}${pnl.toFixed(2)}
-                      </td>
-                      <td className="px-4 py-3 tabular-nums">
-                        {new Date(trade.closed_at).toLocaleString("es-MX")}
-                      </td>
+                      <td className="max-w-md font-medium"><TradeMarketLink trade={trade} href={href} image={meta?.image} /></td>
+                      <td>{trade.outcome}</td>
+                      <td className="font-mono" title={`${shares.toFixed(2)} acciones`}>${invested.toFixed(2)}</td>
+                      <td className="font-mono">{formatCents(entry)}</td>
+                      <td className={`font-mono font-semibold ${win ? "text-t6" : "text-serial"}`}>{win ? "+" : ""}${pnl.toFixed(2)}</td>
+                      <td className="font-mono">{new Date(trade.closed_at).toLocaleString("es-MX")}</td>
                     </tr>
                   );
                 })}
@@ -247,42 +167,18 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
           </div>
         </>
       )}
-
       {total > 0 ? (
-        <nav
-          className="flex flex-wrap items-center justify-between gap-3 border-t border-ink/8 px-4 py-3 sm:px-5 dark:border-white/8"
-          aria-label="Paginación del historial de redeems"
-        >
-          <p
-            className="meta m-0 tabular-nums"
-            role="status"
-            aria-atomic="true"
-            aria-live="polite"
-          >
+        <nav className="pager" aria-label="Paginación del historial de redeems">
+          <p className="m-0 font-mono tabular-nums" role="status" aria-atomic="true" aria-live="polite">
             {rangeStart}–{rangeEnd} de {total.toLocaleString("es-MX")}
-            <span className="mx-1.5" aria-hidden>
-              ·
-            </span>
+            <span className="mx-1.5" aria-hidden>·</span>
             Página {safePage + 1} de {totalPages}
           </p>
-
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              className={navBtn}
-              disabled={!canPrev}
-              aria-label="Página anterior"
-              onClick={() => setPage((p) => Math.max(0, p - 1))}
-            >
+            <button type="button" className={navBtn} disabled={!canPrev} aria-label="Página anterior" onClick={() => setPage((p) => Math.max(0, p - 1))}>
               <ChevronLeft size={18} strokeWidth={2} aria-hidden />
             </button>
-            <button
-              type="button"
-              className={navBtn}
-              disabled={!canNext}
-              aria-label="Página siguiente"
-              onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
-            >
+            <button type="button" className={navBtn} disabled={!canNext} aria-label="Página siguiente" onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}>
               <ChevronRight size={18} strokeWidth={2} aria-hidden />
             </button>
           </div>
