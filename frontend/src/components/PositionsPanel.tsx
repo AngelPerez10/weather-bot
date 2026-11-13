@@ -94,19 +94,23 @@ export function PositionsPanel({
     >
       <div className="boleto-positions-heading">
         <h2 className="font-display m-0 text-[24px] font-bold uppercase">Apuestas abiertas</h2>
-        <p className="m-0 text-[13px] text-muted">Apuestas de prueba abiertas ahora mismo.</p>
+        <p className="boleto-heading-meta">{ordered.length} abiertas · {formatUsd(deployed)} en juego</p>
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto">
-        <div className="boleto-positions-count">
-          <span>Posiciones paper · Abiertas ahora</span>
-          <span>{ordered.length} · {formatUsd(deployed)} en juego</span>
-        </div>
-
         {ordered.length === 0 ? (
-          <p className="m-0 px-4 py-8 text-center plain text-sm sm:px-5">
-            Ninguna posición abierta. El motor espera evidencia meteorológica y edge suficiente.
-          </p>
+          <div className="boleto-slips">
+            <article className="slip slip-empty">
+              <div className="body">
+                <p className="plain m-0">Ninguna posición abierta. El motor espera evidencia meteorológica y edge suficiente.</p>
+              </div>
+              <aside className="stub">
+                <span className="k">Por qué entró</span>
+                <span className="v">—</span>
+                <span className="folio-n">Nº ——————</span>
+              </aside>
+            </article>
+          </div>
         ) : (
           <ul className="boleto-slips">
             {ordered.map((position, i) => {

@@ -55,7 +55,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
           <div className="min-w-0">
             <h2 className="section-title">Calendario · Rendimiento</h2>
             <p className="plain m-0 mt-1.5 truncate text-sm">
-              {hoverIso && hoverPnl !== undefined ? `${hoverIso} · ${formatUsdSigned(hoverPnl)}` : "PnL cerrado por día"}
+              {hoverIso && hoverPnl !== undefined ? `${hoverIso} · ${formatUsdSigned(hoverPnl)}` : "P&L cerrado por día"}
             </p>
           </div>
           <p className={`m-0 shrink-0 font-mono text-lg ${monthPnl > 0 ? "text-t6" : monthPnl < 0 ? "text-serial" : "text-muted"}`}>
@@ -94,7 +94,7 @@ export function PerformanceCalendar({ history }: { history: DailyPnlHistory }) {
             );
           })}
         </div>
-        <p className="m-0 mt-3 text-center text-sm uppercase tracking-[0.12em] text-muted">Verde gana · naranja pierde</p>
+        <p className="m-0 mt-3 text-center text-sm uppercase tracking-[0.12em] text-muted">Verde gana · rojo pierde</p>
       </div>
     </section>
   );

@@ -48,7 +48,7 @@ export default function App() {
             role="alert"
           >
             <strong className="font-semibold">No hay conexión con Weather Trader.</strong>{" "}
-            {bot.error} Abre el túnel local al puerto 8080 y recarga.
+            {bot.error} Arranca el bot en esta PC (backend\scripts\run-local.ps1) y recarga.
           </div>
         )}
 

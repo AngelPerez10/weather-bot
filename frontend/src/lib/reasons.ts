@@ -27,6 +27,7 @@ const labels = new Map<string, string>([
   ["station_quarantined_pending_calibration", "Estación en cuarentena"],
   ["market_stream_disconnected", "Flujo de mercado desconectado"],
   ["fast_exit_liquidity_insufficient", "Liquidez de salida insuficiente"],
+  ["exit_liquidity_insufficient", "Liquidez de salida insuficiente"],
 ]);
 
 export function reasonLabel(code: string): string {

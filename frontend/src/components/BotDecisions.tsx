@@ -29,6 +29,7 @@ export function BotDecisions({ signals }: { signals: PaperSignal[] }) {
     <section className="boleto-decisions" aria-labelledby="bot-decisions-title">
       <div className="boleto-decisions-heading">
         <h2 id="bot-decisions-title">Lo que decide el bot</h2>
+        <p className="boleto-heading-meta">Últimas señales · cada 60 s</p>
       </div>
       {recent.length === 0 ? (
         <p className="boleto-decisions-empty">Aún no hay señales evaluadas.</p>

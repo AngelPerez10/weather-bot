@@ -187,7 +187,7 @@
   .boleto-markets .search input { width: 100%; min-width: 0; color: var(--color-t8); caret-color: var(--color-t6); }
   .market-scroll { max-height: 640px; overflow: auto; scrollbar-color: var(--color-t4) var(--color-t1); scrollbar-width: thin; }
   .boleto-markets .mk li { padding: 12px 22px; }
-  .market-grid { display: grid; grid-template-columns: 54px minmax(0, 1fr) 96px; align-items: center; gap: 14px; }
+  .market-grid { display: grid; grid-template-columns: 76px minmax(0, 1fr) 96px; align-items: center; gap: 14px; }
   .market-price { text-align: right; }
   .market-price .label-mono { font-family: var(--font-mono); font-size: 12px; letter-spacing: 0; }
   .market-price .label-mono span { display: block; margin-left: 0; }
@@ -214,7 +214,11 @@
   .range-button { padding: 0 10px; font-size: 13px; }
   .range-button[aria-selected="true"] { background: var(--color-t1); color: var(--color-t8); }
   .boleto-chart svg { display: block; width: 100%; }
-  .boleto-chart p:not(.plain) { font-family: var(--font-mono); }
+  .boleto-chart { display: flex; flex-direction: column; min-height: 20rem; }
+  .boleto-chart-empty { align-self: start; min-height: auto; height: auto; }
+  .boleto-chart .chart-title { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .boleto-chart .chart-title svg { width: 14px; height: 14px; flex-shrink: 0; }
+  .chart-empty-message { display: flex; align-items: center; justify-content: center; height: 12rem; margin: 0; padding: 16px; text-align: center; }
 
   .market-filter:not(:disabled):active, .range-button:not(:disabled):active, .calendar-day:not(:disabled):active { scale: .96; }
   @media (hover: hover) {
@@ -229,14 +233,15 @@
   @media (width < 720px) {
     .boleto-shell { padding-inline: 16px; }
     .boleto-panel-heading, .boleto-markets .filters, .boleto-markets .mk li, .pager, .chart-heading { padding-inline: 16px; }
-    .market-grid { grid-template-columns: 44px minmax(0, 1fr) 72px; gap: 10px; }
+    .market-grid { grid-template-columns: 60px minmax(0, 1fr) 72px; gap: 10px; }
     .cal { padding: 14px 16px 18px; }
     .calendar-cells { gap: 4px; }
     .calendar-day { padding: 4px; }
   }
 
   .boleto-decisions { min-width: 0; border-radius: 12px; background: var(--color-panel); color: var(--color-t8); }
-  .boleto-decisions-heading { padding: 18px 22px 12px; border-bottom: 1px solid var(--color-rule); }
+  .boleto-decisions-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; padding: 18px 22px 12px; border-bottom: 1px solid var(--color-rule); }
+  .boleto-heading-meta { margin: 0 0 0 auto; color: var(--color-muted); font-size: 13px; text-align: right; white-space: nowrap; }
   .boleto-decisions-heading h2 { margin: 0; font-family: var(--font-display); font-size: 24px; font-weight: 700; text-transform: uppercase; }
   .boleto-decisions-empty { margin: 0; padding: 22px; color: var(--color-muted); }
   .boleto-decisions .reason { padding: 6px 22px 18px; }
@@ -269,6 +274,7 @@
         .boleto-top-in { display: flex; align-items: center; gap: 24px; height: 60px; max-width: 1440px; margin: 0 auto; padding: 0 32px; }
         .boleto-tabs { display: flex; gap: 4px; }
         .boleto-nav-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 12px; border-radius: 6px; font-family: var(--font-display); font-size: 17px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; text-decoration: none; color: var(--color-t6); transition: background-color 150ms ease-out, color 150ms ease-out; }
+        .boleto-nav-link[aria-current="page"] { background: var(--color-t1); color: var(--color-t8); }
         .boleto-button { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 8px; min-height: 44px; min-width: 44px; padding: 0 14px; border: 1px solid var(--color-t3); border-radius: 8px; background: var(--color-t0); color: var(--color-t8); font-size: 14px; font-weight: 600; cursor: pointer; transition: scale 150ms ease-out, background-color 150ms ease-out, color 150ms ease-out; }
         .boleto-button:not(:disabled):active { scale: .96; }
         .boleto-button:disabled { cursor: not-allowed; opacity: .6; }
@@ -315,14 +321,14 @@
   @media (width < 720px) { .boleto-phase-hint { padding-inline: 16px; } }
 
   .boleto-positions { border-radius: 12px; background: var(--color-panel); color: var(--color-t8); }
-  .boleto-positions-heading { flex-shrink: 0; padding: 18px 22px 12px; border-bottom: 1px solid var(--color-rule); }
-  .boleto-positions-count { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 10px 22px; background: var(--color-panel); color: var(--color-muted); font-size: 13px; }
+  .boleto-positions-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; flex-shrink: 0; padding: 18px 22px 12px; border-bottom: 1px solid var(--color-rule); }
   .boleto-slips { display: grid; gap: 14px; margin: 0; padding: 8px 22px 22px; list-style: none; }
   .boleto-slips > li { min-width: 0; }
-  .boleto-positions .slip { display: grid; grid-template-columns: minmax(0, 1fr) 210px; min-width: 0; border-radius: 10px; background: var(--color-t1); overflow: hidden; transition: box-shadow 150ms ease-out; }
-  .boleto-positions .slip .body { padding: 14px 16px; min-width: 0; }
-  .boleto-positions .stub { position: relative; min-width: 0; padding: 14px 16px 14px 20px; background: var(--color-t2); display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
-  .boleto-positions .stub::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 1px; background: radial-gradient(circle, var(--color-t4) 1px, transparent 1.5px) 0 0 / 1px 7px repeat-y; }
+  .slip { display: grid; grid-template-columns: minmax(0, 1fr) 210px; min-width: 0; border-radius: 10px; background: var(--color-t1); overflow: hidden; transition: box-shadow 150ms ease-out; }
+  .slip .body { padding: 14px 16px; min-width: 0; }
+  .slip-empty .body { display: flex; align-items: center; min-height: 8rem; }
+  .slip .stub { position: relative; min-width: 0; padding: 14px 16px 14px 20px; background: var(--color-t2); display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+  .slip .stub::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 1px; background: radial-gradient(circle, var(--color-t4) 1px, transparent 1.5px) 0 0 / 1px 7px repeat-y; }
   .boleto-positions .side { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; min-width: 34px; height: 22px; padding: 0 7px; border-radius: 4px; font-family: var(--font-display); font-weight: 800; font-size: 15px; letter-spacing: .06em; }
   .boleto-positions .side.no { background: var(--color-serial-soft); color: var(--color-serial); }
   .boleto-positions .side.si { background: var(--color-t3); color: var(--color-t7); }
@@ -337,9 +343,9 @@
   .boleto-positions .ready { margin-left: auto; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: var(--color-muted); }
   .boleto-positions .bar { width: 84px; height: 6px; border-radius: 3px; background: var(--color-t3); overflow: hidden; }
   .boleto-positions .bar i { display: block; height: 100%; background: var(--color-t6); border-radius: 3px; }
-  .boleto-positions .stub .k { font-family: var(--font-display); font-weight: 700; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-muted); }
-  .boleto-positions .stub .v { font-size: 14px; line-height: 1.3; }
-  .boleto-positions .folio-n { font-family: var(--font-mono); font-size: 12px; color: var(--color-serial); margin-top: auto; }
+  .slip .stub .k { font-family: var(--font-display); font-weight: 700; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-muted); }
+  .slip .stub .v { font-size: 14px; line-height: 1.3; }
+  .slip .folio-n { font-family: var(--font-mono); font-size: 12px; color: var(--color-serial); margin-top: auto; }
   .boleto-positions .pocket { margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; background: var(--color-rose); font-size: 13px; overflow-wrap: anywhere; }
   .boleto-positions details { margin-top: 8px; }
   .boleto-positions summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; font-family: var(--font-display); font-weight: 700; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-muted); list-style: none; }
@@ -358,11 +364,10 @@
   }
   @media (width < 720px) {
     .boleto-positions-heading { padding-inline: 16px; }
-    .boleto-positions-count { padding-inline: 16px; }
     .boleto-slips { padding-inline: 16px; }
-    .boleto-positions .slip { grid-template-columns: minmax(0, 1fr); }
-    .boleto-positions .stub { padding-left: 16px; }
-    .boleto-positions .stub::before { left: 6px; right: 6px; top: 0; bottom: auto; width: auto; height: 1px; background: radial-gradient(circle, var(--color-t4) 1px, transparent 1.5px) 0 0 / 7px 1px repeat-x; }
+    .slip { grid-template-columns: minmax(0, 1fr); }
+    .slip .stub { padding-left: 16px; }
+    .slip .stub::before { left: 6px; right: 6px; top: 0; bottom: auto; width: auto; height: 1px; background: radial-gradient(circle, var(--color-t4) 1px, transparent 1.5px) 0 0 / 7px 1px repeat-x; }
   }
   @media (width < 420px) {
     .boleto-positions .tech { grid-template-columns: minmax(0, 1fr); }

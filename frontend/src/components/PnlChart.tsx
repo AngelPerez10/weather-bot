@@ -12,6 +12,9 @@ import { TrendingDown, TrendingUp } from "lucide-react";
 const VW = 720;
 const VH = 220;
 const PAD = { top: 12, right: 8, bottom: 8, left: 8 };
+const RANGE_LABELS: Record<PnlRange, string> = {
+  "1D": "1 d", "1S": "7 d", "1M": "30 d", "1A": "1 a", YTD: "Año", TODO: "Todo",
+};
 
 type Pt = {
   x: number;
@@ -221,13 +224,13 @@ export function PnlChart({
 
   return (
     <section
-      className="boleto-panel boleto-chart flex h-full min-h-[20rem] flex-col overflow-hidden sm:min-h-[22rem] lg:min-h-0"
+      className={`boleto-panel boleto-chart${chart ? "" : " boleto-chart-empty"}`}
       aria-label="Beneficio y pérdida"
     >
       {/* Polymarket-style header */}
       <div className="chart-heading">
         <div className="min-w-0">
-          <h2 className="section-title m-0 flex items-center gap-1.5">
+          <h2 className="section-title chart-title">
             <TrendIcon
               size={14}
               strokeWidth={2.25}
@@ -260,13 +263,13 @@ export function PnlChart({
           <p className="m-0 mt-3 flex gap-4 text-base tabular-nums text-muted">
             <span>
               Ganadas{" "}
-              <strong className="font-semibold text-t6">
+              <strong className="font-mono font-semibold text-t6">
                 {wins}
               </strong>
             </span>
             <span>
-              Perdidas{" "}
-              <strong className="font-semibold text-serial">
+              Pérdidas{" "}
+              <strong className="font-mono font-semibold text-serial">
                 {losses}
               </strong>
             </span>
@@ -290,7 +293,7 @@ export function PnlChart({
                 onClick={() => setRange(r.id)}
                 className="range-button"
               >
-                {r.id === "1S" ? "7 d" : r.id === "1M" ? "30 d" : r.id === "TODO" ? "Todo" : r.label}
+                {RANGE_LABELS[r.id]}
               </button>
             );
           })}
@@ -300,7 +303,7 @@ export function PnlChart({
       {/* Axis-free sparkline area */}
       <div className="relative mt-2 flex min-h-0 min-w-0 flex-1 flex-col justify-end px-1 pb-2 sm:px-2 sm:pb-3">
         {!chart ? (
-          <p className="plain m-0 flex min-h-[11rem] flex-1 items-center justify-center text-center text-sm">
+          <p className="chart-empty-message plain">
             Aún no hay cierres en este periodo.
           </p>
         ) : (

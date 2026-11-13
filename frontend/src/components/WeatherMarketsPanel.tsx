@@ -16,11 +16,12 @@ const LANES: { id: Lane; label: string }[] = [
 function formatTargetDate(value: string) {
   const parsed = new Date(`${value}T12:00:00`);
   if (Number.isNaN(parsed.getTime())) return value;
-  return new Intl.DateTimeFormat("es-MX", {
+  const formatted = new Intl.DateTimeFormat("es-MX", {
     weekday: "long",
     day: "numeric",
     month: "long",
   }).format(parsed);
+  return formatted.charAt(0).toLocaleUpperCase("es-MX") + formatted.slice(1);
 }
 
 function sourceHost(url: string | null | undefined): string {
@@ -34,14 +35,15 @@ function sourceHost(url: string | null | undefined): string {
 
 /**
  * The contract's own degree, read off the question text.
- * Range markets ("between 90-91") keep the lower bound as the anchor.
+ * Range markets ("between 90-91") keep both bounds and their unit.
  */
 export function contractDegree(question: string): string {
   // A hyphen is a minus sign only when no digit precedes it: in "68-69°F" it
   // joins a band, and reading it as "-69" showed impossible negative degrees.
-  const match = question.match(/(?<!\d)(-?\d+)\s*(?:[-–]\s*(-?\d+)\s*)?°\s*[CF]/i);
+  const match = question.match(/(?<!\d)(-?\d+)\s*(?:[-–]\s*(-?\d+)\s*)?°\s*([CF])/i);
   if (!match) return "—";
-  return match[2] ? `${match[1]}–${match[2]}°` : `${match[1]}°`;
+  const unit = match[3].toUpperCase();
+  return match[2] ? `${match[1]}–${match[2]}°${unit}` : `${match[1]}°${unit}`;
 }
 
 /** Whether the contract is about the daily high or the daily low. */
@@ -139,7 +141,7 @@ export function WeatherMarketsPanel({
       <div className="boleto-panel-heading">
         <h2 id="watched-bets-title" className="section-title">Mercados de hoy</h2>
         <p className="meta m-0 mt-1">Estaciones en observación</p>
-        <p className="meta m-0 mt-1 capitalize">
+        <p className="meta m-0 mt-1">
           {formatTargetDate(targetDate)}
           <span className="mx-1.5" aria-hidden>·</span>
           <span className="normal-case">
@@ -208,8 +210,9 @@ export function WeatherMarketsPanel({
               );
               const marketImage = meta?.image ?? null;
               const edgeLabel = formatEdge(signal?.net_edge);
+              const reading = signal ? `${Math.round(Number(signal.observed_extreme))}°${signal.observed_unit}` : "—";
               const readingLabel = signal
-                ? `Lectura observada ${Math.round(Number(signal.observed_extreme))}° en ${signal.station_id}`
+                ? `Lectura observada ${reading} en ${signal.station_id}`
                 : "Aún sin lectura evaluada";
 
               return (
@@ -225,7 +228,7 @@ export function WeatherMarketsPanel({
                           title={readingLabel}
                           aria-label={readingLabel}
                         >
-                          {signal ? `${Math.round(Number(signal.observed_extreme))}°` : "—"}
+                          {reading}
                         </span>
 
                         <div className="min-w-0">

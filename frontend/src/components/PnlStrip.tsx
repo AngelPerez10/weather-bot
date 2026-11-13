@@ -132,12 +132,6 @@ export function PnlStrip({
               {c.value}
             </p>
             <p className="m-0 mt-2.5 text-[13px] text-t6">{c.hint}</p>
-            {c.label === "Cierres" && account && (
-              <p className="m-0 mt-1 flex flex-wrap gap-x-3 text-[13px] text-t6">
-                <span>ganadas <span className="font-mono tabular-nums text-win">{wins}</span></span>
-                <span>perdidas <span className="font-mono tabular-nums text-loss">{losses}</span></span>
-              </p>
-            )}
           </div>
         ))}
         <div className="boleto-folio">

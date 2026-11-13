@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useActiveSection } from "@/hooks/useActiveSection";
 import type { HealthResponse } from "@/lib/types";
 import { LoaderCircle, Moon, RefreshCw, Sun, WifiOff } from "lucide-react";
 
@@ -43,6 +44,7 @@ export function StationHeader({
   onRefresh: () => void;
 }) {
   const [now, setNow] = useState(() => new Date());
+  const activeSection = useActiveSection();
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1_000);
     return () => window.clearInterval(timer);
@@ -59,7 +61,7 @@ export function StationHeader({
         : "Iniciando";
   const phaseLabel = offline ? "Sin enlace" : live ? "Sincronizado" : statusTitle;
   const phaseHint = offline
-    ? "No hay conexión con la API del VPS."
+    ? "No hay conexión con la API del bot."
     : health?.discovery.last_error
       ? `Último error: ${health.discovery.last_error}`
       : `Último ciclo: ${formatTimestamp(health?.discovery.last_success_at)}`;
@@ -79,7 +81,7 @@ export function StationHeader({
           </span>
           <nav className="boleto-tabs" aria-label="Secciones">
             {NAV_LINKS.map((link) => (
-              <a key={link.href} href={link.href} className="boleto-nav-link">{link.label}</a>
+              <a key={link.href} href={link.href} aria-current={activeSection === link.href ? "page" : undefined} className="boleto-nav-link">{link.label}</a>
             ))}
           </nav>
           <span
@@ -125,7 +127,7 @@ export function StationHeader({
       </header>
       <nav className="boleto-bottom-nav" aria-label="Secciones móviles">
         {NAV_LINKS.map((link) => (
-          <a key={link.href} href={link.href} className="boleto-nav-link">{link.label}</a>
+          <a key={link.href} href={link.href} aria-current={activeSection === link.href ? "page" : undefined} className="boleto-nav-link">{link.label}</a>
         ))}
       </nav>
     </>

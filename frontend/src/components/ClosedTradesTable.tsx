@@ -96,7 +96,18 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
         <p className="plain m-0 mt-1.5">Apuestas meteorológicas liquidadas o cerradas, de 10 en 10.</p>
       </header>
       {total === 0 ? (
-        <p className="plain m-0 px-4 py-10 text-center text-sm sm:px-5">Todavía no hay apuestas cerradas.</p>
+        <div className="boleto-slips">
+          <article className="slip slip-empty">
+            <div className="body">
+              <p className="plain m-0">Todavía no hay apuestas cerradas.</p>
+            </div>
+            <aside className="stub">
+              <span className="k"><span className="torn" aria-hidden /> Talón cobrado</span>
+              <span className="v">—</span>
+              <span className="folio-n">Nº ——————</span>
+            </aside>
+          </article>
+        </div>
       ) : (
         <>
           <ul className="m-0 list-none divide-y divide-t2 p-0 md:hidden">
@@ -135,7 +146,7 @@ export function ClosedTradesTable({ trades }: { trades: PaperClosedTrade[] }) {
           <div className="hidden overflow-x-auto md:block">
             <table className="w-full min-w-[48rem] border-collapse text-left text-sm">
               <thead>
-                <tr>{["Resultado", "Mercado", "Lado", "Apostado", "Entrada", "PnL", "Cierre"].map((heading) => (
+                <tr>{["Resultado", "Mercado", "Lado", "Apostado", "Entrada", "P&L", "Cierre"].map((heading) => (
                   <th key={heading} scope="col">{heading}</th>
                 ))}</tr>
               </thead>
