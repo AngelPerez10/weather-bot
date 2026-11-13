@@ -1,4 +1,3 @@
-import { BotControls } from "@/components/BotControls";
 import { ClosedTradesTable } from "@/components/ClosedTradesTable";
 import { PerformanceCalendar } from "@/components/PerformanceCalendar";
 import { PnlChart } from "@/components/PnlChart";
@@ -35,6 +34,9 @@ export default function App() {
           offline={Boolean(bot.error)}
           theme={theme}
           onToggleTheme={toggle}
+          loading={bot.refreshing}
+          updatedAt={bot.updatedAt}
+          onRefresh={() => void bot.refresh()}
         />
 
         {bot.error && (
@@ -56,14 +58,7 @@ export default function App() {
             title="Control del bot"
           />
           <div className="space-y-3 sm:space-y-5">
-            <BotControls
-              health={bot.health}
-              offline={Boolean(bot.error)}
-              loading={bot.refreshing}
-              updatedAt={bot.updatedAt}
-              onRefresh={() => void bot.refresh()}
-            />
-            <PnlStrip account={bot.account} positions={bot.positions} />
+            <PnlStrip account={bot.account} positions={bot.positions} health={bot.health} />
           </div>
         </section>
 
