@@ -1,9 +1,10 @@
 import { useMemo } from "react";
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, Plus } from "lucide-react";
+import { contractDegree, laneOf } from "@/components/WeatherMarketsPanel";
 import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
 import { useNow } from "@/hooks/useNow";
 import { formatCityLocalTime } from "@/lib/localTime";
-import { polymarketEventHref } from "@/lib/polymarketLinks";
+import { polymarketMarketHref } from "@/lib/polymarketLinks";
 import { confidenceStep, signalForMarket } from "@/lib/reasons";
 import type { PaperAccount, PaperPosition, PaperSignal } from "@/lib/types";
 
@@ -54,9 +55,8 @@ function exitStatusLabel(status?: string): string {
 }
 
 /**
- * Open paper bets as perforated slips, sorted by soonest market day.
- * The stub shows the available evaluated signal; order-book mechanics stay
- * in the opt-in technical disclosure.
+ * Receipt-style paper bets, sorted by soonest market day. Prices and P&L
+ * retain the existing calculations; book details remain opt-in.
  */
 export function PositionsPanel({
   positions,
@@ -88,32 +88,28 @@ export function PositionsPanel({
 
   return (
     <section
-      className="boleto-positions desk-panel-h flex w-full min-w-0 flex-col overflow-hidden motion-safe:animate-rise"
-      style={{ animationDelay: "240ms" }}
-      aria-label="Posiciones abiertas"
+      className="boleto-positions receipt-panel flex w-full min-w-0 flex-col overflow-hidden"
+      aria-labelledby="open-bets-title"
     >
       <div className="boleto-positions-heading">
-        <h2 className="font-display m-0 text-[24px] font-bold uppercase">Apuestas abiertas</h2>
+        <h2 id="open-bets-title" className="font-display m-0 text-[24px] font-bold uppercase">Apuestas abiertas</h2>
         <p className="boleto-heading-meta">{ordered.length} abiertas · {formatUsd(deployed)} en juego</p>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div className="receipt-scroll">
         {ordered.length === 0 ? (
-          <div className="boleto-slips">
-            <article className="slip slip-empty">
-              <div className="body">
-                <p className="plain m-0">Ninguna posición abierta. El motor espera evidencia meteorológica y edge suficiente.</p>
-              </div>
-              <aside className="stub">
-                <span className="k">Por qué entró</span>
-                <span className="v">—</span>
-                <span className="folio-n">Nº ——————</span>
-              </aside>
+          <div className="receipt-list">
+            <article className="bet-receipt receipt-empty">
+              <header className="receipt-masthead">
+                <span>Weather Bot <small>Paper / shadow</small></span>
+              </header>
+              <p>Ninguna posición abierta. El motor espera evidencia meteorológica y edge suficiente.</p>
+              <span className="receipt-empty-note">Dinero real bloqueado</span>
             </article>
           </div>
         ) : (
-          <ul className="boleto-slips">
-            {ordered.map((position, i) => {
+          <ul className="receipt-list">
+            {ordered.map((position) => {
               const paid = Number(position.cost_basis);
               const shares = Number(position.shares);
               const entry = Number(position.average_entry);
@@ -154,7 +150,7 @@ export function PositionsPanel({
               const airPocket =
                 bestBid != null && bestAsk != null && bestAsk - bestBid >= 0.15;
               const meta = metaByMarket[position.market_id];
-              const href = polymarketEventHref(meta?.eventSlug, meta?.slug);
+              const href = polymarketMarketHref(meta?.eventSlug, meta?.slug);
               const localTime = formatCityLocalTime(
                 timezoneByMarketId[position.market_id],
                 now,
@@ -167,38 +163,54 @@ export function PositionsPanel({
                 : null;
               const station =
                 weather?.station_id || position.station_id || null;
+              const kind = laneOf(position.title) === "min" ? "Mínima" : "Máxima";
+              const selectionContext = /\bbetween\b/i.test(position.title) ? `${kind} entre` : kind;
+              const threshold = /\bor (?:below|lower|less)\b/i.test(position.title)
+                ? "o menos"
+                : /\bor (?:higher|above|more)\b/i.test(position.title) ? "o más" : "";
 
               return (
                 <li key={position.position_id}>
                   <article
-                    className="slip motion-safe:animate-rise"
-                    style={{ animationDelay: `${200 + i * 35}ms` }}
+                    className="bet-receipt"
                     aria-label={`Apuesta ${yes ? "SÍ" : "NO"} · ${position.city || "Ciudad"}`}
                   >
-                    <div className="body">
-                      <div className="l1">
-                        <span className={`side ${yes ? "si" : "no"}`}>{yes ? "SÍ" : "NO"}</span>
-                        <span className="city">{position.city || "Ciudad"}</span>
-                        {localTime ? (
-                          <span className="when" title={`Hora local (${timezoneByMarketId[position.market_id]})`}>
-                            {localTime.label}
-                          </span>
-                        ) : null}
-                        {position.target_date ? <span className="when">{formatDay(position.target_date)}</span> : null}
+                    <header className="receipt-masthead">
+                      <span>Weather Bot <small>Paper / shadow</small></span>
+                      <span className="receipt-folio">Nº {position.market_id}</span>
+                    </header>
+                    <div className="receipt-event">
+                      {meta?.image ? (
+                        <img src={meta.image} alt="" width={38} height={38} loading="lazy" decoding="async" className="receipt-image" />
+                      ) : null}
+                      <div className="receipt-event-copy">
+                        <h3>{position.city || "Ciudad"}</h3>
+                        <p>{kind}{station ? ` · ${station}` : ""}{position.target_date ? ` · ${formatDay(position.target_date)}` : ""}</p>
+                      </div>
                         <p
-                          className={`pnl ${pnl > 0 ? "text-win" : pnl < 0 ? "text-loss" : "text-muted"}`}
+                          className={`receipt-pnl ${pnl > 0 ? "text-win" : pnl < 0 ? "text-loss" : "text-muted"}`}
                           title="Valor de mercado ahora (punto medio entre comprador y vendedor) menos lo pagado"
                         >
                           {formatUsd(pnl, true)}
+                          <small>P&amp;L actual</small>
                         </p>
+                    </div>
+                    <div className="receipt-selection">
+                      <div className="receipt-selection-label">
+                        <span className={`side ${yes ? "si" : "no"}`}>{yes ? "SÍ" : "NO"}</span>
+                        <span>{selectionContext}</span>
                       </div>
+                      <strong>{contractDegree(position.title)}</strong>
+                      {threshold ? <span className="receipt-threshold">{threshold}</span> : null}
+                      <p>Precio de compra <b>{cents}¢</b></p>
+                    </div>
                       {href ? (
-                        <a href={href} target="_blank" rel="noreferrer" title={position.title} className="q slip-link">
-                          <span className="truncate">{position.title}</span>
-                          <ExternalLink size={11} strokeWidth={2} className="shrink-0" aria-hidden />
+                        <a href={href} target="_blank" rel="noopener noreferrer" aria-label={`Abrir apuesta en Polymarket: ${position.title} · ${yes ? "SÍ" : "NO"} (nueva pestaña)`} className="receipt-question">
+                          <span>{position.title}</span>
+                          <ExternalLink size={15} strokeWidth={1.8} className="shrink-0" aria-hidden />
                         </a>
                       ) : (
-                        <p className="q" title={position.title}>{position.title}</p>
+                        <p className="receipt-question">{position.title}</p>
                       )}
                       {airPocket ? (
                         <p
@@ -210,28 +222,44 @@ export function PositionsPanel({
                           <span className="font-mono text-loss">{formatUsd(forcedPnl, true)}</span> — el bot aguanta.
                         </p>
                       ) : null}
-                      <div className="l2">
-                        <span>Arriesgó <b>{formatUsd(paid)}</b></span>
-                        <span title="Rango entre vender al 0.99 antes de que resuelva y liquidar a $1.00">
-                          Si acierta{" "}
+                      <div className="receipt-money">
+                        <div><span>Arriesgó</span><b>{formatUsd(paid)}</b></div>
+                        <div title="Rango entre vender al 0.99 antes de que resuelva y liquidar a $1.00">
+                          <span>Ganancia si acierta</span>
                           <b className="text-win">
                             {formatUsd(profitTypical, true) === formatUsd(profitBest, true)
                               ? formatUsd(profitBest, true)
                               : `${formatUsd(profitTypical, true)} – ${formatUsd(profitBest)}`}
                           </b>
-                        </span>
-                        <span className="ready">
-                          <span className="bar" aria-hidden>
-                            {readyPct == null ? null : <i style={{ width: `${readyPct}%` }} />}
-                          </span>
-                          {readyPct == null ? "sin libro" : `${readyPct}% listo`}
-                        </span>
+                          <small>Venta a {Math.round(exitLeg * 100)}¢ / liquidación a $1</small>
+                        </div>
                       </div>
-                      <details>
-                        <summary>Detalles técnicos</summary>
-                        <div className="tech">
+                      <div className="receipt-status" data-ready={position.exit_status === "executable_0.99"}>
+                        <span className="receipt-status-dot" aria-hidden />
+                        <span className="receipt-status-text" key={position.exit_status} aria-live="polite">{exitStatusLabel(position.exit_status)}</span>
+                        <span className="receipt-ready">{readyPct == null ? "sin libro" : `${readyPct}% listo`}</span>
+                      </div>
+                      <aside className="receipt-reason">
+                        <h4>Por qué entró</h4>
+                        {weather ? (
+                          <>
+                            <p>Lectura {reading} en {station || "—"}</p>
+                            <span className={`conf c-${confidenceStep(weather.model_probability)}`}>
+                              <i aria-hidden />
+                              Confianza {Number.isFinite(Number(weather.model_probability)) ? `${(Number(weather.model_probability) * 100).toFixed(1)}%` : "—"}
+                            </span>
+                            {Number(weather.net_edge) > 0 ? (
+                              <span className="receipt-edge">Margen <b>+{(Number(weather.net_edge) * 100).toFixed(1)}¢</b></span>
+                            ) : null}
+                          </>
+                        ) : <p>Sin señal evaluada</p>}
+                      </aside>
+                      <details className="receipt-details">
+                        <summary>Detalles técnicos <Plus size={14} strokeWidth={1.5} aria-hidden /></summary>
+                        <div className="receipt-tech">
                           <span>Estado {exitStatusLabel(position.exit_status)}</span>
                           <span>Abierta hace {formatDuration(position.opened_at)}</span>
+                          {localTime ? <span>Hora local {localTime.label} ({timezoneByMarketId[position.market_id]})</span> : null}
                           <span title="Extremo del día que usa la fuente contractual de resolución">
                             Temp. estación {reading ?? "—"}{station ? ` · ${station}` : ""}
                           </span>
@@ -244,23 +272,6 @@ export function PositionsPanel({
                           <span>Cola delante {queueAhead.toFixed(2)}</span>
                         </div>
                       </details>
-                    </div>
-                    <aside className="stub">
-                      <span className="k">Por qué entró</span>
-                      {weather ? (
-                        <>
-                          <span className="v">Lectura {reading} en {station || "—"}</span>
-                          <span className={`conf c-${confidenceStep(weather.model_probability)}`}>
-                            <i aria-hidden />
-                            Confianza {Number.isFinite(Number(weather.model_probability)) ? `${(Number(weather.model_probability) * 100).toFixed(1)}%` : "—"}
-                          </span>
-                          {Number(weather.net_edge) > 0 ? (
-                            <span className="v">Margen <span className="font-mono">+{(Number(weather.net_edge) * 100).toFixed(1)}¢</span></span>
-                          ) : null}
-                        </>
-                      ) : <span className="v">Sin señal evaluada</span>}
-                      <span className="folio-n">Nº {position.market_id}</span>
-                    </aside>
                   </article>
                 </li>
               );

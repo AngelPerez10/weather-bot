@@ -1,6 +1,8 @@
 import type { PaperSignal } from "./types";
 
 const labels = new Map<string, string>([
+  ["forecast_center_too_close_to_bin", "Pronóstico en el rango o a menos de 2°"],
+  ["ensemble_bias_capped", "Sesgo del ensemble limitado"],
   ["ensemble_forecast_unavailable", "Sin pronóstico de ensemble"],
   ["ensemble_forecast_stale", "Pronóstico de ensemble viejo"],
   ["ensemble_probability_below_threshold", "Probabilidad del ensemble bajo el mínimo"],
