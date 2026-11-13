@@ -6,12 +6,12 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Coroutine, Iterable, Sequence
-from typing import Any
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from html import escape
 from time import perf_counter
+from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -20,7 +20,13 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from weather_trader.api.store import ReadModel
 from weather_trader.config import ExecutionMode, Settings
-from weather_trader.database import Database, DiscoveryRepository, PaperRepository
+from weather_trader.database import (
+    Database,
+    DisabledDiscoveryRepository,
+    DisabledPaperRepository,
+    DiscoveryRepository,
+    PaperRepository,
+)
 from weather_trader.discovery.gamma import GammaClient, MarketResolution
 from weather_trader.discovery.service import MarketDiscoveryService
 from weather_trader.domain.models import (
@@ -46,13 +52,6 @@ from weather_trader.market_data import (
     merge_complementary_liquidity,
 )
 from weather_trader.notifications import TelegramNotifier
-from weather_trader.paper.mirror import MirrorLane, MirrorLedger
-from weather_trader.paper.distribution import (
-    BinMarket,
-    DistLedger,
-    DistributionLane,
-    register_station_zone,
-)
 from weather_trader.paper import (
     PaperCandidate,
     PaperCheckpointStore,
@@ -64,6 +63,13 @@ from weather_trader.paper import (
     SignalAuditCompactor,
     StationExtrema,
 )
+from weather_trader.paper.distribution import (
+    BinMarket,
+    DistLedger,
+    DistributionLane,
+    register_station_zone,
+)
+from weather_trader.paper.mirror import MirrorLane, MirrorLedger
 from weather_trader.resolution_rules import ResolutionRulesParser
 from weather_trader.signals.temperature_market import (
     QuestionTemperatureRange,
@@ -86,6 +92,7 @@ from weather_trader.weather import (
     WeatherProviderError,
     WeatherUndergroundDailyProvider,
 )
+from weather_trader.weather.metar_settlement import routine_metar_temperature
 
 logger = logging.getLogger(__name__)
 
@@ -503,8 +510,16 @@ class DiscoveryRuntime:
         self._settings = settings
         self._read_model = read_model
         self._database = Database(settings.database_url)
-        self._repository = DiscoveryRepository(self._database.sessions)
-        self._paper_repository = PaperRepository(self._database.sessions)
+        self._repository: DiscoveryRepository | DisabledDiscoveryRepository
+        self._paper_repository: PaperRepository | DisabledPaperRepository
+        if settings.database_enabled:
+            self._repository = DiscoveryRepository(self._database.sessions)
+            self._paper_repository = PaperRepository(self._database.sessions)
+        else:
+            # No database server: the engine never connects (the SQLAlchemy
+            # engine is lazy), and a missing audit mirror is not an outage.
+            self._repository = DisabledDiscoveryRepository()
+            self._paper_repository = DisabledPaperRepository()
         self._client = GammaClient(
             str(settings.gamma_base_url),
             settings.http_timeout_seconds,
@@ -730,7 +745,7 @@ class DiscoveryRuntime:
         self._weather_cache_revision = 0
         self._weather_cache_by_station: dict[str, list[Observation]] = {}
         self._weather_cache_index_revision = -1
-        self._extrema_memo: dict[tuple[str, str, date, bool], StationExtrema | None] = {}
+        self._extrema_memo: dict[tuple[str, str, date, bool, bool], StationExtrema | None] = {}
         self._extrema_memo_revision = -1
         # TWC Currents On Demand is blended data. Keep it outside the execution
         # extrema cache so it can accelerate WU refreshes without silently
@@ -1855,6 +1870,7 @@ class DiscoveryRuntime:
                 spec.timezone,
                 spec.local_date,
                 hourly_only=spec.hourly_data_only,
+                routine_metar=spec.routine_metar_only,
             )
             no_outcome = next(
                 (item for item in market.outcomes if item.label.casefold() == "no"),
@@ -1977,6 +1993,10 @@ class DiscoveryRuntime:
                 )
             secondary = secondary_by_station[station_key]
             contractual = self._contractual_extrema(spec, secondary)
+            if spec.routine_metar_only:
+                # No other feed can tell SPECI from routine, so none may act as
+                # an independent seal for this market (first-mover included).
+                secondary = (contractual,) if contractual is not None else ()
             recent_history = tuple(
                 item
                 for item in self._recent_extremes_cache.get(station_key[0], ())
@@ -3046,6 +3066,21 @@ class DiscoveryRuntime:
             # first-arrival timestamp intact for first-mover measurement.
             self._weather_confirmed_at[observation.station_id.upper()] = now
             previous = self._weather_cache.get(key)
+            # Routine-METAR markets settle on AWC's copy, the only feed that
+            # labels METAR vs SPECI. Never let a bare tgftp/CheckWX copy of the
+            # same report replace it, and let AWC's copy replace theirs -- keeping
+            # the first arrival so first-mover timing is unchanged.
+            if previous is not None and previous.source != observation.source:
+                awc = AviationWeatherProvider.name
+                if previous.source == awc:
+                    continue
+                if observation.source == awc:
+                    self._weather_cache[key] = observation.model_copy(
+                        update={"received_at": min(previous.received_at, observation.received_at)}
+                    )
+                    weather_changed = True
+                    changed_station_ids.add(observation.station_id.upper())
+                    continue
             # Preserve the first arrival of an identical report. Alternating
             # CheckWX and NOAA copies must not fabricate a new observation
             # event or reset the first-mover timer.
@@ -3268,17 +3303,22 @@ class DiscoveryRuntime:
         target_date: date,
         *,
         hourly_only: bool = False,
+        routine_metar: bool = False,
     ) -> StationExtrema | None:
         revision = getattr(self, "_weather_cache_revision", 0)
         if getattr(self, "_extrema_memo_revision", None) != revision:
             self._extrema_memo = {}
             self._extrema_memo_revision = revision
-        memo_key = (station_id, timezone, target_date, hourly_only)
+        memo_key = (station_id, timezone, target_date, hourly_only, routine_metar)
         cached = self._extrema_memo.get(memo_key, _MISSING)
         if cached is not _MISSING:
             return cached  # type: ignore[return-value]
         result = self._compute_extrema(
-            station_id, timezone, target_date, hourly_only=hourly_only
+            station_id,
+            timezone,
+            target_date,
+            hourly_only=hourly_only,
+            routine_metar=routine_metar,
         )
         self._extrema_memo[memo_key] = result
         return result
@@ -3290,6 +3330,7 @@ class DiscoveryRuntime:
         target_date: date,
         *,
         hourly_only: bool = False,
+        routine_metar: bool = False,
     ) -> StationExtrema | None:
         """Blend every cached provider's rows for one local day.
 
@@ -3311,11 +3352,12 @@ class DiscoveryRuntime:
             for item in self._weather_rows_for_station(station_id)
             if item.observed_at.astimezone(timezone_info).date() == target_date
         ]
-        rows = (
-            [item for item in day_rows if item.hourly_report is True]
-            if hourly_only
-            else day_rows
-        )
+        if routine_metar:
+            rows = self._routine_metar_rows(day_rows)
+        elif hourly_only:
+            rows = [item for item in day_rows if item.hourly_report is True]
+        else:
+            rows = day_rows
         if not rows:
             return None
         # The extremes come from the contract's rows; the *current* reading
@@ -3339,6 +3381,26 @@ class DiscoveryRuntime:
             latest_source=latest.source,
         )
 
+    def _routine_metar_rows(self, rows: Sequence[Observation]) -> list[Observation]:
+        """The rows a routine-METAR market settles on, at their contract value.
+
+        Only the Aviation Weather Center feed labels every report METAR or
+        SPECI (``metarType``); tgftp and CheckWX serve bare text, where an
+        unlabelled SPECI is indistinguishable from a routine report. The rule
+        excludes SPECI, so only AWC rows may count, re-read from their raw
+        text: the T-group remark in tenths, else the whole-degree body group.
+        """
+
+        out: list[Observation] = []
+        for item in rows:
+            if item.source != AviationWeatherProvider.name:
+                continue
+            temperature = routine_metar_temperature(item.raw_report, item.report_type)
+            if temperature is None:
+                continue
+            out.append(item.model_copy(update={"temperature_celsius": temperature}))
+        return out
+
     def _contractual_extrema(
         self, spec: ResolutionSpec, secondary: tuple[StationExtrema, ...]
     ) -> StationExtrema | None:
@@ -3354,6 +3416,18 @@ class DiscoveryRuntime:
         if not station_id or spec.local_date is None:
             return None
         source = (spec.resolution_source or "").casefold()
+        if spec.routine_metar_only:
+            if "aviationweather.gov" not in source:
+                return None  # the wording and the named source disagree
+            assert spec.timezone is not None
+            extrema = self._extrema(
+                station_id, spec.timezone, spec.local_date, routine_metar=True
+            )
+            if extrema is None:
+                return None
+            return replace(
+                extrema, latest_confirmed_at=self._weather_confirmed_at.get(station_id)
+            )
         if "wunderground.com/history/daily/" in source:
             return self._primary_extrema_cache.get((station_id, spec.local_date))
         if "weather.gov/wrh/timeseries" not in source:
