@@ -3,166 +3,101 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  /* Terminal desk: one monospace face end to end (JetBrains Mono), the same
-     family a trading terminal like Parity ships — body copy, headings and
-     tabular figures all read as one console rather than a display/body split. */
-  --font-mono: "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
-  --font-display: "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
-  --font-sans: "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
-
-  /* Flat terminal surface, light/dark only — no decorative sky, matching
-     the reference's solid page + one-step-lighter card. */
-  --color-sky-day-top: #f6f7f8;
-  --color-sky-day-mid: #f6f7f8;
-  --color-sky-day-bot: #f6f7f8;
-  --color-sky-night-top: #0b0c0e;
-  --color-sky-night-mid: #0b0c0e;
-  --color-sky-night-bot: #0b0c0e;
-
-  --color-ink: #1a1a1a;
-  --color-ink-inv: #ededed;
-  --color-muted: #63666b;
-  --color-muted-inv: #9a9da2;
+  --font-display: "Sofia Sans Extra Condensed", system-ui, sans-serif;
+  --font-sans: "Sofia Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-t0: #f7fbf8;
+  --color-t1: #eaf4ee;
+  --color-t2: #dcece2;
+  --color-t3: #c3dccd;
+  --color-t4: #8fb8a2;
+  --color-t5: #4f8a72;
+  --color-t6: #1e5c48;
+  --color-t7: #173f33;
+  --color-t8: #1d2b27;
+  --color-rose: #f5e3e6;
+  --color-serial: #a52b23;
+  --color-serial-soft: #f1d4d1;
+  --color-ground: #f7fbf8;
+  --color-panel: #ffffff;
+  --color-ink: #1d2b27;
+  --color-muted: #4c625a;
+  --color-rule: #c3dccd;
+  --color-rule-soft: #dcece2;
+  --color-win: #1e5c48;
+  --color-loss: #a52b23;
+  /* Compatibility while subsequent tasks migrate existing components. */
+  --color-ink-inv: #e3efe8;
+  --color-muted-inv: #9db5aa;
   --color-frost: #ffffff;
-  --color-frost-dark: #18191c;
-
-  --color-cold: #2f6f9f;
-  --color-cold-dark: #6db3e8;
-  --color-warm: #d66a2e;
-  --color-warm-dark: #f0a06a;
-  --color-edge: #4f7d3a;
-  --color-edge-dark: #b8d18a;
+  --color-frost-dark: #11241e;
+  --color-cold: #1e5c48;
+  --color-cold-dark: #8fd3b4;
+  --color-warm: #a52b23;
+  --color-warm-dark: #f08a7e;
+  --color-edge: #1e5c48;
+  --color-edge-dark: #8fd3b4;
   --color-star: #eef4ff;
-
-  --animate-twinkle: twinkle 2.8s ease-in-out infinite;
-  --animate-drift: drift 28s linear infinite;
-  --animate-rise: rise 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
-  --animate-live: live-pulse 1.8s ease-in-out infinite;
-  --animate-aurora: aurora 12s ease-in-out infinite;
-  --animate-float: float-y 6s ease-in-out infinite;
-  --animate-goal-burst: goal-burst 1.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  --animate-draw: spark-draw 1.4s cubic-bezier(0.16, 1, 0.3, 1) 0.2s both;
-  --animate-barup: bar-up 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
-  --animate-icon-pop: icon-pop 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
-
-  @keyframes twinkle {
-    0%,
-    100% {
-      opacity: 0.25;
-      transform: scale(0.85);
-    }
-    50% {
-      opacity: 1;
-      transform: scale(1.15);
-    }
+  --animate-drift: drift 60s linear infinite;
+  --animate-twinkle: twinkle 4s ease-in-out infinite;
+  --animate-live: pulse-live 2.4s ease-out infinite;
+  --animate-enter: enter 300ms ease-out both;
+  --animate-rise: enter 300ms ease-out both;
+  --animate-fade: fade 300ms ease-out both;
+  --animate-shimmer: shimmer 1.4s linear infinite;
+  @keyframes drift { from { translate: -40px 0; } to { translate: 40px 0; } }
+  @keyframes twinkle { 50% { opacity: .25; } }
+  @keyframes pulse-live {
+    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-win) 45%, transparent); }
+    70%, 100% { box-shadow: 0 0 0 7px transparent; }
   }
-
-  @keyframes drift {
-    from {
-      transform: translateX(-8%);
-    }
-    to {
-      transform: translateX(110%);
-    }
+  @keyframes enter {
+    from { opacity: 0; filter: blur(4px); transform: translateY(12px); }
+    to { opacity: 1; filter: blur(0); transform: translateY(0); }
   }
-
-  @keyframes aurora {
-    0%,
-    100% {
-      opacity: 0.25;
-      transform: translateX(-4%) skewX(-6deg);
-    }
-    50% {
-      opacity: 0.45;
-      transform: translateX(4%) skewX(6deg);
-    }
-  }
-
-  @keyframes float-y {
-    0%,
-    100% {
-      transform: translateY(0);
-    }
-    50% {
-      transform: translateY(-6px);
-    }
-  }
-
-  @keyframes rise {
-    from {
-      opacity: 0;
-      transform: translateY(6px);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0);
-    }
-  }
-
-  @keyframes live-pulse {
-    0%,
-    100% {
-      opacity: 1;
-    }
-    50% {
-      opacity: 0.35;
-    }
-  }
-
-  @keyframes icon-pop {
-    from {
-      opacity: 0;
-      transform: scale(0.4) rotate(-45deg);
-    }
-    to {
-      opacity: 1;
-      transform: scale(1) rotate(0deg);
-    }
-  }
-
-  @keyframes live-ping {
-    0% {
-      transform: scale(0.6);
-      opacity: 0.55;
-    }
-    75%,
-    100% {
-      transform: scale(2.2);
-      opacity: 0;
-    }
-  }
-
-  /* The bank curve draws itself once on load instead of just appearing. */
-  @keyframes spark-draw {
-    from {
-      stroke-dashoffset: var(--spark-len, 1400);
-    }
-    to {
-      stroke-dashoffset: 0;
-    }
-  }
-
-  @keyframes bar-up {
-    from {
-      transform: scaleX(0);
-    }
-    to {
-      transform: scaleX(1);
-    }
-  }
-
-  /* Short pixel burst for goal celebrations — not a continuous loop. */
-  @keyframes goal-burst {
-    0% {
-      opacity: 1;
-      transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
-    }
-    100% {
-      opacity: 0;
-      transform: translate3d(var(--gx), var(--gy), 0) scale(0.55) rotate(220deg);
-    }
-  }
+  @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 }
+:root { --sky1: #cfe6f7; --sky2: #9ec9e8; --sky3: #7eb0d6; }
+.dark {
+  --color-t0: #0c1a16;
+  --color-t1: #10221c;
+  --color-t2: #163029;
+  --color-t3: #21443a;
+  --color-t4: #2f6052;
+  --color-t5: #5f9e86;
+  --color-t6: #8fd3b4;
+  --color-t7: #c3e8d6;
+  --color-t8: #e3efe8;
+  --color-rose: #3a1f22;
+  --color-serial: #f08a7e;
+  --color-serial-soft: #4a2421;
+  --color-ground: #0c1a16;
+  --color-panel: #11241e;
+  --color-ink: #e3efe8;
+  --color-muted: #9db5aa;
+  --color-rule: #21443a;
+  --color-rule-soft: #183229;
+  --color-win: #8fd3b4;
+  --color-loss: #f08a7e;
+  --sky1: #060914; --sky2: #0e1628; --sky3: #15233a;
+}
+
+.sky{position:relative;height:200px;overflow:hidden;background:linear-gradient(180deg,var(--sky1),var(--sky2) 60%,var(--sky3))}
+.sky .cloud{position:absolute;height:34px;border-radius:40px;background:rgba(255,255,255,.75);filter:blur(1px)}
+.sky .cloud::before,.sky .cloud::after{content:"";position:absolute;background:inherit;border-radius:50%}
+.sky .cloud::before{width:46px;height:46px;left:18px;top:-22px}.sky .cloud::after{width:34px;height:34px;left:54px;top:-14px}
+.sky .c1{width:120px;left:8%;top:62px}.sky .c2{width:90px;left:46%;top:38px;opacity:.8}.sky .c3{width:140px;left:78%;top:86px;opacity:.65}
+.sky .sun{position:absolute;right:12%;top:26px;width:54px;height:54px;border-radius:50%;background:#ffe9a8;box-shadow:0 0 0 10px rgba(255,233,168,.25)}
+.sky .stars,.sky .moon{display:none}
+.sky[data-theme="dark"] .cloud,.sky[data-theme="dark"] .sun{display:none}
+.sky[data-theme="dark"] .stars,.sky[data-theme="dark"] .moon{display:block}
+.sky .moon{position:absolute;right:12%;top:24px;width:44px;height:44px;border-radius:50%;box-shadow:inset -12px -4px 0 0 #eef4ff}
+.sky .stars span{position:absolute;width:2px;height:2px;border-radius:50%;background:#eef4ff}
+
+.sky .c2 { animation-duration: 80s; animation-direction: reverse; }
+.sky .c3 { animation-duration: 95s; }
+@media (width < 720px) { .sky { height: 160px; } }
 
 @layer base {
   html {
@@ -175,7 +110,7 @@
   }
   html.dark {
     color-scheme: dark;
-    background-color: var(--color-sky-night-mid);
+    background-color: var(--color-ground);
   }
   body {
     margin: 0;
@@ -188,25 +123,10 @@
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     color: var(--color-ink);
-    background-color: var(--color-sky-day-mid);
-    background-image: linear-gradient(
-      180deg,
-      var(--color-sky-day-top) 0%,
-      var(--color-sky-day-mid) 48%,
-      var(--color-sky-day-bot) 100%
-    );
-    background-attachment: fixed;
+    background-color: var(--color-ground);
+    font-variant-numeric: tabular-nums;
   }
-  html.dark body {
-    color: var(--color-ink-inv);
-    background-color: var(--color-sky-night-mid);
-    background-image: linear-gradient(
-      180deg,
-      var(--color-sky-night-top) 0%,
-      var(--color-sky-night-mid) 55%,
-      var(--color-sky-night-bot) 100%
-    );
-  }
+  ::selection { background: var(--color-t3); color: var(--color-t8); }
   #root {
     min-width: 0;
     min-height: 100dvh;
@@ -312,7 +232,7 @@
     inset: -4px;
     border-radius: 9999px;
     background: var(--color-edge);
-    animation: live-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+    animation: none;
   }
   html.dark .live-dot::after {
     background: var(--color-edge-dark);
@@ -407,41 +327,12 @@
   .pixel-btn-rail {
     @apply grid grid-cols-1 gap-px overflow-hidden rounded-none border border-ink/12 bg-ink/12 min-[360px]:grid-cols-2 dark:border-white/12 dark:bg-white/10;
   }
-  .goal-confetti {
-    @apply pointer-events-none absolute inset-0 z-10 overflow-hidden;
-  }
-  .goal-confetti__bit {
-    position: absolute;
-    top: 42%;
-    left: 50%;
-    width: 5px;
-    height: 5px;
-    margin-left: -2px;
-    background: var(--gc);
-    animation: var(--animate-goal-burst);
-    will-change: transform, opacity;
-  }
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .live-dot { animation: var(--animate-live); }
+}
 @media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
-  .motion-safe\:animate-live,
-  .motion-safe\:animate-float,
-  .motion-safe\:animate-rise,
-  .motion-safe\:animate-draw,
-  .motion-safe\:animate-barup {
-    animation: none !important;
-  }
-  .goal-confetti {
-    display: none !important;
-  }
-  .station-panel:hover {
-    transform: none !important;
-  }
-  .live-dot::after {
-    animation: none !important;
-    opacity: 0 !important;
-  }
+  html { scroll-behavior: auto; }
+  .animate-enter, .animate-rise { animation: var(--animate-fade); }
 }

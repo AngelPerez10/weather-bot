@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 
 type Theme = "light" | "dark";
 
@@ -13,10 +13,19 @@ export function useTheme() {
     typeof window === "undefined" ? "light" : readTheme(),
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement;
+    const suppression = document.createElement("style");
+    suppression.textContent = "*, *::before, *::after { transition: none !important; }";
+    document.head.appendChild(suppression);
     root.classList.toggle("dark", theme === "dark");
+    void getComputedStyle(document.body).opacity;
+    const frame = requestAnimationFrame(() => suppression.remove());
     localStorage.setItem("wx-theme", theme);
+    return () => {
+      cancelAnimationFrame(frame);
+      suppression.remove();
+    };
   }, [theme]);
 
   const toggle = () => setTheme((t) => (t === "dark" ? "light" : "dark"));
