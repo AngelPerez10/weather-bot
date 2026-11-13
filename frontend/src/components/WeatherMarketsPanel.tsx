@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type CSSProperties } from "react";
 import type { DiscoveredMarket, PaperSignal } from "@/lib/types";
 import { ExternalLink, Search } from "lucide-react";
 import { signalForMarket } from "@/lib/reasons";
@@ -69,6 +69,12 @@ function verdictOf(signal: PaperSignal | undefined): Verdict {
   return { label: "Observando", tone: "cold" };
 }
 
+const CHIP_BY_TONE: Record<Verdict["tone"], string> = {
+  edge: "k-irr",
+  cold: "k-obs",
+  muted: "k-sin",
+};
+
 function formatCents(value: string | number | undefined): string {
   const n = Number(value ?? NaN);
   if (!Number.isFinite(n)) return"—";
@@ -79,6 +85,17 @@ function formatEdge(value: string | number | undefined): string | null {
   const n = Number(value ?? NaN);
   if (!Number.isFinite(n) || n <= 0) return null;
   return `+${(n * 100).toFixed(1)}¢`;
+}
+
+const PAGE_SIZE = 20;
+/** The ceiling the panel has always had; "Mostrar 20 más" walks up to it. */
+const MAX_VISIBLE = 80;
+
+interface VerdictGroup {
+  label: string;
+  tone: Verdict["tone"];
+  total: number;
+  markets: DiscoveredMarket[];
 }
 
 export function WeatherMarketsPanel({
@@ -94,6 +111,7 @@ export function WeatherMarketsPanel({
 
   const [query, setQuery] = useState("");
   const [lane, setLane] = useState<Lane>("all");
+  const [limit, setLimit] = useState(PAGE_SIZE);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase("es");
@@ -128,209 +146,237 @@ export function WeatherMarketsPanel({
     return [...filtered].sort((a, b) => rank(a) - rank(b));
   }, [filtered, signals]);
 
-  const visible = ordered.slice(0, 80);
+  const shown = Math.min(limit, MAX_VISIBLE);
+  const visible = useMemo(() => ordered.slice(0, shown), [ordered, shown]);
+
+  // The sort already keeps each verdict together, so a group is a run of rows
+  // sharing a label. The count in its heading is the whole filtered set, not
+  // just the rows loaded so far.
+  const groups = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const market of ordered) {
+      const label = verdictOf(signalForMarket(signals, market.market_id)).label;
+      totals.set(label, (totals.get(label) ?? 0) + 1);
+    }
+    const out: VerdictGroup[] = [];
+    for (const market of visible) {
+      const verdict = verdictOf(signalForMarket(signals, market.market_id));
+      const last = out[out.length - 1];
+      if (last && last.label === verdict.label) {
+        last.markets.push(market);
+      } else {
+        out.push({
+          label: verdict.label,
+          tone: verdict.tone,
+          total: totals.get(verdict.label) ?? 0,
+          markets: [market],
+        });
+      }
+    }
+    return out;
+  }, [ordered, visible, signals]);
+
   // Cap Gamma art fetches — the rest still get a Polymarket link from the
   // discovery slug, just without the market thumbnail.
   const metaByMarket = useGammaMarketMeta(visible.slice(0, 36).map((m) => m.market_id));
 
+  const laneIndex = LANES.findIndex((item) => item.id === lane);
+  let rowIndex = 0;
+
   return (
     <section
-      className="boleto-panel boleto-markets flex min-w-0 flex-col overflow-hidden"
+      className="boleto-panel boleto-markets flex min-w-0 flex-col"
       aria-labelledby="watched-bets-title"
     >
-      <div className="boleto-panel-heading">
-        <h2 id="watched-bets-title" className="section-title">Mercados de hoy</h2>
-        <p className="meta m-0 mt-1">Estaciones en observación</p>
-        <p className="meta m-0 mt-1">
-          {formatTargetDate(targetDate)}
+      <div className="boleto-panel-heading mk-heading">
+        <div className="min-w-0">
+          <h2 id="watched-bets-title" className="section-title">Mercados de hoy</h2>
+          <p className="meta m-0 mt-1">
+            Estaciones en observación
+            <span className="mx-1.5" aria-hidden>·</span>
+            {formatTargetDate(targetDate)}
+          </p>
+        </div>
+        <p className="meta m-0 mk-tally">
+          <b>{markets.length.toLocaleString("es-MX")}</b> vigilados
           <span className="mx-1.5" aria-hidden>·</span>
-          <span className="normal-case">
-            {markets.length.toLocaleString("es-MX")} vigilados ·{" "}
-            {evaluatedCount.toLocaleString("es-MX")} evaluados
-          </span>
+          <b>{evaluatedCount.toLocaleString("es-MX")}</b> evaluados
         </p>
       </div>
       <div className="filters">
-          <div
-            className="seg"
-            role="group"
-            aria-label="Filtrar por tipo de contrato"
-          >
-            {LANES.map((item) => {
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setLane(item.id)}
-                  aria-pressed={lane === item.id}
-                  className="market-filter"
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </div>
+        <div
+          className="seg"
+          role="group"
+          aria-label="Filtrar por tipo de contrato"
+          style={{ "--seg-i": laneIndex } as CSSProperties}
+        >
+          <span className="seg-thumb" aria-hidden />
+          {LANES.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setLane(item.id);
+                setLimit(PAGE_SIZE);
+              }}
+              aria-pressed={lane === item.id}
+              className="market-filter"
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
         <label className="search">
           <Search size={15} className="icon-muted shrink-0" aria-hidden />
           <span className="sr-only">Buscar mercado</span>
           <input
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setLimit(PAGE_SIZE);
+            }}
             placeholder="Ciudad, estación o pregunta"
             className="min-w-0 flex-1 border-0 bg-transparent text-sm outline-none placeholder:text-muted"
           />
         </label>
       </div>
 
-      <div className="market-scroll">
-        {visible.length === 0 ? (
-          <p className="plain m-0 px-5 py-12 text-center">
-            {markets.length === 0
-              ? `No hay mercados de temperatura para ${targetDate}.`
-              : "Ningún mercado coincide con ese filtro."}
-          </p>
-        ) : (
-          <ul className="mk m-0 list-none p-0">
-            {visible.map((market) => {
-              const spec = market.resolution_spec;
-              const signal = signalForMarket(signals, market.market_id);
-              const verdict = verdictOf(signal);
-              const toneClass = {
-                edge: "text-t6",
-                cold: "text-t6",
-                muted: "text-muted",
-              }[verdict.tone];
-              const chipClass = { edge: "k-irr", cold: "k-obs", muted: "k-sin" }[verdict.tone];
-              const kind = laneOf(market.question) === "min" ? "Mínima" : "Máxima";
-              const city = spec?.city || "Ciudad desconocida";
-              const meta = metaByMarket[market.market_id];
-              const href = polymarketMarketHref(
-                market.event_slug || meta?.eventSlug,
-                market.slug || meta?.slug,
-              );
-              const marketImage = meta?.image ?? null;
-              const edgeLabel = formatEdge(signal?.net_edge);
-              const reading = signal ? `${Math.round(Number(signal.observed_extreme))}°${signal.observed_unit}` : "—";
-              const readingLabel = signal
-                ? `Lectura observada ${reading} en ${signal.station_id}`
-                : "Aún sin lectura evaluada";
-
-              return (
-                <li
-                  key={market.market_id}
-                  className="boleto-row border-b border-t2 px-3 py-3 sm:px-5"
-                >
-                  <div className="flex gap-2.5 sm:gap-4">
-                    <div className="min-w-0 flex-1">
-                      <div className="market-grid">
-                        <span
-                          className={`pt-0.5 text-right font-mono text-lg leading-none tabular-nums sm:text-2xl ${toneClass}`}
-                          title={readingLabel}
-                          aria-label={readingLabel}
-                        >
-                          {reading}
-                        </span>
-
-                        <div className="min-w-0">
-                          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                            {href ? (
-                              <a
-                                href={href}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                aria-label={`Abrir mercado de Polymarket: ${market.question} (nueva pestaña)`}
-                                title={market.question}
-                                className="group inline-flex min-h-7 max-w-full cursor-pointer items-center gap-1 truncate text-sm font-semibold leading-tight text-ink underline decoration-current/25 underline-offset-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-t6 focus-visible:ring-offset-2 focus-visible:ring-offset-t0 sm:text-[0.95rem]"
-                              >
-                                <span className="truncate">{city}</span>
-                                <ExternalLink
-                                  size={11}
-                                  strokeWidth={2}
-                                  className="icon-muted shrink-0 opacity-70 transition-transform duration-150"
-                                  aria-hidden
-                                />
-                              </a>
-                            ) : (
-                              <p className="m-0 truncate text-sm font-semibold leading-tight sm:text-[0.95rem]">
-                                {city}
-                              </p>
-                            )}
-                            <span
-                              className={`market-chip ${chipClass}`}
-                            >
-                              {verdict.label}
-                            </span>
-                          </div>
-                          <p className="meta m-0 mt-1 truncate" title={market.question}>
-                            {kind} {contractDegree(market.question)}
-                            {spec?.station_id ? ` · ${spec.station_id}` : ""}
-                            <span className="market-host">
-                              {" ·"}
-                              {sourceHost(spec?.resolution_source)}
-                            </span>
-                          </p>
-
-                          {/* Compact Polymarket cue under the station line. */}
-                          <div className="mt-1.5 flex min-w-0 items-center gap-1.5">
-                            {marketImage ? (
-                              <img
-                                src={marketImage}
-                                alt=""
-                                width={16}
-                                height={16}
-                                loading="lazy"
-                                decoding="async"
-                                className="h-4 w-4 shrink-0 border border-t2 object-cover"
-                              />
-                            ) : null}
-                            {href ? (
-                              <a
-                                href={href}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                aria-label={`Abrir en Polymarket: ${market.question} (nueva pestaña)`}
-                                className="meta m-0 min-w-0 truncate cursor-pointer underline decoration-current/20 underline-offset-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-t6 focus-visible:ring-offset-1 focus-visible:ring-offset-t0"
-                                title={market.question}
-                              >
-                                {market.question}
-                              </a>
-                            ) : (
-                              <p className="meta m-0 truncate" title={market.question}>
-                                {market.question}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="market-price">
-                          <p className="m-0 font-mono text-sm leading-none tabular-nums">
-                            {formatCents(signal?.ask_price)}
-                          </p>
-                          <p className="label-mono m-0 mt-1.5">
-                            {signal?.outcome ?? "—"}
-                            {edgeLabel ? (
-                              <span className="ml-1.5 normal-case tracking-normal text-t6">
-                                {edgeLabel}
-                              </span>
-                            ) : null}
-                          </p>
-                        </div>
-
-
-                      </div>
-                    </div>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
-
-      {filtered.length > visible.length ? (
-        <p className="meta m-0 shrink-0 border-t border-t2 px-5 py-3 text-center">
-          Mostrando 80 de {filtered.length.toLocaleString("es-MX")} mercados.
+      {visible.length === 0 ? (
+        <p className="plain m-0 px-5 py-12 text-center">
+          {markets.length === 0
+            ? `No hay mercados de temperatura para ${targetDate}.`
+            : "Ningún mercado coincide con ese filtro."}
         </p>
+      ) : (
+        <div className="mk-board">
+          <div className="mk-head" aria-hidden>
+            <span className="mk-h-who">Estación</span>
+            <span className="mk-h-con">Contrato</span>
+            <span className="mk-h-rd">Lectura</span>
+            <span className="mk-h-vd">Veredicto</span>
+            <span className="mk-h-px">Compra</span>
+          </div>
+          {groups.map((group) => (
+            <section
+              key={group.label}
+              aria-label={`${group.label}: ${group.total.toLocaleString("es-MX")} mercados`}
+            >
+              <h3 className="mk-band m-0">
+                <span className={`market-chip ${CHIP_BY_TONE[group.tone]}`}>{group.label}</span>
+                <span className="mk-band-n">{group.total.toLocaleString("es-MX")}</span>
+              </h3>
+              <ul className="mk m-0 list-none p-0">
+                {group.markets.map((market) => {
+                  const spec = market.resolution_spec;
+                  const signal = signalForMarket(signals, market.market_id);
+                  const verdict = verdictOf(signal);
+                  const kind = laneOf(market.question) === "min" ? "Mínima" : "Máxima";
+                  const city = spec?.city || "Ciudad desconocida";
+                  const meta = metaByMarket[market.market_id];
+                  const href = polymarketMarketHref(
+                    market.event_slug || meta?.eventSlug,
+                    market.slug || meta?.slug,
+                  );
+                  const marketImage = meta?.image ?? null;
+                  const edgeLabel = formatEdge(signal?.net_edge);
+                  const reading = signal
+                    ? `${Math.round(Number(signal.observed_extreme))}°${signal.observed_unit}`
+                    : "—";
+                  const readingLabel = signal
+                    ? `Lectura observada ${reading} en ${signal.station_id}`
+                    : "Aún sin lectura evaluada";
+                  const where = [spec?.station_id, sourceHost(spec?.resolution_source)]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const delay = `${Math.min(rowIndex++, 6) * 100}ms`;
+
+                  return (
+                    <li
+                      key={market.market_id}
+                      className="mk-row boleto-row animate-enter"
+                      style={{ animationDelay: delay }}
+                    >
+                      {marketImage ? (
+                        <img
+                          src={marketImage}
+                          alt=""
+                          width={32}
+                          height={32}
+                          loading="lazy"
+                          decoding="async"
+                          className="mk-thumb"
+                        />
+                      ) : (
+                        <span className="mk-thumb mk-thumb-empty" aria-hidden />
+                      )}
+                      <div className="mk-who">
+                        <p className="mk-city m-0">{city}</p>
+                        <p className="meta m-0 truncate">{where}</p>
+                      </div>
+                      <p className="mk-con m-0">
+                        <b>{contractDegree(market.question)}</b>
+                        <span>{kind}</span>
+                      </p>
+                      <p
+                        className={`mk-rd m-0 ${signal ? "text-t6" : "text-muted"}`}
+                        title={readingLabel}
+                        aria-label={readingLabel}
+                      >
+                        {reading}
+                      </p>
+                      <p className="mk-vd m-0">
+                        <span className={`market-chip ${CHIP_BY_TONE[verdict.tone]}`}>
+                          {verdict.label}
+                        </span>
+                      </p>
+                      <p className="mk-px m-0">
+                        <b>{formatCents(signal?.ask_price)}</b>
+                        <span>
+                          {signal?.outcome ?? "—"}
+                          {edgeLabel ? <span className="text-t6"> {edgeLabel}</span> : null}
+                        </span>
+                      </p>
+                      {href ? (
+                        <a
+                          href={href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Abrir mercado de Polymarket: ${market.question} (nueva pestaña)`}
+                          className="mk-q"
+                        >
+                          <span>{market.question}</span>
+                          <ExternalLink size={12} strokeWidth={2} className="icon-muted shrink-0" aria-hidden />
+                        </a>
+                      ) : (
+                        <p className="mk-q m-0">
+                          <span>{market.question}</span>
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ))}
+        </div>
+      )}
+
+      {visible.length > 0 ? (
+        <footer className="mk-more">
+          <p className="meta m-0">
+            Mostrando {visible.length.toLocaleString("es-MX")} de{" "}
+            {filtered.length.toLocaleString("es-MX")} mercados
+          </p>
+          {shown < Math.min(filtered.length, MAX_VISIBLE) ? (
+            <button
+              type="button"
+              className="mk-more-btn"
+              onClick={() => setLimit((n) => n + PAGE_SIZE)}
+            >
+              Mostrar {PAGE_SIZE} más
+            </button>
+          ) : null}
+        </footer>
       ) : null}
     </section>
   );
