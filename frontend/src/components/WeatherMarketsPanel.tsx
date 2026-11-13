@@ -36,14 +36,14 @@ function sourceHost(url: string | null | undefined): string {
  * The contract's own degree, read off the question text.
  * Range markets ("between 90-91") keep the lower bound as the anchor.
  */
-function contractDegree(question: string): string {
+export function contractDegree(question: string): string {
   const match = question.match(/(-?\d+)\s*°\s*([CF])/i);
   if (!match) return "—";
   return `${match[1]}°`;
 }
 
 /** Whether the contract is about the daily high or the daily low. */
-function laneOf(question: string): Lane {
+export function laneOf(question: string): Lane {
   const lower = question.toLowerCase();
   if (lower.includes("lowest") || lower.includes("minimum")) return "min";
   if (lower.includes("highest") || lower.includes("maximum")) return "max";
