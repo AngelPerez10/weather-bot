@@ -146,6 +146,10 @@ class Settings(BaseSettings):
     # weighted calls. It is weighted provider usage, not raw HTTP requests.
     open_meteo_daily_weighted_call_budget: int = Field(default=140_000, ge=1_000, le=5_000_000)
     gamma_tag_slug: str = Field(default="weather", min_length=1)
+    # PostgreSQL is a best-effort audit mirror; the local checkpoint is the
+    # source of truth for paper state. False skips it entirely (no connection
+    # attempts), e.g. on a local machine without a database server.
+    database_enabled: bool = True
     database_url: str = (
         "postgresql+asyncpg://weather_trader:change-me@localhost:5432/weather_trader"
     )

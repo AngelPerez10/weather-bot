@@ -263,6 +263,38 @@ class DiscoveryRepository:
         )
 
 
+class DisabledDiscoveryRepository:
+    """Stand-in when the audit mirror is switched off: accepts and drops rows."""
+
+    async def upsert(
+        self, rows: Sequence[tuple[DiscoveredMarket, ResolutionSpec]]
+    ) -> None:
+        return None
+
+
+class DisabledPaperRepository:
+    """Stand-in when the audit mirror is switched off.
+
+    `load` returns nothing (the local checkpoint is the only restore source) and
+    `save` drops the batch. No prune methods: the runtime skips pruning when a
+    repository does not offer them.
+    """
+
+    async def load(self) -> dict[str, object] | None:
+        return None
+
+    async def save(
+        self,
+        *,
+        state: dict[str, object] | None,
+        signals: list[dict[str, object]],
+        orders: list[dict[str, object]],
+        positions: list[dict[str, object]],
+        fills: list[dict[str, object]],
+    ) -> None:
+        return None
+
+
 class PaperRepository:
     """Durable aggregate plus append-only evidence in the generic audit tables."""
 

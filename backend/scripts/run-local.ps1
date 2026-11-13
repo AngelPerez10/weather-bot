@@ -1,0 +1,59 @@
+# Run the paper/shadow bot on this Windows machine (no VPS).
+#
+# Applies the same non-secret production settings the VPS got from
+# deploy/weather-trader-checkpoint.conf, plus the values that used to live only
+# in the VPS's /etc/weather-trader-overrides.env, and keeps state outside the
+# repository. Secrets (API keys, Telegram) go in backend/.env, which the
+# settings loader reads by itself; this script never opens it.
+#
+# Usage (from backend/):  .\scripts\run-local.ps1
+param(
+    [string]$DataDir = (Join-Path $env:LOCALAPPDATA "weather-trader"),
+    [int]$Port = 8080
+)
+$ErrorActionPreference = "Stop"
+
+$backend = Split-Path -Parent $PSScriptRoot
+$exe = Join-Path $backend ".venv\Scripts\weather-trader.exe"
+if (-not (Test-Path $exe)) {
+    throw "No existe $exe. Crea el entorno primero (ver backend/docs/local.md)."
+}
+New-Item -ItemType Directory -Force $DataDir | Out-Null
+
+# 1) Production drop-in: every `Environment=NAME=VALUE` line.
+$conf = Join-Path $backend "deploy\weather-trader-checkpoint.conf"
+foreach ($line in Get-Content $conf) {
+    if ($line -match '^\s*Environment=([A-Z0-9_]+)=(.*)$') {
+        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2].Trim(), "Process")
+    }
+}
+
+# 2) Former /etc/weather-trader-overrides.env values (11-Sept configuration,
+#    AGENTS.md (u)) and local-machine specifics. These win over step 1.
+$local = [ordered]@{
+    WEATHER_TRADER_EXECUTION_MODE                             = "paper"
+    # No PostgreSQL on this machine: the local checkpoint is the record.
+    WEATHER_TRADER_DATABASE_ENABLED                           = "false"
+    WEATHER_TRADER_LIVE_EXECUTION_ENABLED                     = "false"
+    # Resolution URLs the health check may prove reachable. Since Nov 2026 the
+    # daily markets name aviationweather.gov; the rest are the older wordings.
+    WEATHER_TRADER_ALLOWED_RESOLUTION_HOSTS                   = "aviationweather.gov,www.weather.gov,www.wunderground.com,weather.gov.hk,www.weather.gov.hk"
+    WEATHER_TRADER_HOST                                       = "127.0.0.1"
+    WEATHER_TRADER_PORT                                       = "$Port"
+    WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MAX_ORDER_NOTIONAL = "5"
+    WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MIN_ASK_PRICE    = "0.70"
+    WEATHER_TRADER_PAPER_FORECAST_MIN_LOCAL_HOUR_MAXIMUM      = "10"
+    WEATHER_TRADER_PAPER_FORECAST_MIN_LOCAL_HOUR_MINIMUM      = "0"
+    WEATHER_TRADER_PAPER_CHECKPOINT_PATH                      = (Join-Path $DataDir "paper-state.json")
+    WEATHER_TRADER_MIRROR_CHECKPOINT_PATH                     = (Join-Path $DataDir "mirror-state.json")
+    WEATHER_TRADER_DISTRIBUTION_CHECKPOINT_PATH               = (Join-Path $DataDir "distribution-state.json")
+    WEATHER_TRADER_WEATHER_CACHE_CHECKPOINT_PATH              = (Join-Path $DataDir "weather-cache.json")
+}
+foreach ($entry in $local.GetEnumerator()) {
+    [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, "Process")
+}
+
+Write-Host "Estado paper en: $DataDir"
+Write-Host "API en http://127.0.0.1:$Port/healthz  (Ctrl+C para detener)"
+Set-Location $backend
+& $exe api
