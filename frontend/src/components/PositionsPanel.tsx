@@ -1,10 +1,10 @@
 import { useMemo } from "react";
-import { BriefcaseBusiness, ExternalLink } from "lucide-react";
-import { IconBadge } from "@/components/IconBadge";
+import { ExternalLink } from "lucide-react";
 import { useGammaMarketMeta } from "@/hooks/useGammaMarketMeta";
 import { useNow } from "@/hooks/useNow";
 import { formatCityLocalTime } from "@/lib/localTime";
 import { polymarketEventHref } from "@/lib/polymarketLinks";
+import { confidenceStep, signalForMarket } from "@/lib/reasons";
 import type { PaperAccount, PaperPosition, PaperSignal } from "@/lib/types";
 
 function formatUsd(n: number, signed = false): string {
@@ -54,12 +54,9 @@ function exitStatusLabel(status?: string): string {
 }
 
 /**
- * Open paper bets — written for someone who has never used Polymarket and
- * doesn't know what the bot does. Every card leads with a plain sentence
- * ("el bot apuesta a que SÍ/NO"), the money in and the money possible, and
- * the order-book jargon (comprador/vendedor/profundidad/cola) is folded
- * into an opt-in "detalles técnicos" disclosure instead of always on screen.
- * Sorted by soonest market day.
+ * Open paper bets as perforated slips, sorted by soonest market day.
+ * The stub shows the available evaluated signal; order-book mechanics stay
+ * in the opt-in technical disclosure.
  */
 export function PositionsPanel({
   positions,
@@ -84,18 +81,6 @@ export function PositionsPanel({
     [positions],
   );
 
-  // Prefer the "No" leg when both exist — same rule as the stations panel.
-  const signalByMarket = useMemo(() => {
-    const map = new Map<string, PaperSignal>();
-    for (const signal of signals) {
-      const existing = map.get(signal.market_id);
-      if (!existing || (existing.outcome !== "No" && signal.outcome === "No")) {
-        map.set(signal.market_id, signal);
-      }
-    }
-    return map;
-  }, [signals]);
-
   const metaByMarket = useGammaMarketMeta(ordered.map((p) => p.market_id));
   const now = useNow();
 
@@ -103,27 +88,19 @@ export function PositionsPanel({
 
   return (
     <section
-      className="station-panel desk-panel-h flex w-full min-w-0 flex-col overflow-hidden motion-safe:animate-rise"
+      className="boleto-positions desk-panel-h flex w-full min-w-0 flex-col overflow-hidden motion-safe:animate-rise"
       style={{ animationDelay: "240ms" }}
       aria-label="Posiciones abiertas"
     >
-      <div className="shrink-0 border-b border-ink/8 px-4 py-3 sm:px-5 dark:border-white/8">
-        <div className="flex items-start gap-3">
-          <IconBadge icon={BriefcaseBusiness} className="mt-0.5" />
-          <div>
-            <p className="label-mono m-0 mb-1">Posiciones paper</p>
-            <h2 className="section-title">Todas las apuestas abiertas</h2>
-            <p className="plain mt-2 m-0">Apuestas de prueba abiertas ahora mismo.</p>
-          </div>
-        </div>
+      <div className="boleto-positions-heading">
+        <h2 className="font-display m-0 text-[24px] font-bold uppercase">Apuestas abiertas</h2>
+        <p className="m-0 text-[13px] text-muted">Apuestas de prueba abiertas ahora mismo.</p>
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto">
-        <div className="sticky top-0 z-10 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 border-b border-ink/6 bg-frost/90 px-4 py-2.5 backdrop-blur-sm sm:px-5 dark:border-white/6 dark:bg-frost-dark/90">
-          <p className="label-mono m-0">Abiertas ahora</p>
-          <p className="m-0 text-sm tabular-nums text-muted dark:text-muted-inv">
-            {ordered.length} · {formatUsd(deployed)} en juego
-          </p>
+        <div className="boleto-positions-count">
+          <span>Posiciones paper · Abiertas ahora</span>
+          <span>{ordered.length} · {formatUsd(deployed)} en juego</span>
         </div>
 
         {ordered.length === 0 ? (
@@ -131,7 +108,7 @@ export function PositionsPanel({
             Ninguna posición abierta. El motor espera evidencia meteorológica y edge suficiente.
           </p>
         ) : (
-          <ul className="m-0 list-none divide-y divide-ink/8 p-0 dark:divide-white/8">
+          <ul className="boleto-slips">
             {ordered.map((position, i) => {
               const paid = Number(position.cost_basis);
               const shares = Number(position.shares);
@@ -178,7 +155,7 @@ export function PositionsPanel({
                 timezoneByMarketId[position.market_id],
                 now,
               );
-              const weather = signalByMarket.get(position.market_id);
+              const weather = signalForMarket(signals, position.market_id, yes ? "Yes" : "No");
               const reading = weather
                 ? `${Number(weather.observed_extreme).toFixed(
                     Number.isInteger(Number(weather.observed_extreme)) ? 0 : 1,
@@ -188,139 +165,99 @@ export function PositionsPanel({
                 weather?.station_id || position.station_id || null;
 
               return (
-                <li
-                  key={position.position_id}
-                  className="station-row bg-frost/80 px-4 py-3 motion-safe:animate-rise sm:px-5 dark:bg-frost-dark/80"
-                  style={{ animationDelay: `${200 + i * 35}ms` }}
-                >
-                  {/* One scan line: what it is, how it's doing right now. */}
-                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-xs font-semibold tracking-wide ${
-                          yes
-                            ? "bg-edge/15 text-edge dark:bg-edge-dark/20 dark:text-edge-dark"
-                            : "bg-warm/15 text-warm dark:bg-warm-dark/20 dark:text-warm-dark"
-                        }`}
-                      >
-                        {yes ? "SÍ" : "NO"}
-                      </span>
-                      <span className="truncate font-tape text-base leading-tight">
-                        {position.city || "Ciudad"}
-                      </span>
-                      {localTime ? (
-                        <span
-                          className="shrink-0 text-xs tabular-nums text-muted dark:text-muted-inv"
-                          title={`Hora local (${timezoneByMarketId[position.market_id]})`}
+                <li key={position.position_id}>
+                  <article
+                    className="slip motion-safe:animate-rise"
+                    style={{ animationDelay: `${200 + i * 35}ms` }}
+                    aria-label={`Apuesta ${yes ? "SÍ" : "NO"} · ${position.city || "Ciudad"}`}
+                  >
+                    <div className="body">
+                      <div className="l1">
+                        <span className={`side ${yes ? "si" : "no"}`}>{yes ? "SÍ" : "NO"}</span>
+                        <span className="city">{position.city || "Ciudad"}</span>
+                        {localTime ? (
+                          <span className="when" title={`Hora local (${timezoneByMarketId[position.market_id]})`}>
+                            {localTime.label}
+                          </span>
+                        ) : null}
+                        {position.target_date ? <span className="when">{formatDay(position.target_date)}</span> : null}
+                        <p
+                          className={`pnl ${pnl > 0 ? "text-win" : pnl < 0 ? "text-loss" : "text-muted"}`}
+                          title="Valor de mercado ahora (punto medio entre comprador y vendedor) menos lo pagado"
                         >
-                          {localTime.label}
-                        </span>
+                          {formatUsd(pnl, true)}
+                        </p>
+                      </div>
+                      {href ? (
+                        <a href={href} target="_blank" rel="noreferrer" title={position.title} className="q slip-link">
+                          <span className="truncate">{position.title}</span>
+                          <ExternalLink size={11} strokeWidth={2} className="shrink-0" aria-hidden />
+                        </a>
+                      ) : (
+                        <p className="q" title={position.title}>{position.title}</p>
+                      )}
+                      {airPocket ? (
+                        <p
+                          className="pocket"
+                          title="Hay un hueco entre lo que ofrece el único comprador y lo que piden los vendedores. Vender ahora regalaría la apuesta; el bot no vende en un hueco así (el stop exige que también bajen los vendedores)."
+                        >
+                          Hueco de liquidez: comprador lejos ({bestBid == null ? "—" : `${Math.round(bestBid * 100)}¢`}),
+                          vendedores firmes ({bestAsk == null ? "—" : `${Math.round(bestAsk * 100)}¢`}). Si vendieras ahora:{" "}
+                          <span className="font-mono text-loss">{formatUsd(forcedPnl, true)}</span> — el bot aguanta.
+                        </p>
                       ) : null}
-                      {position.target_date ? (
-                        <span className="shrink-0 text-xs tabular-nums text-muted dark:text-muted-inv">
-                          {formatDay(position.target_date)}
+                      <div className="l2">
+                        <span>Arriesgó <b>{formatUsd(paid)}</b></span>
+                        <span title="Rango entre vender al 0.99 antes de que resuelva y liquidar a $1.00">
+                          Si acierta{" "}
+                          <b className="text-win">
+                            {formatUsd(profitTypical, true) === formatUsd(profitBest, true)
+                              ? formatUsd(profitBest, true)
+                              : `${formatUsd(profitTypical, true)} – ${formatUsd(profitBest)}`}
+                          </b>
                         </span>
-                      ) : null}
+                        <span className="ready">
+                          <span className="bar" aria-hidden>
+                            {readyPct == null ? null : <i style={{ width: `${readyPct}%` }} />}
+                          </span>
+                          {readyPct == null ? "sin libro" : `${readyPct}% listo`}
+                        </span>
+                      </div>
+                      <details>
+                        <summary>Detalles técnicos</summary>
+                        <div className="tech">
+                          <span>Estado {exitStatusLabel(position.exit_status)}</span>
+                          <span>Abierta hace {formatDuration(position.opened_at)}</span>
+                          <span title="Extremo del día que usa la fuente contractual de resolución">
+                            Temp. estación {reading ?? "—"}{station ? ` · ${station}` : ""}
+                          </span>
+                          <span>Comprador {bestBid == null ? "—" : `${Math.round(bestBid * 100)}¢`}</span>
+                          <span>Vendedor {bestAsk == null ? "—" : `${Math.round(bestAsk * 100)}¢`}</span>
+                          <span>Precio de compra {cents}¢</span>
+                          <span>Acciones compradas {shares.toFixed(2)}</span>
+                          <span>Precio de salida {Math.round(exitPrice * 100)}¢</span>
+                          <span>Profundidad de compra {exitDepth.toFixed(2)}</span>
+                          <span>Cola delante {queueAhead.toFixed(2)}</span>
+                        </div>
+                      </details>
                     </div>
-                    <p
-                      className={`m-0 shrink-0 font-tape text-base tabular-nums ${
-                        pnl > 0
-                          ? "text-edge dark:text-edge-dark"
-                          : pnl < 0
-                            ? "text-warm dark:text-warm-dark"
-                            : "text-muted dark:text-muted-inv"
-                      }`}
-                      title="Valor de mercado ahora (punto medio entre comprador y vendedor) menos lo pagado"
-                    >
-                      {formatUsd(pnl, true)}
-                    </p>
-                  </div>
-                  {airPocket ? (
-                    <p
-                      className="m-0 mt-1 text-xs text-muted dark:text-muted-inv"
-                      title="Hay un hueco entre lo que ofrece el único comprador y lo que piden los vendedores. Vender ahora regalaría la apuesta; el bot no vende en un hueco así (el stop exige que también bajen los vendedores)."
-                    >
-                      Hueco de liquidez: comprador lejos ({bestBid == null ? "—" : `${Math.round(bestBid * 100)}¢`}),
-                      vendedores firmes ({bestAsk == null ? "—" : `${Math.round(bestAsk * 100)}¢`}). Si vendieras ahora:{" "}
-                      <span className="font-tape">{formatUsd(forcedPnl, true)}</span> — el bot aguanta.
-                    </p>
-                  ) : null}
-
-                  {/* Second line: the two numbers that matter, plus how close
-                      to cashing out — all inline, nothing stacked. */}
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted dark:text-muted-inv">
-                    <span>
-                      Arriesgó{" "}
-                      <strong className="font-tape text-ink dark:text-ink-inv">{formatUsd(paid)}</strong>
-                    </span>
-                    <span title="Rango entre vender al 0.99 antes de que resuelva y liquidar a $1.00">
-                      Si acierta{" "}
-                      <strong className="font-tape text-edge dark:text-edge-dark">
-                        {formatUsd(profitTypical, true) === formatUsd(profitBest, true)
-                          ? formatUsd(profitBest, true)
-                          : `${formatUsd(profitTypical, true)} – ${formatUsd(profitBest)}`}
-                      </strong>
-                    </span>
-                    <span className="ml-auto inline-flex shrink-0 items-center gap-1.5">
-                      <span className="h-1.5 w-14 overflow-hidden rounded-full bg-ink/10 dark:bg-white/10">
-                        {readyPct == null ? null : (
-                          <span
-                            className="block h-full rounded-full bg-edge motion-safe:animate-barup dark:bg-edge-dark"
-                            style={{ width: `${readyPct}%` }}
-                          />
-                        )}
-                      </span>
-                      {readyPct == null ? "sin libro" : `${readyPct}% listo`}
-                    </span>
-                  </div>
-
-                  {/* Question truncated to one line — full text on hover/expand.
-                      Links to the Polymarket event page when we can resolve it. */}
-                  {href ? (
-                    <a
-                      href={href}
-                      target="_blank"
-                      rel="noreferrer"
-                      title={position.title}
-                      className="m-0 mt-1 flex min-w-0 items-center gap-1 text-sm text-muted underline decoration-current/25 underline-offset-2 hover:decoration-current dark:text-muted-inv"
-                    >
-                      <span className="truncate">{position.title}</span>
-                      <ExternalLink
-                        size={11}
-                        strokeWidth={2}
-                        className="icon-muted shrink-0"
-                        aria-hidden
-                      />
-                    </a>
-                  ) : (
-                    <p
-                      className="m-0 mt-1 truncate text-sm text-muted dark:text-muted-inv"
-                      title={position.title}
-                    >
-                      {position.title}
-                    </p>
-                  )}
-
-                  <details className="mt-1.5 text-sm">
-                    <summary className="label-mono m-0 inline min-h-9 cursor-pointer select-none py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cold focus-visible:ring-offset-2 focus-visible:ring-offset-frost dark:focus-visible:ring-cold-dark dark:focus-visible:ring-offset-frost-dark [&::-webkit-details-marker]:hidden">
-                      Detalles técnicos
-                    </summary>
-                    <div className="mt-2 grid grid-cols-1 gap-x-3 gap-y-1 border-t border-ink/8 pt-2 tabular-nums text-muted min-[420px]:grid-cols-2 dark:border-white/8 dark:text-muted-inv">
-                      <span>Estado {exitStatusLabel(position.exit_status)}</span>
-                      <span>Abierta hace {formatDuration(position.opened_at)}</span>
-                      <span title="Extremo del día que usa la fuente contractual de resolución">
-                        Temp. estación {reading ?? "—"}
-                        {station ? ` · ${station}` : ""}
-                      </span>
-                      <span>Comprador {bestBid == null ? "—" : `${Math.round(bestBid * 100)}¢`}</span>
-                      <span>Vendedor {bestAsk == null ? "—" : `${Math.round(bestAsk * 100)}¢`}</span>
-                      <span>Precio de compra {cents}¢</span>
-                      <span>Acciones compradas {shares.toFixed(2)}</span>
-                      <span>Precio de salida {Math.round(exitPrice * 100)}¢</span>
-                      <span>Profundidad de compra {exitDepth.toFixed(2)}</span>
-                      <span>Cola delante {queueAhead.toFixed(2)}</span>
-                    </div>
-                  </details>
+                    <aside className="stub">
+                      <span className="k">Por qué entró</span>
+                      {weather ? (
+                        <>
+                          <span className="v">Lectura {reading} en {station || "—"}</span>
+                          <span className={`conf c-${confidenceStep(weather.model_probability)}`}>
+                            <i aria-hidden />
+                            Confianza {Number.isFinite(Number(weather.model_probability)) ? `${(Number(weather.model_probability) * 100).toFixed(1)}%` : "—"}
+                          </span>
+                          {Number(weather.net_edge) > 0 ? (
+                            <span className="v">Margen <span className="font-mono">+{(Number(weather.net_edge) * 100).toFixed(1)}¢</span></span>
+                          ) : null}
+                        </>
+                      ) : <span className="v">Sin señal evaluada</span>}
+                      <span className="folio-n">Nº {position.market_id}</span>
+                    </aside>
+                  </article>
                 </li>
               );
             })}

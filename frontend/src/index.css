@@ -336,3 +336,110 @@
   html { scroll-behavior: auto; }
   .animate-enter, .animate-rise { animation: var(--animate-fade); }
 }
+
+@layer components {
+
+        .boleto-top { position: sticky; top: 0; z-index: 30; border-bottom: 1px solid var(--color-t3); background: var(--color-t0); color: var(--color-t8); }
+        .boleto-top-in { display: flex; align-items: center; gap: 24px; height: 60px; max-width: 1440px; margin: 0 auto; padding: 0 32px; }
+        .boleto-tabs { display: flex; gap: 4px; }
+        .boleto-nav-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 12px; border-radius: 6px; font-family: var(--font-display); font-size: 17px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; text-decoration: none; color: var(--color-t6); transition: background-color 150ms ease-out, color 150ms ease-out; }
+        .boleto-button { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 8px; min-height: 44px; min-width: 44px; padding: 0 14px; border: 1px solid var(--color-t3); border-radius: 8px; background: var(--color-t0); color: var(--color-t8); font-size: 14px; font-weight: 600; cursor: pointer; transition: scale 150ms ease-out, background-color 150ms ease-out, color 150ms ease-out; }
+        .boleto-button:not(:disabled):active { scale: .96; }
+        .boleto-button:disabled { cursor: not-allowed; opacity: .6; }
+        .boleto-button-primary { border-color: var(--color-t6); background: var(--color-t6); color: var(--color-t0); }
+        .boleto-mobile-mode { display: none; }
+        .boleto-bottom-nav { display: none; }
+        @media (hover: hover) {
+          .boleto-nav-link:hover { color: var(--color-t8); background: var(--color-t1); }
+          .boleto-button:not(:disabled):hover { background: var(--color-t2); }
+          .boleto-button-primary:not(:disabled):hover { background: var(--color-t7); }
+        }
+        @media (720px <= width < 1180px) {
+          .boleto-top-in { gap: 12px; padding: 0 16px; }
+          .boleto-cycle, .boleto-button-label { display: none; }
+        }
+        @media (width < 720px) {
+          .boleto-top-in { height: 56px; gap: 8px; padding: 0 16px; }
+          .boleto-tabs, .boleto-clock, .boleto-cycle, .boleto-button-label { display: none; }
+          .boleto-button { padding: 0; }
+          .boleto-mobile-mode { display: flex; justify-content: center; flex-wrap: wrap; gap: 0 6px; padding: 5px 16px; border-top: 1px solid var(--color-t2); color: var(--color-serial); font-size: 12px; }
+          .boleto-bottom-nav { position: fixed; inset: auto 0 0; z-index: 30; display: flex; justify-content: space-around; align-items: center; min-height: 58px; padding-bottom: env(safe-area-inset-bottom); border-top: 1px solid var(--color-t3); background: var(--color-t0); }
+          body { padding-bottom: calc(58px + env(safe-area-inset-bottom)); }
+        }
+      
+        .boleto-slip-head { margin-top: -120px; box-shadow: 0 1px 2px rgb(18 40 32 / .08), 0 12px 32px -12px rgb(18 40 32 / .25); }
+        .boleto-money-row { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) 300px; }
+        .boleto-money-cell { min-width: 0; padding: 22px 24px; border-right: 1px solid var(--color-t2); }
+        .boleto-money-value { font-size: 34px; }
+        .boleto-folio { min-width: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 20px; padding: 22px 24px; }
+        .boleto-stamp { align-self: flex-start; rotate: -4deg; border: 2px solid var(--color-serial); border-radius: 6px; padding: 6px 10px; color: var(--color-serial); font-family: var(--font-display); font-size: 18px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; line-height: 1.05; }
+        .boleto-stamp small { display: block; margin-top: 3px; font-size: 12px; font-weight: 700; letter-spacing: .12em; }
+        @media (width < 1180px) {
+          .boleto-money-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+          .boleto-money-cell { border-bottom: 1px solid var(--color-t2); }
+          .boleto-money-cell:nth-child(even) { border-right: 0; }
+          .boleto-folio { grid-column: 1 / -1; flex-direction: row; align-items: center; flex-wrap: wrap; }
+        }
+        @media (width < 720px) {
+          .boleto-slip-head { margin-top: -96px; }
+          .boleto-money-cell, .boleto-folio { padding: 16px; }
+          .boleto-money-value { font-size: 26px; }
+        }
+      
+  .boleto-phase-hint { width: 100%; background: var(--color-rose); color: var(--color-t8); font-size: 13px; padding: 6px 32px; overflow-wrap: anywhere; }
+  @media (width < 720px) { .boleto-phase-hint { padding-inline: 16px; } }
+
+  .boleto-positions { border-radius: 12px; background: var(--color-panel); color: var(--color-t8); }
+  .boleto-positions-heading { flex-shrink: 0; padding: 18px 22px 12px; border-bottom: 1px solid var(--color-rule); }
+  .boleto-positions-count { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 10px 22px; background: var(--color-panel); color: var(--color-muted); font-size: 13px; }
+  .boleto-slips { display: grid; gap: 14px; margin: 0; padding: 8px 22px 22px; list-style: none; }
+  .boleto-slips > li { min-width: 0; }
+  .boleto-positions .slip { display: grid; grid-template-columns: minmax(0, 1fr) 210px; min-width: 0; border-radius: 10px; background: var(--color-t1); overflow: hidden; transition: box-shadow 150ms ease-out; }
+  .boleto-positions .slip .body { padding: 14px 16px; min-width: 0; }
+  .boleto-positions .stub { position: relative; min-width: 0; padding: 14px 16px 14px 20px; background: var(--color-t2); display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+  .boleto-positions .stub::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 1px; background: radial-gradient(circle, var(--color-t4) 1px, transparent 1.5px) 0 0 / 1px 7px repeat-y; }
+  .boleto-positions .side { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; min-width: 34px; height: 22px; padding: 0 7px; border-radius: 4px; font-family: var(--font-display); font-weight: 800; font-size: 15px; letter-spacing: .06em; }
+  .boleto-positions .side.no { background: var(--color-serial-soft); color: var(--color-serial); }
+  .boleto-positions .side.si { background: var(--color-t3); color: var(--color-t7); }
+  .boleto-positions .l1 { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .boleto-positions .city { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-display); font-weight: 700; font-size: 22px; text-transform: uppercase; letter-spacing: .02em; }
+  .boleto-positions .when { font-size: 13px; color: var(--color-muted); }
+  .boleto-positions .pnl { margin: 0 0 0 auto; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 18px; }
+  .boleto-positions .q { display: block; margin: 6px 0 0; font-size: 13px; color: var(--color-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .boleto-positions .slip-link { display: flex; align-items: center; gap: 4px; min-width: 0; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 25%, transparent); text-underline-offset: 2px; }
+  .boleto-positions .l2 { display: flex; gap: 8px 18px; margin-top: 10px; font-size: 14px; flex-wrap: wrap; align-items: center; overflow-wrap: anywhere; }
+  .boleto-positions .l2 b { font-family: var(--font-mono); font-weight: 500; }
+  .boleto-positions .ready { margin-left: auto; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: var(--color-muted); }
+  .boleto-positions .bar { width: 84px; height: 6px; border-radius: 3px; background: var(--color-t3); overflow: hidden; }
+  .boleto-positions .bar i { display: block; height: 100%; background: var(--color-t6); border-radius: 3px; }
+  .boleto-positions .stub .k { font-family: var(--font-display); font-weight: 700; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-muted); }
+  .boleto-positions .stub .v { font-size: 14px; line-height: 1.3; }
+  .boleto-positions .folio-n { font-family: var(--font-mono); font-size: 12px; color: var(--color-serial); margin-top: auto; }
+  .boleto-positions .pocket { margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; background: var(--color-rose); font-size: 13px; overflow-wrap: anywhere; }
+  .boleto-positions details { margin-top: 8px; }
+  .boleto-positions summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; font-family: var(--font-display); font-weight: 700; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-muted); list-style: none; }
+  .boleto-positions summary::-webkit-details-marker { display: none; }
+  .boleto-positions .tech { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 16px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--color-rule); font-size: 13px; color: var(--color-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .boleto-positions .conf { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--color-muted); }
+  .boleto-positions .conf i { display: inline-block; flex-shrink: 0; border-radius: 50%; background: var(--color-t6); }
+  .boleto-positions .c-1 i { width: 4px; height: 4px; }
+  .boleto-positions .c-2 i { width: 6px; height: 6px; }
+  .boleto-positions .c-3 i { width: 8px; height: 8px; }
+  .boleto-positions .c-4 i { width: 10px; height: 10px; }
+  .boleto-positions .c-5 i { width: 12px; height: 12px; }
+  @media (hover: hover) {
+    .boleto-positions .slip:hover { box-shadow: 0 6px 18px -10px rgb(18 40 32 / .4); }
+    .boleto-positions .slip-link:hover { text-decoration-color: currentColor; }
+  }
+  @media (width < 720px) {
+    .boleto-positions-heading { padding-inline: 16px; }
+    .boleto-positions-count { padding-inline: 16px; }
+    .boleto-slips { padding-inline: 16px; }
+    .boleto-positions .slip { grid-template-columns: minmax(0, 1fr); }
+    .boleto-positions .stub { padding-left: 16px; }
+    .boleto-positions .stub::before { left: 6px; right: 6px; top: 0; bottom: auto; width: auto; height: 1px; background: radial-gradient(circle, var(--color-t4) 1px, transparent 1.5px) 0 0 / 7px 1px repeat-x; }
+  }
+  @media (width < 420px) {
+    .boleto-positions .tech { grid-template-columns: minmax(0, 1fr); }
+  }
+}

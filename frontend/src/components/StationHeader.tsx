@@ -72,35 +72,6 @@ export function StationHeader({
 
   return (
     <>
-      <style>{`
-        .boleto-top { position: sticky; top: 0; z-index: 30; border-bottom: 1px solid var(--color-t3); background: var(--color-t0); color: var(--color-t8); }
-        .boleto-top-in { display: flex; align-items: center; gap: 24px; height: 60px; max-width: 1440px; margin: 0 auto; padding: 0 32px; }
-        .boleto-tabs { display: flex; gap: 4px; }
-        .boleto-nav-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 12px; border-radius: 6px; font-family: var(--font-display); font-size: 17px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; text-decoration: none; color: var(--color-t6); transition: background-color 150ms ease-out, color 150ms ease-out; }
-        .boleto-button { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 8px; min-height: 44px; min-width: 44px; padding: 0 14px; border: 1px solid var(--color-t3); border-radius: 8px; background: var(--color-t0); color: var(--color-t8); font-size: 14px; font-weight: 600; cursor: pointer; transition: scale 150ms ease-out, background-color 150ms ease-out, color 150ms ease-out; }
-        .boleto-button:not(:disabled):active { scale: .96; }
-        .boleto-button:disabled { cursor: not-allowed; opacity: .6; }
-        .boleto-button-primary { border-color: var(--color-t6); background: var(--color-t6); color: var(--color-t0); }
-        .boleto-mobile-mode { display: none; }
-        .boleto-bottom-nav { display: none; }
-        @media (hover: hover) {
-          .boleto-nav-link:hover { color: var(--color-t8); background: var(--color-t1); }
-          .boleto-button:not(:disabled):hover { background: var(--color-t2); }
-          .boleto-button-primary:not(:disabled):hover { background: var(--color-t7); }
-        }
-        @media (720px <= width < 1180px) {
-          .boleto-top-in { gap: 12px; padding: 0 16px; }
-          .boleto-cycle, .boleto-button-label { display: none; }
-        }
-        @media (width < 720px) {
-          .boleto-top-in { height: 56px; gap: 8px; padding: 0 16px; }
-          .boleto-tabs, .boleto-clock, .boleto-cycle, .boleto-button-label { display: none; }
-          .boleto-button { padding: 0; }
-          .boleto-mobile-mode { display: flex; justify-content: center; flex-wrap: wrap; gap: 0 6px; padding: 5px 16px; border-top: 1px solid var(--color-t2); color: var(--color-serial); font-size: 12px; }
-          .boleto-bottom-nav { position: fixed; inset: auto 0 0; z-index: 30; display: flex; justify-content: space-around; align-items: center; min-height: 58px; padding-bottom: env(safe-area-inset-bottom); border-top: 1px solid var(--color-t3); background: var(--color-t0); }
-          body { padding-bottom: calc(58px + env(safe-area-inset-bottom)); }
-        }
-      `}</style>
       <header className="boleto-top" aria-label="Servicio Weather Trader">
         <div className="boleto-top-in">
           <span className="shrink-0 font-display text-[24px] font-extrabold uppercase tracking-[.02em] max-[360px]:text-[20px]">
@@ -149,6 +120,7 @@ export function StationHeader({
             <span className="boleto-button-label">Actualizar</span>
           </button>
         </div>
+        {!live && <div className="boleto-phase-hint" role="status">{phaseHint}</div>}
         <div className="boleto-mobile-mode"><span>{mode}</span><span>· Dinero real bloqueado</span></div>
       </header>
       <nav className="boleto-bottom-nav" aria-label="Secciones móviles">

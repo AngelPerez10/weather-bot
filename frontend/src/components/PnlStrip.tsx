@@ -113,26 +113,6 @@ export function PnlStrip({
       className="boleto-slip-head relative min-w-0 overflow-hidden rounded-xl bg-panel text-t8"
       aria-label="Resumen de dinero"
     >
-      <style>{`
-        .boleto-slip-head { margin-top: -120px; box-shadow: 0 1px 2px rgb(18 40 32 / .08), 0 12px 32px -12px rgb(18 40 32 / .25); }
-        .boleto-money-row { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) 300px; }
-        .boleto-money-cell { min-width: 0; padding: 22px 24px; border-right: 1px solid var(--color-t2); }
-        .boleto-money-value { font-size: 34px; }
-        .boleto-folio { min-width: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 20px; padding: 22px 24px; }
-        .boleto-stamp { align-self: flex-start; rotate: -4deg; border: 2px solid var(--color-serial); border-radius: 6px; padding: 6px 10px; color: var(--color-serial); font-family: var(--font-display); font-size: 18px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; line-height: 1.05; }
-        .boleto-stamp small { display: block; margin-top: 3px; font-size: 12px; font-weight: 700; letter-spacing: .12em; }
-        @media (width < 1180px) {
-          .boleto-money-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-          .boleto-money-cell { border-bottom: 1px solid var(--color-t2); }
-          .boleto-money-cell:nth-child(even) { border-right: 0; }
-          .boleto-folio { grid-column: 1 / -1; flex-direction: row; align-items: center; flex-wrap: wrap; }
-        }
-        @media (width < 720px) {
-          .boleto-slip-head { margin-top: -96px; }
-          .boleto-money-cell, .boleto-folio { padding: 16px; }
-          .boleto-money-value { font-size: 26px; }
-        }
-      `}</style>
       <svg className="pointer-events-none absolute inset-0 h-full w-full opacity-55" viewBox="0 0 1200 160" preserveAspectRatio="none" aria-hidden>
         <defs>
           <pattern id={guillocheId} width="120" height="160" patternUnits="userSpaceOnUse">
