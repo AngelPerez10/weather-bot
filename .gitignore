@@ -49,3 +49,9 @@ Thumbs.db
 # Local frontend logs
 pnpm-dev*.log
 frontend/pnpm-dev*.log
+
+# Local design-tool artifacts (screenshots, mocks, question state, hook cache)
+.impeccable/mocks/
+.impeccable/questions/
+.impeccable/review/
+.impeccable/hook.cache.json
