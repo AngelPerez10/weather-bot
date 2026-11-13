@@ -90,6 +90,18 @@ class ResolutionRulesParser:
     _hourly_only = re.compile(
         r"hourly\s+data|show\s+hourly", re.IGNORECASE
     )
+    # Nov 2026 wording: "...reported in the hourly temperature remark of any
+    # routine (METAR) observation..." with the bins stated in a separate
+    # sentence ("Each market in this event states its range in whole degrees
+    # Fahrenheit"). The rules quote Celsius examples (T01390133 is 13.9°C), so
+    # the first unit mentioned is NOT the market's unit.
+    _routine_metar = re.compile(
+        r"hourly\s+temperature\s+remark\s+of\s+any\s+routine", re.IGNORECASE
+    )
+    _market_unit = re.compile(
+        r"states\s+its\s+range\s+in\s+whole\s+degrees\s+(fahrenheit|celsius)",
+        re.IGNORECASE,
+    )
 
     def __init__(self, allowed_source_hosts: Iterable[str] = ()) -> None:
         self._allowed_source_hosts = frozenset(
@@ -111,8 +123,12 @@ class ResolutionRulesParser:
         local_date = self._extract_date(question)
         station_name, station_id, station_type = self._extract_station(normalized)
         timezone = CITY_TIMEZONES.get((city or "").lower())
-        unit = self._unit(normalized)
-        rounding = self._rounding(normalized)
+        routine_metar_only = bool(self._routine_metar.search(normalized))
+        if routine_metar_only:
+            unit, rounding = self._routine_metar_unit_and_rounding(normalized)
+        else:
+            unit = self._unit(normalized)
+            rounding = self._rounding(normalized)
         ambiguities: list[str] = []
         if not source:
             ambiguities.append("resolution_source_missing")
@@ -171,6 +187,7 @@ class ResolutionRulesParser:
             official_daily_report_required=official_daily_report_required,
             hourly_data_only=hourly_data_only,
             resolution_basis_conflict=resolution_basis_conflict,
+            routine_metar_only=routine_metar_only,
             confidence=confidence,
             ambiguities=tuple(ambiguities),
             trade_allowed=confidence >= Decimal("0.98"),
@@ -248,6 +265,21 @@ class ResolutionRulesParser:
         if "degrees fahrenheit" in lower or "°f" in lower:
             return "F"
         return None
+
+    def _routine_metar_unit_and_rounding(
+        self, rules: str
+    ) -> tuple[str | None, RoundingMethod]:
+        """Unit and rounding of the METAR-remark wording, or unknown (fail closed)."""
+
+        match = self._market_unit.search(rules)
+        unit = None if match is None else ("F" if match.group(1).lower() == "fahrenheit" else "C")
+        rounding = (
+            RoundingMethod.NEAREST_INTEGER
+            if "rounded to the nearest whole degree" in rules.lower()
+            and "exactly half rounded up" in rules.lower()
+            else RoundingMethod.UNKNOWN
+        )
+        return unit, rounding
 
     def _rounding(self, rules: str) -> RoundingMethod:
         lower = rules.lower()

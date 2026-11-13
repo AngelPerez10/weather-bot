@@ -215,3 +215,75 @@ def test_rules_naming_both_a_daily_extract_and_the_hourly_view_conflict() -> Non
     assert spec.official_daily_report_required is True
     assert spec.hourly_data_only is True
     assert spec.resolution_basis_conflict is True
+
+
+_METAR_RULES = """This market will resolve to the temperature range that contains the highest temperature reported at LaGuardia Airport (KLGA) on 14 Nov '26.
+
+The qualifying value is the highest temperature reported in the hourly temperature remark of any routine (METAR) observation for LaGuardia Airport (KLGA) on that date, in tenths of a degree Celsius as reported. A report whose line begins with SPECI is a special observation and does not count.
+
+The hourly temperature remark is the group beginning with the letter T followed by exactly eight digits. T01390133 is 13.9°C; T10171022 is −1.7°C.
+
+If a routine observation does not carry the hourly temperature remark, the temperature group in the body of that observation governs for that observation, in whole degrees Celsius as reported.
+
+Each market in this event states its range in whole degrees {unit}. {conversion}
+
+The resolution source for this market will be the routine observations for LaGuardia Airport (KLGA) published here:
+https://aviationweather.gov/api/data/metar?ids=KLGA&format=raw&date=2026-11-15T08:00:00Z&hours=30"""
+
+_F_CONVERSION = (
+    "The qualifying value is converted using °F = °C × 9/5 + 32 and rounded to the nearest "
+    "whole degree, with a value ending in exactly half rounded up to the next higher whole degree."
+)
+_C_CONVERSION = (
+    "The qualifying value is rounded to the nearest whole degree, with a value ending in "
+    "exactly half rounded up to the next higher whole degree."
+)
+
+
+def _parse_metar_rules(unit: str, conversion: str, question: str):  # type: ignore[no-untyped-def]
+    return ResolutionRulesParser().parse(
+        market_id="6983012",
+        question=question,
+        rules=_METAR_RULES.format(unit=unit, conversion=conversion),
+        resolution_source="https://aviationweather.gov/api/data/metar?ids=KLGA&format=raw&date=2026-11-15T08:00:00Z&hours=30",
+        primary_source_accessible=True,
+    )
+
+
+def test_metar_remark_rules_take_the_market_unit_not_the_celsius_examples() -> None:
+    spec = _parse_metar_rules(
+        "Fahrenheit",
+        _F_CONVERSION,
+        "Will the highest temperature in New York City be between 38-39°F on November 14?",
+    )
+    assert spec.unit == "F"
+    assert spec.rounding_method is RoundingMethod.NEAREST_INTEGER
+    assert spec.routine_metar_only is True
+    assert spec.hourly_data_only is False
+    assert spec.station_id == "KLGA"
+    assert spec.timezone == "America/New_York"
+    assert spec.local_date == date(2026, 11, 14)
+    assert spec.trade_allowed is True
+
+
+def test_metar_remark_rules_in_celsius() -> None:
+    spec = _parse_metar_rules(
+        "Celsius",
+        _C_CONVERSION,
+        "Will the highest temperature in London be 12°C on November 14?",
+    )
+    assert spec.unit == "C"
+    assert spec.rounding_method is RoundingMethod.NEAREST_INTEGER
+    assert spec.routine_metar_only is True
+
+
+def test_older_rules_are_not_routine_metar_only() -> None:
+    spec = ResolutionRulesParser().parse(
+        market_id="1",
+        question="Will the highest temperature in Shanghai be 35°C on August 7?",
+        rules="Shanghai Pudong International Airport Station ZSPD in degrees Celsius. "
+        "https://www.wunderground.com/history/daily/cn/shanghai/ZSPD whole degrees Celsius.",
+        resolution_source=None,
+        primary_source_accessible=True,
+    )
+    assert spec.routine_metar_only is False

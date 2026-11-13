@@ -92,6 +92,14 @@ class ResolutionSpec(BaseModel):
     # clearance it needs, rather than trusting a p=0.999 label the rules do not
     # actually support.
     resolution_basis_conflict: bool = False
+    # Nov 2026 wording: the market settles on the *routine* METAR reports the
+    # Aviation Weather Center publishes, reading the T-group remark in tenths
+    # (the whole-degree body group only when the remark is missing). SPECI
+    # never counts, nor does any five-minute sensor row. The runtime must then
+    # build both the contractual and the comparison extrema from those rows
+    # alone, or a SPECI/interim reading fabricates an extreme the contract
+    # never sees (the Austin 2026-08-31 shape).
+    routine_metar_only: bool = False
     confidence: Decimal = Field(default=Decimal(0), ge=0, le=1)
     ambiguities: tuple[str, ...] = ()
     trade_allowed: bool = False
