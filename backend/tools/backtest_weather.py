@@ -447,6 +447,12 @@ def _print_summary(buckets: dict[tuple[Any, ...], Bucket], n_days: int) -> None:
 
 
 def main() -> int:
+    # The report prints characters like "≥"; a Windows console defaults to cp1252
+    # and would crash after all the work is done.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(prog="backtest_weather")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE)
     sub = parser.add_subparsers(dest="command", required=True)
