@@ -10,7 +10,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from weather_trader.config import Settings
-from weather_trader.domain.models import DiscoveredMarket, ResolutionSpec
+from weather_trader.domain.models import HKO_STATION_ID, DiscoveredMarket, ResolutionSpec
 from weather_trader.market_data import LocalOrderBook, MarketTrade
 from weather_trader.signals.gate import EntrySignalGate, SignalInput
 from weather_trader.signals.intraday_model import IntradayMaximumNoModel
@@ -4518,7 +4518,7 @@ class PaperTradingEngine:
     def _paper_spec_complete(spec: ResolutionSpec) -> bool:
         return bool(
             spec.station_id
-            and len(spec.station_id) == 4
+            and (len(spec.station_id) == 4 or spec.station_id == HKO_STATION_ID)
             and spec.timezone
             and spec.local_date
             and spec.unit in {"C", "F"}

@@ -15,6 +15,12 @@ class StationType(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+# Station id of every Hong Kong Observatory market. Deliberately not an ICAO code:
+# those contracts name the Observatory's own climatological station, not the
+# airport, so it is the one three-letter id the trading path must accept.
+HKO_STATION_ID = "HKO"
+
+
 class RoundingMethod(StrEnum):
     NEAREST_INTEGER = "nearest_integer"
     FLOOR = "floor"

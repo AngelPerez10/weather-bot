@@ -8,7 +8,12 @@ from decimal import Decimal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from weather_trader.domain.models import ResolutionSpec, RoundingMethod, StationType
+from weather_trader.domain.models import (
+    HKO_STATION_ID,
+    ResolutionSpec,
+    RoundingMethod,
+    StationType,
+)
 
 CITY_TIMEZONES = {
     "amsterdam": "Europe/Amsterdam",
@@ -103,6 +108,15 @@ class ResolutionRulesParser:
         re.IGNORECASE,
     )
 
+    # Hong Kong markets name the Observatory's own "Absolute Daily Max/Min" from
+    # its Daily Extract, not an airport METAR. Finalised results from Oct 2026
+    # (62 of 62 days, highest and lowest) always landed in the bin of the
+    # *integer part* of the one-decimal value, i.e. FLOOR, never nearest.
+    _hko_rules = re.compile(
+        r"hong\s+kong\s+observatory.{0,200}absolute\s+daily\s+(?:max|min)",
+        re.IGNORECASE | re.DOTALL,
+    )
+
     def __init__(self, allowed_source_hosts: Iterable[str] = ()) -> None:
         self._allowed_source_hosts = frozenset(
             host.lower() for host in allowed_source_hosts
@@ -122,10 +136,21 @@ class ResolutionRulesParser:
         city = self._extract_city(question)
         local_date = self._extract_date(question)
         station_name, station_id, station_type = self._extract_station(normalized)
+        hko = bool(self._hko_rules.search(normalized)) and "weather.gov.hk" in (
+            (source or "").lower() or normalized.lower()
+        )
+        if hko:
+            station_name, station_id, station_type = (
+                "Hong Kong Observatory",
+                HKO_STATION_ID,
+                StationType.OTHER,
+            )
         timezone = CITY_TIMEZONES.get((city or "").lower())
         routine_metar_only = bool(self._routine_metar.search(normalized))
         if routine_metar_only:
             unit, rounding = self._routine_metar_unit_and_rounding(normalized)
+        elif hko:
+            unit, rounding = self._unit(normalized), RoundingMethod.FLOOR
         else:
             unit = self._unit(normalized)
             rounding = self._rounding(normalized)

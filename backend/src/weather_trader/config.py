@@ -128,6 +128,12 @@ class Settings(BaseSettings):
         default=10, ge=5, le=120
     )
     weather_gov_timeseries_max_stations: int = Field(default=48, ge=1, le=200)
+    # Hong Kong Observatory open data: the contract's own instrument for the
+    # Hong Kong markets (Absolute Daily Max/Min, tenths of a degree). The CSVs
+    # refresh every minute and answer 304 when unchanged, so a few-second poll
+    # is cheap; it only runs while a Hong Kong market is live for its local day.
+    hko_enabled: bool = True
+    hko_refresh_seconds: int = Field(default=5, ge=2, le=60)
     # A spec cannot drop primary_source_unverified until the exact resolution
     # URL has been proven reachable. Discovery stays offline, so this health
     # check runs beside it and its verdict is cached for this long.
@@ -348,6 +354,19 @@ class Settings(BaseSettings):
     # _priority_observation_station_ids keeps the most executable books in the
     # slots. 25 is the ceiling and is deliberately left as headroom, not default.
     paper_hot_weather_station_count: int = Field(default=20, ge=1, le=25)
+    # Publish-window polling: a station's routine METAR lands at roughly the same
+    # minute of every hour, and only the book-ranked hot set is polled every 2s;
+    # every other station waits up to 15s. Learning each station's receipt minute
+    # lets the 2s loop watch *any* station for the few minutes it is about to
+    # publish, which shortens "published -> noticed" across the whole universe
+    # while spending fewer requests than a permanent wider hot set. The extra
+    # stations are capped so the loop stays inside the request rate this lane
+    # was already sized for (tgftp is a free public server).
+    paper_hot_weather_window_enabled: bool = True
+    paper_hot_weather_window_max_stations: int = Field(default=12, ge=0, le=48)
+    paper_hot_weather_window_before_minutes: int = Field(default=2, ge=0, le=10)
+    paper_hot_weather_window_after_minutes: int = Field(default=6, ge=1, le=20)
+    paper_hot_weather_window_min_samples: int = Field(default=2, ge=1, le=12)
     paper_actionable_station_promotion_seconds: int = Field(
         default=180, ge=30, le=900
     )

@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import re
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Coroutine, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -92,6 +92,7 @@ from weather_trader.weather import (
     WeatherProviderError,
     WeatherUndergroundDailyProvider,
 )
+from weather_trader.weather.hko import HKO_STATION_ID, HkoObservationProvider
 from weather_trader.weather.metar_settlement import routine_metar_temperature
 
 logger = logging.getLogger(__name__)
@@ -506,6 +507,18 @@ def _average(samples: list[float]) -> float | None:
 class DiscoveryRuntime:
     """Keeps the read model and PostgreSQL audit store synchronized with Gamma."""
 
+    # Defaults for state added after many tests began building the runtime with
+    # ``__new__``; real instances overwrite them in ``__init__``.
+    _hko: HkoObservationProvider | None = None
+    _paper_hko_refresh_error: str | None = None
+    _paper_hko_last_refresh_at: datetime | None = None
+    _publish_minutes_seeded = False
+    _paper_hot_weather_window_station_count = 0
+
+    @property
+    def _publish_minutes(self) -> dict[str, deque[float]]:
+        return self.__dict__.setdefault("_publish_minutes_store", {})
+
     def __init__(self, settings: Settings, read_model: ReadModel) -> None:
         self._settings = settings
         self._read_model = read_model
@@ -661,6 +674,9 @@ class DiscoveryRuntime:
         self._paper_intl_timeseries_priority_station_count = 0
         self._paper_intl_timeseries_last_refresh_at: datetime | None = None
         self._intl_timeseries_full_refreshed_at: datetime | None = None
+        self._hko = HkoObservationProvider() if settings.hko_enabled else None
+        self._paper_hko_refresh_error: str | None = None
+        self._paper_hko_last_refresh_at: datetime | None = None
         open_meteo_api_key = (
             settings.open_meteo_api_key.get_secret_value()
             if settings.open_meteo_api_key is not None
@@ -769,6 +785,9 @@ class DiscoveryRuntime:
         self._primary_source_retry_until: dict[str, datetime] = {}
         self._weather_refreshed_at: datetime | None = None
         self._hot_weather_refreshed_at: datetime | None = None
+        # Station -> minutes-of-hour at which its recent new reports reached us.
+        self._publish_minutes_seeded = False
+        self._paper_hot_weather_window_station_count = 0
         self._fast_weather_refreshed_at: datetime | None = None
         self._twc_weather_refreshed_at: datetime | None = None
         self._forecast_cache: dict[tuple[str, date], EnsembleExtremeForecast] = {}
@@ -1014,6 +1033,13 @@ class DiscoveryRuntime:
                         name="weather-intl-timeseries-contractual",
                     )
                 )
+            if self._hko is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_hko_weather(),
+                        name="weather-hko-contractual",
+                    )
+                )
             if self._checkwx_corroboration is not None:
                 self._tasks.append(
                     asyncio.create_task(
@@ -1124,6 +1150,7 @@ class DiscoveryRuntime:
             "checkwx_corroboration": self._checkwx_corroboration,
             "nws_weather": self._nws_weather,
             "weather_gov_timeseries": self._weather_gov_timeseries,
+            "hko": self._hko,
         }
         for name, client in optional.items():
             if client is not None:
@@ -2417,10 +2444,92 @@ class DiscoveryRuntime:
                 )
         return await self._weather.observations_for_stations(station_ids, hours=2)
 
+    _PUBLISH_FRESH_SECONDS = 20 * 60
+    _PUBLISH_SAMPLES = 8
+
+    def _learn_publish_minute(self, observation: Observation, now: datetime) -> None:
+        """Remember the minute of the hour a fresh report reached us.
+
+        Only a report that is new *and* recent counts: history back-fills carry
+        old observation times and would teach the fetch time, not the station's
+        publishing rhythm.
+        """
+
+        station_id = observation.station_id.upper()
+        if not self._is_icao_station(station_id):
+            return
+        age = (observation.received_at - observation.observed_at).total_seconds()
+        if age < 0 or age > self._PUBLISH_FRESH_SECONDS:
+            return
+        if (now - observation.observed_at).total_seconds() > self._PUBLISH_FRESH_SECONDS:
+            return
+        minutes = self._publish_minutes.setdefault(
+            station_id, deque(maxlen=self._PUBLISH_SAMPLES)
+        )
+        minutes.append(now.minute + now.second / 60)
+
+    def _seed_publish_minutes(self) -> None:
+        """Rebuild the learned rhythm from the restored observation cache."""
+
+        for (station_id, _), observation in sorted(
+            self._weather_cache.items(), key=lambda item: item[1].received_at
+        ):
+            if not self._is_icao_station(station_id.upper()):
+                continue
+            age = (observation.received_at - observation.observed_at).total_seconds()
+            if 0 <= age <= self._PUBLISH_FRESH_SECONDS:
+                minutes = self._publish_minutes.setdefault(
+                    station_id.upper(), deque(maxlen=self._PUBLISH_SAMPLES)
+                )
+                received = observation.received_at
+                minutes.append(received.minute + received.second / 60)
+
+    def _publish_window_station_ids(self, now: datetime) -> list[str]:
+        """Stations about to publish, ordered by how close they are to it.
+
+        A station is "due" when the current minute of the hour sits in the
+        window [expected - before, expected + after] of any minute at which
+        its recent reports arrived, so one station with two rhythms (:20 and
+        :50) is watched around both.
+        """
+
+        settings = self._settings
+        if not settings.paper_hot_weather_window_enabled:
+            return []
+        if not self._publish_minutes_seeded:
+            self._seed_publish_minutes()
+            self._publish_minutes_seeded = True
+        current = now.minute + now.second / 60
+        before = float(settings.paper_hot_weather_window_before_minutes)
+        after = float(settings.paper_hot_weather_window_after_minutes)
+        active = set(self._active_observation_station_ids(now))
+        due: list[tuple[float, str]] = []
+        for station_id, minutes in self._publish_minutes.items():
+            if station_id not in active or len(minutes) < settings.paper_hot_weather_window_min_samples:
+                continue
+            best: float | None = None
+            for expected in minutes:
+                # Signed distance from the expected minute, folded into (-30, 30].
+                delta = (current - expected + 30) % 60 - 30
+                if -before <= delta <= after:
+                    distance = abs(delta)
+                    best = distance if best is None else min(best, distance)
+            if best is not None:
+                due.append((best, station_id))
+        due.sort()
+        return [station_id for _, station_id in due]
+
     async def _refresh_hot_weather(self, now: datetime) -> None:
         """Poll only the highest-priority official stations on the fast loop."""
 
         station_ids = self._priority_observation_station_ids(now)
+        window = [
+            station_id
+            for station_id in self._publish_window_station_ids(now)
+            if station_id not in station_ids
+        ][: self._settings.paper_hot_weather_window_max_stations]
+        self._paper_hot_weather_window_station_count = len(window)
+        station_ids = station_ids + window
         self._paper_hot_weather_station_count = len(station_ids)
         if not station_ids:
             self._hot_weather_refreshed_at = now
@@ -2664,6 +2773,45 @@ class DiscoveryRuntime:
             )
         self._paper_intl_timeseries_last_refresh_at = now
 
+    def _hko_market_live(self, now: datetime) -> bool:
+        """Whether any Hong Kong Observatory market is live for its local day."""
+
+        return any(
+            spec.station_id == HKO_STATION_ID and self._is_market_local_today(spec, now)
+            for spec in self._read_model.specs.values()
+        )
+
+    async def _refresh_hko_weather(self, now: datetime) -> None:
+        if self._hko is None or not self._hko_market_live(now):
+            return
+        try:
+            observations = await self._hko.latest_observations(now)
+        except WeatherProviderError as exc:
+            self._paper_hko_refresh_error = type(exc).__name__
+            logger.warning("Hong Kong Observatory refresh unavailable: %s", exc)
+            return
+        self._paper_hko_refresh_error = None
+        weather_changed, changed_station_ids = self._ingest_weather_observations(
+            observations, now
+        )
+        self._paper_hko_last_refresh_at = now
+        if weather_changed:
+            self._paper_entry_inputs_revision += 1
+            self._paper_pending_entry_station_ids.update(changed_station_ids)
+            self._paper_cycle_wakeup.set()
+
+    async def _run_hko_weather(self) -> None:
+        """Poll the Observatory's own CSVs apart from the trading cycle."""
+
+        while True:
+            try:
+                if self._read_model.markets:
+                    await self._refresh_hko_weather(datetime.now(UTC))
+            except Exception as exc:  # noqa: BLE001 - keep the independent task alive
+                self._paper_hko_refresh_error = type(exc).__name__
+                logger.warning("Hong Kong Observatory loop error: %s", type(exc).__name__)
+            await asyncio.sleep(float(self._settings.hko_refresh_seconds))
+
     async def _run_intl_timeseries(self) -> None:
         """Poll the international contractual feed apart from the trading cycle.
 
@@ -2881,6 +3029,17 @@ class DiscoveryRuntime:
             self._paper_pending_entry_station_ids.update(changed_station_ids)
             self._paper_cycle_wakeup.set()
 
+    @staticmethod
+    def _is_icao_station(station_id: str) -> bool:
+        """Only four-letter ICAO ids may reach the METAR providers; a single odd
+        id (the Observatory's "HKO") makes tgftp reject the whole batch."""
+
+        return (
+            len(station_id) == 4
+            and station_id.isalpha()
+            and station_id not in {"NOAA", "METAR"}
+        )
+
     def _active_observation_station_ids(self, now: datetime) -> list[str]:
         return sorted(
             {
@@ -2931,7 +3090,11 @@ class DiscoveryRuntime:
         scores: dict[str, tuple[int, Decimal, Decimal]] = {}
         for candidate in self._paper_candidates.values():
             station_id = (candidate.spec.station_id or "").upper()
-            if not station_id or not self._is_market_local_today(candidate.spec, now):
+            if (
+                not station_id
+                or not self._is_icao_station(station_id)
+                or not self._is_market_local_today(candidate.spec, now)
+            ):
                 continue
             ask = candidate.book.best_ask
             actionable = int(
@@ -2987,6 +3150,7 @@ class DiscoveryRuntime:
             station_id = (candidate.spec.station_id or "").upper()
             if (
                 not station_id
+                or not self._is_icao_station(station_id)
                 or candidate.forecast is None
                 or not self._is_market_local_today(candidate.spec, now)
             ):
@@ -3030,6 +3194,7 @@ class DiscoveryRuntime:
             spread = candidate.book.spread
             if (
                 not station_id
+                or not self._is_icao_station(station_id)
                 or not self._is_market_local_today(candidate.spec, now)
                 or not candidate.book.synchronized
                 or ask is None
@@ -3066,6 +3231,8 @@ class DiscoveryRuntime:
             # first-arrival timestamp intact for first-mover measurement.
             self._weather_confirmed_at[observation.station_id.upper()] = now
             previous = self._weather_cache.get(key)
+            if previous is None:
+                self._learn_publish_minute(observation, now)
             # Routine-METAR markets settle on AWC's copy, the only feed that
             # labels METAR vs SPECI. Never let a bare tgftp/CheckWX copy of the
             # same report replace it, and let AWC's copy replace theirs -- keeping
@@ -3427,6 +3594,17 @@ class DiscoveryRuntime:
                 return None
             return replace(
                 extrema, latest_confirmed_at=self._weather_confirmed_at.get(station_id)
+            )
+        if station_id == HKO_STATION_ID and "weather.gov.hk" in source:
+            # The Observatory's own instrument is the contract; its open-data
+            # rows (already floored to the contract's bins) are the only source.
+            return next(
+                (
+                    extrema
+                    for extrema in secondary
+                    if extrema.latest_source == HkoObservationProvider.name
+                ),
+                None,
             )
         if "wunderground.com/history/daily/" in source:
             return self._primary_extrema_cache.get((station_id, spec.local_date))
@@ -5698,6 +5876,22 @@ class DiscoveryRuntime:
             "paper_intl_timeseries_last_refresh_at": (
                 self._paper_intl_timeseries_last_refresh_at.isoformat()
                 if self._paper_intl_timeseries_last_refresh_at is not None
+                else None
+            ),
+            "paper_hot_weather_window_station_count": (
+                self._paper_hot_weather_window_station_count
+            ),
+            "paper_publish_rhythm_station_count": sum(
+                1
+                for minutes in self._publish_minutes.values()
+                if len(minutes) >= self._settings.paper_hot_weather_window_min_samples
+            ),
+            "paper_hko_enabled": int(self._hko is not None),
+            "paper_hko_refresh_error": self._paper_hko_refresh_error,
+            "paper_hko_request_count": self._hko.request_count if self._hko is not None else 0,
+            "paper_hko_last_refresh_at": (
+                self._paper_hko_last_refresh_at.isoformat()
+                if self._paper_hko_last_refresh_at is not None
                 else None
             ),
             "paper_twc_weather_enabled": int(self._twc_weather is not None),
