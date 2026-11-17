@@ -44,7 +44,7 @@ La decisión del bot es física y auditable: cada mercado está atado a una esta
 ## Product Principles
 
 1. El dato manda: cada número enseña su origen (estación, fuente, hora local).
-2. El bot se explica: toda decisión muestra su porqué con los motivos reales.
+2. El bot se explica: cada apuesta abierta muestra su porqué en su talón y cada mercado su veredicto; los motivos completos de rechazo viven en la API y en Telegram (`/porque`). El panel ya no tiene el registro «Lo que decide el bot» (decisión del usuario, 2026-11-17).
 3. Honestidad de modo: paper/shadow y el bloqueo del dinero real nunca se esconden.
 4. Lectura en segundos durante sesiones largas: estado, dinero y posiciones primero.
 
