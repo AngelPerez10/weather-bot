@@ -1,6 +1,0 @@
-scope: Weather desk root (Operate)
-audience: operador único paper/shadow
-task: leer banca/PnL/posiciones primero; luego mercados, historial, análisis
-direction: Manual de acetato (challenger wins, seed 79b9d624)
-memorable: tab rail de color + hoja acetate con banca como primera ply
-constraints: español; paper/shadow visible; sin controles live
