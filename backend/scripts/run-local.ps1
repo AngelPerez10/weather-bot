@@ -14,7 +14,10 @@ param(
 $ErrorActionPreference = "Stop"
 
 $backend = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $backend ".venv\Scripts\weather-trader.exe"
+# python.exe en vez del lanzador weather-trader.exe: Smart App Control de
+# Windows bloquea ese .exe sin firmar ("Una directiva de Control de
+# aplicaciones bloqueó este archivo") y no el intérprete.
+$exe = Join-Path $backend ".venv\Scripts\python.exe"
 if (-not (Test-Path $exe)) {
     throw "No existe $exe. Crea el entorno primero (ver backend/docs/local.md)."
 }
@@ -56,4 +59,4 @@ foreach ($entry in $local.GetEnumerator()) {
 Write-Host "Estado paper en: $DataDir"
 Write-Host "API en http://127.0.0.1:$Port/healthz  (Ctrl+C para detener)"
 Set-Location $backend
-& $exe api
+& $exe -m weather_trader api
