@@ -152,12 +152,16 @@ export function WeatherMarketsPanel({
   // The sort already keeps each verdict together, so a group is a run of rows
   // sharing a label. The count in its heading is the whole filtered set, not
   // just the rows loaded so far.
-  const groups = useMemo(() => {
-    const totals = new Map<string, number>();
+  const totals = useMemo(() => {
+    const out = new Map<string, number>();
     for (const market of ordered) {
       const label = verdictOf(signalForMarket(signals, market.market_id)).label;
-      totals.set(label, (totals.get(label) ?? 0) + 1);
+      out.set(label, (out.get(label) ?? 0) + 1);
     }
+    return out;
+  }, [ordered, signals]);
+
+  const groups = useMemo(() => {
     const out: VerdictGroup[] = [];
     for (const market of visible) {
       const verdict = verdictOf(signalForMarket(signals, market.market_id));
@@ -174,7 +178,7 @@ export function WeatherMarketsPanel({
       }
     }
     return out;
-  }, [ordered, visible, signals]);
+  }, [totals, visible, signals]);
 
   // Cap Gamma art fetches — the rest still get a Polymarket link from the
   // discovery slug, just without the market thumbnail.
@@ -185,7 +189,8 @@ export function WeatherMarketsPanel({
 
   return (
     <section
-      className="boleto-panel boleto-markets flex min-w-0 flex-col"
+      id="section-markets"
+      className="boleto-panel boleto-markets boleto-anchor"
       aria-labelledby="watched-bets-title"
     >
       <div className="boleto-panel-heading mk-heading">
@@ -241,6 +246,7 @@ export function WeatherMarketsPanel({
         </label>
       </div>
 
+      <div className="mk-b">
       {visible.length === 0 ? (
         <p className="plain m-0 px-5 py-12 text-center">
           {markets.length === 0
@@ -248,6 +254,12 @@ export function WeatherMarketsPanel({
             : "Ningún mercado coincide con ese filtro."}
         </p>
       ) : (
+        <div
+          className="mk-scroll"
+          tabIndex={0}
+          role="region"
+          aria-label="Lista de mercados de hoy"
+        >
         <div className="mk-board">
           <div className="mk-head" aria-hidden>
             <span className="mk-h-who">Estación</span>
@@ -359,14 +371,22 @@ export function WeatherMarketsPanel({
             </section>
           ))}
         </div>
+        </div>
       )}
+      </div>
 
-      {visible.length > 0 ? (
-        <footer className="mk-more">
-          <p className="meta m-0">
-            Mostrando {visible.length.toLocaleString("es-MX")} de{" "}
-            {filtered.length.toLocaleString("es-MX")} mercados
-          </p>
+      <footer className="mk-more">
+          <div className="mk-foot-legend">
+            {Array.from(totals.entries()).map(([label, count]) => (
+              <span key={label}>
+                <b>{count.toLocaleString("es-MX")}</b> {label}
+              </span>
+            ))}
+            <span className="mk-foot-note">
+              Mostrando {visible.length.toLocaleString("es-MX")} de{" "}
+              {filtered.length.toLocaleString("es-MX")} mercados
+            </span>
+          </div>
           {shown < Math.min(filtered.length, MAX_VISIBLE) ? (
             <button
               type="button"
@@ -376,8 +396,7 @@ export function WeatherMarketsPanel({
               Mostrar {PAGE_SIZE} más
             </button>
           ) : null}
-        </footer>
-      ) : null}
+      </footer>
     </section>
   );
 }

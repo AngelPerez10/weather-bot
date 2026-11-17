@@ -3,7 +3,6 @@ import { PerformanceCalendar } from "@/components/PerformanceCalendar";
 import { PnlChart } from "@/components/PnlChart";
 import { PnlStrip } from "@/components/PnlStrip";
 import { PositionsPanel } from "@/components/PositionsPanel";
-import { BotDecisions } from "@/components/BotDecisions";
 import { SkyBackdrop } from "@/components/SkyBackdrop";
 import { StationHeader } from "@/components/StationHeader";
 import { WeatherMarketsPanel } from "@/components/WeatherMarketsPanel";
@@ -52,33 +51,28 @@ export default function App() {
           </div>
         )}
 
-        <div className="boleto-grid">
-          <div className="boleto-stack">
-            <PositionsPanel
-              positions={bot.positions}
-              account={bot.account}
-              signals={bot.signals}
-              timezoneByMarketId={timezoneByMarketId}
+        <PositionsPanel
+          positions={bot.positions}
+          account={bot.account}
+          signals={bot.signals}
+          timezoneByMarketId={timezoneByMarketId}
+        />
+        <div className="boleto-ops">
+          <WeatherMarketsPanel markets={bot.markets} signals={bot.signals} targetDate={bot.targetDate} />
+          <div className="boleto-perf">
+            <PnlChart
+              history={pnl.daily}
+              curve={pnl.curve}
+              dayTimes={pnl.at}
+              lastTs={pnl.lastTs}
+              wins={bot.account?.wins ?? 0}
+              losses={bot.account?.losses ?? 0}
             />
-            <BotDecisions signals={bot.signals} markets={bot.markets} />
-          </div>
-          <div id="section-markets" className="boleto-anchor">
-            <WeatherMarketsPanel markets={bot.markets} signals={bot.signals} targetDate={bot.targetDate} />
+            <PerformanceCalendar history={pnl.daily} />
           </div>
         </div>
         <div id="section-history" className="boleto-anchor">
           <ClosedTradesTable trades={bot.trades} />
-        </div>
-        <div className="boleto-duo">
-          <PerformanceCalendar history={pnl.daily} />
-          <PnlChart
-            history={pnl.daily}
-            curve={pnl.curve}
-            dayTimes={pnl.at}
-            lastTs={pnl.lastTs}
-            wins={bot.account?.wins ?? 0}
-            losses={bot.account?.losses ?? 0}
-          />
         </div>
 
         <footer className="boleto-footer">

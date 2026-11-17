@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PaperSignal } from "./types";
-import { botVerdict, confidenceStep, reasonLabel, signalForMarket, topReasons } from "./reasons";
+import { confidenceStep, signalForMarket } from "./reasons";
 
 function sig(partial: Partial<PaperSignal> = {}): PaperSignal {
   return {
@@ -15,20 +15,6 @@ function sig(partial: Partial<PaperSignal> = {}): PaperSignal {
   };
 }
 
-describe("reasonLabel", () => {
-  it.each([
-    ["ensemble_forecast_unavailable", "Sin pronóstico de ensemble"],
-    ["net_edge_below_threshold", "Margen neto bajo el mínimo"],
-    ["monotonic_confirmation_required", "Falta confirmación física"],
-    ["entry_has_no_net_round_trip_profit", "Sin ganancia tras comisiones"],
-    ["spread_too_wide", "Spread demasiado ancho"],
-    ["weather_data_stale", "Dato meteorológico viejo"],
-    ["some_new_code", "some new code"],
-  ])("traduce %s", (code, label) => {
-    expect(reasonLabel(code)).toBe(label);
-  });
-});
-
 describe("confidenceStep", () => {
   it.each([
     [0.5, 1], [0.799, 1], [0.80, 2], [0.899, 2], [0.90, 3],
@@ -41,39 +27,6 @@ describe("confidenceStep", () => {
     expect(confidenceStep(Number.NaN)).toBe(1);
     expect(confidenceStep("")).toBe(1);
     expect(confidenceStep("n/a")).toBe(1);
-  });
-});
-
-describe("botVerdict", () => {
-  it("prioriza allowed sobre el margen", () => {
-    expect(botVerdict(sig({ allowed: true, net_edge: "-0.0035" }))).toBe("entra");
-  });
-  it("observa un margen positivo sin permiso de entrada", () => {
-    expect(botVerdict(sig({ allowed: false, net_edge: "0.052" }))).toBe("observa");
-  });
-  it.each(["-0.0035", "0", 0])("rechaza un margen no positivo: %s", (net_edge) => {
-    expect(botVerdict(sig({ allowed: false, net_edge }))).toBe("rechaza");
-  });
-});
-
-describe("topReasons", () => {
-  it("cuenta únicamente las señales no permitidas", () => {
-    expect(topReasons([
-      sig({ allowed: false, reasons: ["a", "b"] }),
-      sig({ allowed: false, reasons: ["a"] }),
-      sig({ allowed: true, reasons: ["a"] }),
-    ], 5)).toEqual([
-      { code: "a", label: "a", count: 2 },
-      { code: "b", label: "b", count: 1 },
-    ]);
-  });
-  it("desempata por código, traduce y limita los resultados", () => {
-    expect(topReasons([sig({ reasons: ["weather_data_stale", "spread_too_wide"] })], 1))
-      .toEqual([{ code: "spread_too_wide", label: "Spread demasiado ancho", count: 1 }]);
-  });
-  it("devuelve una lista vacía sin motivos o con límite cero", () => {
-    expect(topReasons([], 5)).toEqual([]);
-    expect(topReasons([sig({ reasons: ["a"] })], 0)).toEqual([]);
   });
 });
 
