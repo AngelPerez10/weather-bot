@@ -38,9 +38,17 @@ $local = [ordered]@{
     # No PostgreSQL on this machine: the local checkpoint is the record.
     WEATHER_TRADER_DATABASE_ENABLED                           = "false"
     WEATHER_TRADER_LIVE_EXECUTION_ENABLED                     = "false"
-    WEATHER_TRADER_PAPER_FORECAST_ENSEMBLE_ENABLED             = "false"
-    WEATHER_TRADER_PAPER_ALLOW_ENSEMBLE_CONFIRMATION           = "false"
-    WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_ENABLED           = "false"
+    # 2026-11-20 (pedido del usuario): pronóstico reactivado para operar más,
+    # pero con filtros estrictos para que una pérdida no borre las ganancias.
+    WEATHER_TRADER_PAPER_FORECAST_ENSEMBLE_ENABLED             = "true"
+    WEATHER_TRADER_PAPER_ALLOW_ENSEMBLE_CONFIRMATION           = "true"
+    WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_ENABLED           = "true"
+    # Clave vacía = plan gratuito de Open-Meteo (la del .env devolvía 401).
+    WEATHER_TRADER_OPEN_METEO_API_KEY                          = ""
+    WEATHER_TRADER_OPEN_METEO_ENSEMBLE_BASE_URL                = "https://ensemble-api.open-meteo.com"
+    WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MIN_PROBABILITY   = "0.95"
+    WEATHER_TRADER_PAPER_PROBABILISTIC_RECENT_HISTORY_DAYS     = "7"
+    WEATHER_TRADER_PAPER_PROBABILISTIC_MAX_ENSEMBLE_SHARE_ALREADY_WRONG = "0.25"
     WEATHER_TRADER_PAPER_TAKER_SIMULATION_LATENCY_MS           = "250"
     WEATHER_TRADER_PAPER_STATION_DAY_LOSS_FRACTION              = "0.10"
     # Resolution URLs the health check may prove reachable. Since Nov 2026 the
