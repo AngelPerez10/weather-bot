@@ -17,13 +17,13 @@ def test_calibration_uses_authoritative_resolution_and_is_persistent() -> None:
         Decimal("0.999"), city="Munich", station_id="EDDM"
     )
 
-    assert samples == 3
+    assert samples == 1
     assert correction > 0
     assert adjusted < Decimal("0.999")
 
     restored = PaperAnalytics()
     restored.restore(analytics.snapshot())
-    assert restored.metrics()["calibration_samples"] == 3
+    assert restored.metrics()["calibration_samples"] == 1
 
 
 def test_quick_exit_model_prefers_observed_short_closes() -> None:

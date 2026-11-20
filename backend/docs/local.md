@@ -24,11 +24,9 @@ Remove-Item Env:DISABLE_SQLALCHEMY_CEXT
 
 ## 2. Secretos (opcional, pero define cuánto opera)
 
-Copia `backend/.env.example` a `backend/.env` y pon tus llaves ahí (nunca en el
-repo; `.env` está en `.gitignore`). Sin `WEATHER_TRADER_OPEN_METEO_API_KEY` el
-carril de pronóstico, que generaba ~95% de las apuestas, queda sin datos
-(`ensemble_forecast_unavailable`). CheckWX, Synoptic y Telegram también se
-configuran ahí.
+El perfil `run-local.ps1` opera con observaciones meteorológicas y desactiva
+las consultas a Open-Meteo. CheckWX, Synoptic y Telegram son opcionales.
+Configúralos en el archivo local de secretos si los necesitas.
 
 ## 3. Arrancar
 
@@ -44,10 +42,16 @@ guarda el estado en `%LOCALAPPDATA%\weather-trader\`. Salud:
 
 El script fija `WEATHER_TRADER_DATABASE_ENABLED=false`: no hay PostgreSQL en
 local, así que el bot no intenta conectarse y el estado sale `ok`. El historial
-vive en el checkpoint local (`paper-state.json`), que siempre fue la fuente de
-verdad; lo único que no existe es el espejo de auditoría append-only. Para
-reactivarlo: levanta un Postgres, define `WEATHER_TRADER_DATABASE_URL` en `.env`,
-corre `.venv\Scripts\alembic upgrade head` y quita esa línea del script.
+vive en el checkpoint local (`paper-state.json`), con respaldo rotativo
+`paper-state.json.previous` y muestras de decisiones y cierres en
+`paper-audit.sqlite3`. Si el checkpoint no puede restaurarse, el motor pausa las
+entradas y conserva el archivo para recuperación. El respaldo puede ser anterior
+a la última operación. Compara ambos estados antes de restaurar manualmente.
+
+Comprueba la revisión cargada y el perfil efectivo en `/v1/execution/readiness`.
+El perfil configura 250 ms de latencia simulada para tomas de liquidez y limita
+la pérdida modelada por estación y día al 10% de la banca ajustada por P&L
+realizado. El 10% es un límite paper configurable para estas pruebas.
 
 ## 4. Panel
 

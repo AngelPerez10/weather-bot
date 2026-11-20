@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -31,6 +31,38 @@ def _json_list(value: Any) -> list[Any]:
             return []
         return parsed if isinstance(parsed, list) else []
     return []
+
+
+def parse_market_resolution(payload: Mapping[str, object], market_id: str = "") -> MarketResolution:
+    reported_id = str(payload.get("id") or market_id)
+    labels = _json_list(payload.get("outcomes"))
+    raw_prices = _json_list(payload.get("outcomePrices"))
+    prices: dict[str, Decimal] = {}
+    if len(labels) == len(raw_prices):
+        for label, raw_price in zip(labels, raw_prices, strict=True):
+            key = label.strip().casefold() if isinstance(label, str) else ""
+            try:
+                price = Decimal(str(raw_price))
+            except (InvalidOperation, ValueError):
+                price = Decimal("NaN")
+            if not key or key in prices or not price.is_finite() or not 0 <= price <= 1:
+                prices.clear()
+                break
+            prices[key] = price
+    winners = sum(price >= Decimal("0.999") for price in prices.values())
+    losers = sum(price <= Decimal("0.001") for price in prices.values())
+    closed = payload.get("closed") is True and (not market_id or market_id == reported_id)
+    status = str(payload.get("umaResolutionStatus") or "").strip().casefold()
+    return MarketResolution(
+        market_id=reported_id,
+        closed=closed,
+        outcome_prices=prices,
+        resolved=bool(
+            closed and status in {"", "resolved"} and len(prices) >= 2
+            and winners == 1 and losers == len(prices) - 1
+        ),
+        fetched_at=datetime.now(UTC),
+    )
 
 
 class GammaClient:
@@ -100,35 +132,7 @@ class GammaClient:
         payload = response.json()
         if not isinstance(payload, dict):
             raise TypeError("Gamma market response is not an object")
-        labels = _json_list(payload.get("outcomes"))
-        raw_prices = _json_list(payload.get("outcomePrices"))
-        prices: dict[str, Decimal] = {}
-        if labels and len(labels) == len(raw_prices):
-            for label, raw_price in zip(labels, raw_prices, strict=True):
-                try:
-                    price = Decimal(str(raw_price))
-                except (InvalidOperation, ValueError):
-                    prices = {}
-                    break
-                if price < 0 or price > 1:
-                    prices = {}
-                    break
-                prices[str(label).casefold()] = price
-        winners = [price for price in prices.values() if price >= Decimal("0.999")]
-        losers = [price for price in prices.values() if price <= Decimal("0.001")]
-        closed = payload.get("closed") is True
-        return MarketResolution(
-            market_id=str(payload.get("id") or market_id),
-            closed=closed,
-            outcome_prices=prices,
-            resolved=bool(
-                closed
-                and len(prices) >= 2
-                and len(winners) == 1
-                and len(losers) == len(prices) - 1
-            ),
-            fetched_at=datetime.now(UTC),
-        )
+        return parse_market_resolution(payload, market_id)
 
     async def aclose(self) -> None:
         await self._client.aclose()

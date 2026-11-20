@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
+import sqlite3
 from collections import Counter, deque
 from collections.abc import Coroutine, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from html import escape
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 from urllib.parse import quote
@@ -18,6 +21,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
+from weather_trader.analysis.decision_journal import PaperDecisionJournal
 from weather_trader.api.store import ReadModel
 from weather_trader.config import ExecutionMode, Settings
 from weather_trader.database import (
@@ -69,7 +73,6 @@ from weather_trader.paper.distribution import (
     DistributionLane,
     register_station_zone,
 )
-from weather_trader.paper.mirror import MirrorLane, MirrorLedger
 from weather_trader.resolution_rules import ResolutionRulesParser
 from weather_trader.signals.temperature_market import (
     QuestionTemperatureRange,
@@ -520,6 +523,33 @@ class DiscoveryRuntime:
         return self.__dict__.setdefault("_publish_minutes_store", {})
 
     def __init__(self, settings: Settings, read_model: ReadModel) -> None:
+        package_root = Path(__file__).resolve().parent
+        code = hashlib.sha256()
+        for module in sorted(package_root.rglob("*.py")):
+            code.update(module.relative_to(package_root).as_posix().encode())
+            code.update(module.read_bytes())
+        self._code_revision = code.hexdigest()[:16]
+        # Allowlist only configuration that explains entry and simulation behavior.
+        self._paper_profile = {
+            "forecast_enabled": settings.paper_forecast_ensemble_enabled,
+            "probabilistic_entry_enabled": settings.paper_probabilistic_entry_enabled,
+            "monotonic_confirmation_required": settings.paper_require_monotonic_confirmation,
+            "engine_entries_enabled": settings.paper_engine_entries_enabled,
+            "distribution_enabled": settings.distribution_enabled,
+            "forecast_base_order_notional": str(settings.paper_probabilistic_entry_max_order_notional),
+            "forecast_min_probability": str(settings.paper_probabilistic_entry_min_probability),
+            "forecast_min_net_edge": str(settings.paper_probabilistic_entry_min_net_edge),
+            "forecast_min_ask_price": str(settings.paper_probabilistic_entry_min_ask_price),
+            "taker_simulation_latency_ms": settings.paper_taker_simulation_latency_ms,
+            "station_day_loss_fraction": str(settings.paper_station_day_loss_fraction),
+        }
+        profile = hashlib.sha256(json.dumps(self._paper_profile, sort_keys=True).encode())
+        self._paper_profile_revision = profile.hexdigest()[:12]
+        self._paper_journal = (
+            PaperDecisionJournal(Path(settings.paper_decision_journal_path))
+            if settings.paper_decision_journal_path else None
+        )
+        self._paper_journal_error: str | None = None
         self._settings = settings
         self._read_model = read_model
         self._database = Database(settings.database_url)
@@ -779,7 +809,7 @@ class DiscoveryRuntime:
         self._primary_source_page_lags: list[float] = []
         # Station -> last poll that returned any report for it. Bounded by the
         # station count, so it needs no pruning.
-        self._weather_confirmed_at: dict[str, datetime] = {}
+        self._weather_confirmed_at: dict[tuple[str, str], datetime] = {}
         self._primary_source_full_refreshed_at: datetime | None = None
         self._primary_source_last_station_refresh: dict[str, datetime] = {}
         self._primary_source_retry_until: dict[str, datetime] = {}
@@ -806,28 +836,14 @@ class DiscoveryRuntime:
         self._paper_hot_weather_wakeup = asyncio.Event()
         self._paper_promoted_station_until: dict[str, datetime] = {}
         self._paper_actionable_station_promotions = 0
-        self._paper_checkpoint = PaperCheckpointStore(settings.paper_checkpoint_path)
+        self._paper_checkpoint = PaperCheckpointStore(
+            settings.paper_checkpoint_path, backup_interval_seconds=300
+        )
         self._paper_checkpoint_lock = asyncio.Lock()
-        self._mirror: MirrorLane | None = (
-            MirrorLane(
-                wallets=settings.mirror_wallets.split(","),
-                budget=settings.mirror_budget,
-                scale=settings.mirror_scale,
-                min_notional=settings.mirror_min_notional,
-                max_notional=settings.mirror_max_notional,
-                max_slippage=settings.mirror_max_slippage,
-                max_trade_age_seconds=settings.mirror_max_trade_age_seconds,
-                books=self._clob.books,
-                notify=self._telegram.notify,
-            )
-            if settings.mirror_enabled and settings.mirror_wallets.strip()
-            else None
-        )
-        self._mirror_store = (
-            PaperCheckpointStore(settings.mirror_checkpoint_path)
-            if settings.mirror_checkpoint_path
-            else None
-        )
+        self._paper_restore_error: str | None = None
+        self._paper_checkpoint_error: str | None = None
+        self._paper_last_local_checkpoint_at: datetime | None = None
+        self._paper_local_checkpoint_retry_at: datetime | None = None
         self._distribution: DistributionLane | None = (
             DistributionLane(
                 budget=settings.distribution_budget,
@@ -1054,11 +1070,6 @@ class DiscoveryRuntime:
                         name="weather-observation-cache-checkpoint",
                     )
                 )
-            if self._mirror is not None:
-                await self._restore_mirror()
-                self._tasks.append(
-                    asyncio.create_task(self._run_mirror(), name="weather-mirror-lane")
-                )
             if self._distribution is not None:
                 await self._restore_distribution()
                 self._tasks.append(
@@ -1198,7 +1209,6 @@ class DiscoveryRuntime:
         # one last snapshot keeps the day's running extremes across the
         # restart that is about to happen.
         await self._save_weather_cache(force=True)
-        await self._save_mirror()
         await self._save_distribution()
 
         for stop_event in self._market_stream_stops:
@@ -1829,12 +1839,14 @@ class DiscoveryRuntime:
                     self._paper_last_market_update_at = reaction_at
                     self._paper_market_update_count += 1
                     self._promote_actionable_stations(candidates, reaction_at)
+                    entry_block = self._paper_entry_block_reason()
                     changed, signals = self._paper.market_update(
                         candidates,
                         books,
                         reaction_at,
                         stream.drain_trades(),
-                        allow_new_entries=not self._paper_entries_paused,
+                        allow_new_entries=entry_block is None,
+                        entry_block_reason=entry_block or "operator_paused",
                     )
                     # Order-book telemetry is useful even when no cash/share
                     # state changed; keep the API view current -- but at a
@@ -2087,6 +2099,7 @@ class DiscoveryRuntime:
             self._paper_candidates = {candidate.token_id: candidate for candidate in candidates}
             self._paper_outcome_pairs = outcome_pairs
             stream_entry_ready = self._market_stream_connected()
+            entry_block = self._paper_entry_block_reason()
             pending_station_ids = set(self._paper_pending_entry_station_ids)
             evaluate_full_entries = bool(
                 stream_entry_ready
@@ -2108,14 +2121,10 @@ class DiscoveryRuntime:
                 candidates,
                 now,
                 [trade for stream in self._market_streams for trade in stream.drain_trades()],
-                allow_new_entries=stream_entry_ready and not self._paper_entries_paused,
+                allow_new_entries=stream_entry_ready and entry_block is None,
                 evaluate_entries=(evaluate_full_entries or evaluate_targeted_entries),
                 entry_candidates=entry_candidates,
-                entry_block_reason=(
-                    "operator_paused"
-                    if self._paper_entries_paused
-                    else "market_stream_disconnected"
-                ),
+                entry_block_reason=entry_block or "market_stream_disconnected",
             )
             self._paper_stream_was_entry_ready = stream_entry_ready
             if evaluate_full_entries:
@@ -2137,7 +2146,10 @@ class DiscoveryRuntime:
             audited_signals = self._signal_audit.select(new_signals)
             persistence_batch = self._paper_persistence_batch(
                 audited_signals,
-                include_state=changed,
+                include_state=changed or (
+                    self._paper_local_checkpoint_retry_at is not None
+                    and now >= self._paper_local_checkpoint_retry_at
+                ),
             )
         if persistence_batch is not None:
             await self._enqueue_persistence(persistence_batch)
@@ -3229,7 +3241,10 @@ class DiscoveryRuntime:
             # A repeat of the same report still proves the feed answered just
             # now. Recorded before the equivalence check below, which keeps the
             # first-arrival timestamp intact for first-mover measurement.
-            self._weather_confirmed_at[observation.station_id.upper()] = now
+            confirmation_key = (key[0], observation.source)
+            self._weather_confirmed_at[confirmation_key] = max(
+                now, self._weather_confirmed_at.get(confirmation_key, now)
+            )
             previous = self._weather_cache.get(key)
             if previous is None:
                 self._learn_publish_minute(observation, now)
@@ -3243,7 +3258,10 @@ class DiscoveryRuntime:
                     continue
                 if observation.source == awc:
                     self._weather_cache[key] = observation.model_copy(
-                        update={"received_at": min(previous.received_at, observation.received_at)}
+                        update={
+                            "received_at": min(previous.received_at, observation.received_at),
+                            "source_first_received_at": observation.received_at,
+                        }
                     )
                     weather_changed = True
                     changed_station_ids.add(observation.station_id.upper())
@@ -3255,6 +3273,9 @@ class DiscoveryRuntime:
                 previous is not None
                 and previous.temperature_celsius == observation.temperature_celsius
                 and previous.raw_report == observation.raw_report
+                and previous.report_type == observation.report_type
+                and previous.quality_flags == observation.quality_flags
+                and previous.corrected == observation.corrected
             )
             if equivalent:
                 continue
@@ -3264,6 +3285,7 @@ class DiscoveryRuntime:
                     previous.original_unit != observation.original_unit,
                     previous.temperature_celsius != observation.temperature_celsius,
                     previous.raw_report != observation.raw_report,
+                    previous.report_type != observation.report_type,
                     previous.quality_flags != observation.quality_flags,
                     previous.corrected != observation.corrected,
                 )
@@ -3527,22 +3549,25 @@ class DiscoveryRuntime:
             rows = day_rows
         if not rows:
             return None
-        # The extremes come from the contract's rows; the *current* reading
-        # and its freshness come from the newest row of any feed. The
+        # For routine METAR contracts both value and provenance come from AWC.
+        # Legacy hourly-view markets still use the newest row for current
+        # temperature and general observation freshness. The
         # temperature right now is a physical fact regardless of which rows
         # settle the market, and judging an hourly-view market's staleness by
         # its once-an-hour METAR alone made every US station read "stale"
         # for the last minutes of each hour while five-minute rows sat in the
         # same cache (2026-09-13: weather_data_stale on Miami/Austin/Houston
         # at 66 minutes, with synoptic rows a few minutes old).
-        latest = max(day_rows, key=lambda item: item.observed_at)
+        latest = max(rows if routine_metar else day_rows, key=lambda item: item.observed_at)
         return StationExtrema(
             station_id=station_id,
             local_date=rows[0].observed_at.astimezone(timezone_info).date(),
             maximum_celsius=max(item.temperature_celsius for item in rows),
             minimum_celsius=min(item.temperature_celsius for item in rows),
             latest_temperature_celsius=latest.temperature_celsius,
-            latest_received_at=max(item.received_at for item in day_rows),
+            latest_received_at=(
+                latest.received_at if routine_metar else max(item.received_at for item in day_rows)
+            ),
             latest_observed_at=latest.observed_at,
             latest_provider_received_at=latest.provider_received_at,
             latest_source=latest.source,
@@ -3562,10 +3587,15 @@ class DiscoveryRuntime:
         for item in rows:
             if item.source != AviationWeatherProvider.name:
                 continue
+            if (item.report_type or "").strip().upper() != "METAR":
+                continue
             temperature = routine_metar_temperature(item.raw_report, item.report_type)
             if temperature is None:
                 continue
-            out.append(item.model_copy(update={"temperature_celsius": temperature}))
+            out.append(item.model_copy(update={
+                "temperature_celsius": temperature,
+                "received_at": item.source_first_received_at or item.received_at,
+            }))
         return out
 
     def _contractual_extrema(
@@ -3593,7 +3623,10 @@ class DiscoveryRuntime:
             if extrema is None:
                 return None
             return replace(
-                extrema, latest_confirmed_at=self._weather_confirmed_at.get(station_id)
+                extrema,
+                latest_confirmed_at=self._weather_confirmed_at.get(
+                    (station_id, AviationWeatherProvider.name)
+                ),
             )
         if station_id == HKO_STATION_ID and "weather.gov.hk" in source:
             # The Observatory's own instrument is the contract; its open-data
@@ -3740,7 +3773,7 @@ class DiscoveryRuntime:
                     latest_observed_at=latest.observed_at,
                     latest_provider_received_at=latest.provider_received_at,
                     latest_source=source,
-                    latest_confirmed_at=self._weather_confirmed_at.get(normalized_station),
+                    latest_confirmed_at=self._weather_confirmed_at.get((normalized_station, source)),
                 )
             )
 
@@ -3954,54 +3987,8 @@ class DiscoveryRuntime:
             return {"enabled": False}
         return {"enabled": True, **self._distribution.metrics(), **self._distribution.ledger.snapshot()}
 
-    async def _restore_mirror(self) -> None:
-        if self._mirror is None or self._mirror_store is None:
-            return
-        try:
-            payload = await self._mirror_store.load()
-        except (OSError, TypeError, ValueError):
-            logger.exception("Mirror lane checkpoint is invalid; starting fresh")
-            return
-        if payload:
-            self._mirror.ledger = MirrorLedger.restore(payload, self._settings.mirror_budget)
-            logger.info(
-                "Mirror lane restored: %d open positions, %d trades",
-                len(self._mirror.ledger.positions),
-                len(self._mirror.ledger.trades),
-            )
-
-    async def _save_mirror(self) -> None:
-        if self._mirror is None or self._mirror_store is None:
-            return
-        try:
-            await self._mirror_store.save(
-                {**self._mirror.ledger.snapshot(), "checkpointed_at": datetime.now(UTC).isoformat()}
-            )
-        except OSError:
-            logger.exception("Mirror lane checkpoint write failed")
-
-    async def _run_mirror(self) -> None:
-        assert self._mirror is not None
-        cycles = 0
-        while True:
-            try:
-                mirrored = await self._mirror.poll(datetime.now(UTC))
-                cycles += 1
-                if cycles % 20 == 0:
-                    await self._mirror.settle_resolved(datetime.now(UTC))
-                if mirrored or cycles % 10 == 0:
-                    await self._save_mirror()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - keep the lane alive
-                self._mirror.last_error = type(exc).__name__
-                logger.exception("Mirror lane cycle failed")
-            await asyncio.sleep(float(self._settings.mirror_poll_seconds))
-
     def mirror_snapshot(self) -> dict[str, object]:
-        if self._mirror is None:
-            return {"enabled": False}
-        return {"enabled": True, **self._mirror.metrics(), **self._mirror.ledger.snapshot()}
+        return {"enabled": False}
 
     async def _restore_weather_cache(self, now: datetime) -> None:
         """Reload the observation history snapshot written by the previous run.
@@ -4091,23 +4078,28 @@ class DiscoveryRuntime:
                 logger.exception("Weather observation cache snapshot failed")
 
     async def _restore_paper(self) -> None:
-        payload: dict[str, object] | None = None
         try:
             payload = await self._paper_checkpoint.load()
         except (OSError, TypeError, ValueError):
+            self._paper_restore_error = "invalid_local_checkpoint"
             logger.exception("Local paper checkpoint is invalid")
+            return
         if payload is None:
+            if self._paper_checkpoint.has_backup():
+                self._paper_restore_error = "missing_local_checkpoint_with_backup"
+                logger.error("Local paper checkpoint missing while a previous snapshot exists")
+                return
             try:
                 payload = await self._paper_repository.load()
             except Exception as exc:
                 self._paper_persistence_error = type(exc).__name__
+                self._paper_restore_error = "paper_database_restore_unavailable"
                 logger.warning(
-                    "Paper database restore unavailable; using configured bankroll: %s",
+                    "Paper database restore unavailable: %s",
                     type(exc).__name__,
                 )
-        if not payload:
+        if payload is None:
             return
-        self._forecast.restore_usage(payload.get("forecast_usage"))
         try:
             raw_orders = payload.get("orders", [])
             raw_positions = payload.get("positions", [])
@@ -4137,8 +4129,17 @@ class DiscoveryRuntime:
                     payload.get("analytics") if isinstance(payload.get("analytics"), dict) else None
                 ),
             )
-        except (KeyError, TypeError, ValueError):
-            logger.exception("Stored paper state is invalid; starting with configured bankroll")
+            self._forecast.restore_usage(payload.get("forecast_usage"))
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            self._paper_restore_error = "invalid_paper_state"
+            logger.exception("Stored paper state is invalid")
+
+    def _paper_entry_block_reason(self) -> str | None:
+        if self._paper_restore_error is not None:
+            return "paper_restore_unhealthy"
+        if self._paper_checkpoint_error is not None:
+            return "paper_local_checkpoint_unhealthy"
+        return "operator_paused" if self._paper_entries_paused else None
 
     def _paper_persistence_batch(
         self,
@@ -4306,30 +4307,32 @@ class DiscoveryRuntime:
 
         async with self._paper_lock:
             payload = self._paper_checkpoint_payload()
-        checkpoint = {
-            **payload,
-            "checkpointed_at": datetime.now(UTC).isoformat(),
-        }
-        try:
-            async with self._paper_checkpoint_lock:
-                await self._paper_checkpoint.save(checkpoint)
-        except OSError:
-            logger.exception("Forecast usage checkpoint write failed")
+        await self._save_local_paper_checkpoint(payload)
+
+    async def _save_local_paper_checkpoint(self, payload: dict[str, object]) -> None:
+        if self._paper_restore_error is not None:
+            return
+        async with self._paper_checkpoint_lock:
+            now = datetime.now(UTC)
+            try:
+                await self._paper_checkpoint.save({**payload, "checkpointed_at": now.isoformat()})
+            except OSError as exc:
+                self._paper_checkpoint_error = type(exc).__name__
+                self._paper_local_checkpoint_retry_at = now + timedelta(seconds=5)
+                logger.exception("Local paper checkpoint write failed")
+            else:
+                if self._paper_checkpoint_error is not None:
+                    self._paper_force_full_entry_sweep = True
+                self._paper_last_local_checkpoint_at = datetime.now(UTC)
+                self._paper_checkpoint_error = None
+                self._paper_local_checkpoint_retry_at = None
 
     async def _enqueue_persistence(self, batch: _PaperPersistenceBatch) -> None:
         # The portfolio aggregate is tiny and is the only state needed for a
         # safe restart. Persist it locally before treating PostgreSQL as a
         # best-effort audit destination.
         if batch.state is not None:
-            checkpoint = {
-                **batch.state,
-                "checkpointed_at": datetime.now(UTC).isoformat(),
-            }
-            try:
-                async with self._paper_checkpoint_lock:
-                    await self._paper_checkpoint.save(checkpoint)
-            except OSError:
-                logger.exception("Local paper checkpoint write failed")
+            await self._save_local_paper_checkpoint(batch.state)
         while self._paper_persistence_queue.full():
             try:
                 self._paper_persistence_queue.get_nowait()
@@ -4358,6 +4361,17 @@ class DiscoveryRuntime:
                 except asyncio.QueueEmpty:
                     break
             batch = self._merge_persistence_batches(batches)
+            if getattr(self, "_paper_journal", None) is not None:
+                try:
+                    await self._paper_journal.append(
+                        batch.signals, batch.fills,
+                        f"{self._code_revision}/{self._paper_profile_revision}",
+                    )
+                except (OSError, sqlite3.Error) as exc:
+                    self._paper_journal_error = type(exc).__name__
+                    logger.warning("Paper decision journal unavailable: %s", self._paper_journal_error)
+                else:
+                    self._paper_journal_error = None
             retry_delay = 0.25
             consecutive_failures = 0
             while True:
@@ -4765,6 +4779,8 @@ class DiscoveryRuntime:
             and self._paper_forecast_refresh_error
         ):
             shadow_live_blockers.append("forecast_provider_unhealthy")
+        if self._paper_restore_error is not None or self._paper_checkpoint_error is not None:
+            shadow_live_blockers.append("paper_local_checkpoint_unhealthy")
         if self._paper_resolution_error:
             shadow_live_blockers.append("resolution_provider_unhealthy")
         # The adapter is implemented and can be tested independently, but the
@@ -4777,6 +4793,9 @@ class DiscoveryRuntime:
         snapshot = asdict(self._dry_run_execution.snapshot())
         return {
             "mode": ("shadow_live" if self._settings.paper_shadow_live_enabled else "paper"),
+            "code_revision": self._code_revision,
+            "paper_profile_revision": self._paper_profile_revision,
+            "paper_profile": self._paper_profile,
             "ready_for_shadow_live": not shadow_live_blockers,
             "ready_for_live": False,
             "execution_remains_disabled": True,
@@ -5270,31 +5289,7 @@ class DiscoveryRuntime:
                 )
             return "\n".join(lines)
         if command == "/espejo":
-            if self._mirror is None:
-                return "🪞 El carril espejo está apagado."
-            m = self._mirror.metrics()
-            ledger = self._mirror.ledger
-            capture = m["mirror_capture_ratio"]
-            lines = [
-                "<b>🪞 CARRIL ESPEJO · PAPER</b>",
-                f"<code>siguiendo {m['mirror_wallets']}</code>",
-                "━━━━━━━━━━━━━━━━━━",
-                f"💵 Realizado <b>{ledger.realized_pnl:+.2f}</b>"
-                f"  ·  líder en las mismas posiciones {ledger.leader_realized_pnl:+.2f}"
-                + (f"  ·  capturamos <b>{capture:.0%}</b>" if capture is not None else ""),
-                f"📊 Cerradas {m['mirror_closed']} (✅ {m['mirror_wins']} · 🔴 {m['mirror_losses']})"
-                f"  ·  abiertas {m['mirror_open_positions']} (${m['mirror_open_cost']:.0f})"
-                f"  ·  caja ${ledger.cash:.0f}",
-                f"⏭ Saltadas: precio {m['mirror_skipped_price']} · profundidad {m['mirror_skipped_depth']}"
-                f" · presupuesto {m['mirror_skipped_budget']}",
-                "━━━━━━━━━━━━━━━━━━",
-            ]
-            for pos in list(ledger.positions.values())[:12]:
-                lines.append(
-                    f"• {_telegram_text(pos.title[9:70])} · {pos.outcome}  "
-                    f"{pos.shares:.1f} @ {pos.our_avg_price:.2f} (líder {pos.leader_avg_price:.2f}, +{pos.lag_seconds:.0f}s)"
-                )
-            return "\n".join(lines)
+            return "El carril espejo se retiró del motor paper."
         if command == "/ordenes":
             orders = [
                 order
@@ -5350,6 +5345,9 @@ class DiscoveryRuntime:
             elif (
                 self._paper.last_error is not None
                 or paper_cycle_stale
+                or self._paper_restore_error is not None
+                or self._paper_checkpoint_error is not None
+                or bool(self._settings.paper_forecast_ensemble_enabled and self._paper_forecast_refresh_error)
                 or not self._market_stream_connected()
             ):
                 state = "degraded"
@@ -5818,7 +5816,7 @@ class DiscoveryRuntime:
             "paper_weather_source_counts": ",".join(
                 f"{source}:{count}" for source, count in weather_source_counts.most_common()
             ),
-            **(self._mirror.metrics() if self._mirror is not None else {"mirror_enabled": 0}),
+            "mirror_enabled": 0,
             **(self._distribution.metrics() if self._distribution is not None else {"dist_enabled": 0}),
             "paper_sizing_level": self._paper.sizing_level,
             "paper_sizing_multiplier": float(self._paper.sizing_ladder_multiplier()),
@@ -6017,6 +6015,16 @@ class DiscoveryRuntime:
             ),
             "paper_persistence_dropped_batches": (self._paper_persistence_dropped_batches),
             "paper_persistence_error": self._paper_persistence_error,
+            "paper_code_revision": self._code_revision,
+            "paper_profile_revision": self._paper_profile_revision,
+            "paper_journal_error": self._paper_journal_error,
+            "paper_restore_error": self._paper_restore_error,
+            "paper_local_checkpoint_error": self._paper_checkpoint_error,
+            "paper_last_local_checkpoint_at": (
+                self._paper_last_local_checkpoint_at.isoformat()
+                if self._paper_last_local_checkpoint_at is not None else None
+            ),
+            "paper_forecast_enabled": int(self._settings.paper_forecast_ensemble_enabled),
             "paper_last_persisted_at": (
                 self._paper_last_persisted_at.isoformat() if self._paper_last_persisted_at else None
             ),

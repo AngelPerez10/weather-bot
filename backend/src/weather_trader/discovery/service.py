@@ -13,6 +13,7 @@ from weather_trader.domain.models import (
     ResolutionSpec,
     TradeStatus,
 )
+from weather_trader.market_data.fees import parse_taker_fee_rate
 from weather_trader.resolution_rules import ResolutionRulesParser
 
 TEMPERATURE_MARKET = re.compile(
@@ -110,6 +111,7 @@ class MarketDiscoveryService:
             liquidity=self._decimal(raw.get("liquidity")),
             volume=self._decimal(raw.get("volume")),
             volume_24hr=self._decimal(raw.get("volume24hr")),
+            taker_fee_rate=parse_taker_fee_rate(raw),
             closes_at=self._datetime(raw.get("endDate")),
             restricted=restricted,
             accepting_orders=accepting_orders,

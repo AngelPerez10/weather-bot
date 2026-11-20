@@ -4,7 +4,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class PaperSignal(BaseModel):
@@ -26,6 +26,9 @@ class PaperSignal(BaseModel):
     observed_extreme: Decimal
     observed_unit: str
     model_version: str
+    tz: str | None = None
+    market_mid_probability: Decimal | None = Field(default=None, ge=0, le=1)
+    taker_fee_rate: Decimal | None = Field(default=None, ge=0, le=1)
     allowed: bool
     reasons: tuple[str, ...]
     station_id: str = ""
@@ -53,6 +56,9 @@ class PaperSignal(BaseModel):
     projected_exit_seconds: Decimal = Decimal("900")
     provider_delay_seconds: int | None = None
     detection_delay_seconds: int | None = None
+    weather_observed_at: datetime | None = None
+    observation_to_receive_seconds: int | None = None
+    decision_after_receive_seconds: int | None = None
     # Ranking-only preference learned from the reference wallet's local-time
     # distribution. It never bypasses probability, edge, weather or book gates.
     local_time_priority: Decimal = Decimal(0)
@@ -103,7 +109,10 @@ class PaperOrder(BaseModel):
     submitted_at: datetime
     expires_at: datetime
     aggressive_after: datetime | None = None
+    taker_consumed_depth: dict[Decimal, Decimal] = Field(default_factory=dict)
+    taker_only: bool = False
     model_probability: Decimal = Decimal("0.999")
+    taker_fee_rate: Decimal | None = Field(default=None, ge=0, le=1)
     minimum_entry_price: Decimal = Decimal("0.88")
     max_entry_price: Decimal = Decimal("0.98")
     expiry_reason: Literal["maker_ttl_expired", "weather_data_stale"] = (
@@ -160,6 +169,7 @@ class PaperPosition(BaseModel):
     mark_price: Decimal
     unrealized_pnl: Decimal
     entry_fees: Decimal = Decimal(0)
+    taker_fee_rate: Decimal | None = Field(default=None, ge=0, le=1)
     realized_pnl: Decimal = Decimal(0)
     first_exit_completed: bool = False
     # Paper representation of the full GTC SELL posted immediately after an

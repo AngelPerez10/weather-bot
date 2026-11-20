@@ -5243,7 +5243,9 @@ def test_edge_scaled_budget_never_drops_below_the_exchange_minimum_notional() ->
     # matters: the exchange's minimum-notional check downstream uses this
     # same multiplication.
     sizing_price = settings.paper_max_entry_price
-    worst_case_all_in = sizing_price + engine._taker_fee_per_share(sizing_price)
+    from weather_trader.market_data.fees import taker_fee_per_share, weather_taker_rate_at
+
+    worst_case_all_in = sizing_price + taker_fee_per_share(sizing_price, weather_taker_rate_at(now))
     # Allow the same 0.0001-share ROUND_DOWN quantization the code itself
     # applies -- the floored budget was ~$10, not the ~$4.80 the bug would
     # have produced (shares would round down to ~4.87, not ~10.14).

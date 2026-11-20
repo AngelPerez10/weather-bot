@@ -163,6 +163,8 @@ Primero **declinué** marcarla como ganada (mismo argumento de siempre: es histo
 
 ## Arquitectura y fuentes de verdad
 
+- **2026-11-19 — perfil local paper basado en observaciones.** Por decisión del usuario, `backend/scripts/run-local.ps1` desactiva Open-Meteo, usa 250 ms como escenario configurable de latencia taker y limita la pérdida modelada por estación y día al 10% de la banca ajustada por P&L. El runtime ya no carga el carril espejo. La confirmación meteorológica se identifica por estación y proveedor, un print maker no aporta más volumen que el observado y la comisión paper usa la tarifa publicada del mercado cuando está disponible. `paper-audit.sqlite3` registra muestras horarias y cierres sin Postgres. Un error del checkpoint local pausa entradas y `/v1/execution/readiness` muestra la revisión cargada y el perfil no sensible. Esto es preparación en paper/shadow, con live deshabilitado.
+
 - Backend: Python 3.12, FastAPI, SQLAlchemy/asyncpg, WebSocket CLOB y tareas asíncronas en `backend/src/weather_trader/`.
 - Motor y estrategia: `paper/engine.py`, `paper/models.py`, `paper/analytics.py` y `runtime.py`.
 - Datos meteorológicos: `weather/`; mercado y libro: `discovery/` y `market_data/`; ejecución: `execution/`; API/Telegram: `api/app.py` y runtime.

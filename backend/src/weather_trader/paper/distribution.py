@@ -31,7 +31,6 @@ overpriced bin (bid well above our probability); cut a dying bin (p <=
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
@@ -42,6 +41,7 @@ from typing import Any
 
 import httpx
 
+from weather_trader.discovery.gamma import parse_market_resolution
 from weather_trader.market_data import LocalOrderBook
 from weather_trader.signals.temperature_market import (
     QuestionTemperatureRange,
@@ -463,25 +463,24 @@ class DistributionLane:
     # ------------------------------------------------------------- settlement
     async def settle_resolved(self, now: datetime) -> int:
         settled = 0
-        for token_id, pos in list(self.ledger.positions.items()):
+        for pos in list(self.ledger.positions.values()):
             local_now = now.astimezone(_zone_for(pos))
             if local_now.date() <= pos.local_date:
                 continue  # the market day is not over yet
             try:
                 r = await self._client.get(
-                    "https://gamma-api.polymarket.com/markets", params={"condition_ids": pos.condition_id}
+                    f"https://gamma-api.polymarket.com/markets/{pos.market_id}"
                 )
-                g = r.json()
-                market = g[0] if isinstance(g, list) and g else None
-                if not market:
+                r.raise_for_status()
+                payload = r.json()
+                if not isinstance(payload, dict):
                     continue
-                prices = [Decimal(str(x)) for x in json.loads(market["outcomePrices"])]
-                tokens = json.loads(market["clobTokenIds"])
-                px = prices[tokens.index(token_id)]
-            except Exception:  # noqa: BLE001
+                resolution = parse_market_resolution(payload, pos.market_id)
+            except (httpx.HTTPError, ValueError):
                 continue
-            if px >= Decimal("0.99") or px <= Decimal("0.01"):
-                won = px >= Decimal("0.99")
+            px = resolution.outcome_prices.get("yes")
+            if resolution.resolved and px is not None:
+                won = px >= Decimal("0.999")
                 value = pos.shares if won else Decimal(0)
                 self._close(pos, pos.shares, Decimal(1) if won else Decimal(0), value - pos.cost, now,
                             "resolved_win" if won else "resolved_loss", Decimal(1) if won else Decimal(0))

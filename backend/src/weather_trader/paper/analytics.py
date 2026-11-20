@@ -259,7 +259,11 @@ class PaperAnalytics:
         """Return calibrated probability, sample count and absolute correction."""
 
         keys = [_station_key(station_id), _city_key(city), "global"]
-        usable = [self.calibration[key] for key in keys if self.calibration.get(key)]
+        usable = [
+            (self.calibration[key], weight)
+            for key, weight in zip(keys, map(Decimal, ("0.70", "0.20", "0.10")), strict=True)
+            if key in self.calibration and self.calibration[key].count
+        ]
         if not usable:
             return probability, 0, Decimal(0)
         # Station data is most specific; city and global observations provide a
@@ -278,10 +282,8 @@ class PaperAnalytics:
         # real track record (20+ resolutions) can move the full 0.05.
         weighted_rate = Decimal(0)
         total_weight = Decimal(0)
-        samples = 0
-        for index, stats in enumerate(usable):
-            samples += stats.count
-            prior_weight = (Decimal("0.70"), Decimal("0.20"), Decimal("0.10"))[min(index, 2)]
+        samples = max(stats.count for stats, _ in usable)
+        for stats, prior_weight in usable:
             weight = prior_weight * min(Decimal(1), Decimal(stats.count) / Decimal(20))
             if weight:
                 claimed = stats.probability_sum / Decimal(stats.count)
@@ -890,18 +892,14 @@ class PaperAnalytics:
             self._horizon_trial_id_set = set(self.horizon_trial_ids)
 
     def metrics(self) -> dict[str, int | float | None]:
-        calibration_samples = sum(item.count for item in self.calibration.values())
-        calibration_brier = sum(
-            (item.brier_sum for item in self.calibration.values()), Decimal(0)
-        )
-        calibration_count = sum(item.count for item in self.calibration.values())
+        calibration = self.calibration.get("global", CalibrationStats())
         global_stats = self.exits.get("global", ExitStats())
         passive_global_stats = self.passive_exits.get("global", ExitStats())
         metrics: dict[str, int | float | None] = {
-            "calibration_samples": calibration_samples,
+            "calibration_samples": calibration.count,
             "calibration_brier": (
-                float(calibration_brier / Decimal(calibration_count))
-                if calibration_count
+                float(calibration.brier_sum / Decimal(calibration.count))
+                if calibration.count
                 else None
             ),
             "calibration_groups": len(self.calibration),

@@ -20,6 +20,13 @@ from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from weather_trader.discovery.gamma import parse_market_resolution
+from weather_trader.market_data.fees import (
+    LEGACY_WEATHER_TAKER_RATE,
+    taker_fee_per_share,
+    weather_taker_rate_at,
+)
+
 # Probability bins for the reliability table. The top bins are narrow on
 # purpose: the bot only acts at >=0.80, where a 2-point error matters.
 DEFAULT_EDGES: tuple[float, ...] = (0.0, 0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.995, 1.0000001)
@@ -102,34 +109,11 @@ def resolution_from_payload(payload: Mapping[str, object]) -> dict[str, object] 
     it never pollutes the statistics.
     """
 
-    def as_list(raw: object) -> list[object]:
-        if isinstance(raw, list):
-            return raw
-        if isinstance(raw, str):
-            import json
-
-            try:
-                parsed = json.loads(raw)
-            except ValueError:
-                return []
-            return parsed if isinstance(parsed, list) else []
-        return []
-
-    labels = as_list(payload.get("outcomes"))
-    raw_prices = as_list(payload.get("outcomePrices"))
-    if payload.get("closed") is not True or len(labels) < 2 or len(labels) != len(raw_prices):
+    result = parse_market_resolution(payload)
+    if not result.resolved:
         return None
-    prices: list[Decimal] = []
-    for raw in raw_prices:
-        price = _decimal(raw)
-        if price is None or price < 0 or price > 1:
-            return None
-        prices.append(price)
-    winners = [i for i, price in enumerate(prices) if price >= Decimal("0.999")]
-    losers = [i for i, price in enumerate(prices) if price <= Decimal("0.001")]
-    if len(winners) != 1 or len(losers) != len(prices) - 1:
-        return None
-    return {"market_id": str(payload.get("id") or ""), "winner": str(labels[winners[0]])}
+    winner = next(label for label, price in result.outcome_prices.items() if price >= Decimal("0.999"))
+    return {"market_id": result.market_id, "winner": winner.title()}
 
 
 def dedupe_hourly(rows: Iterable[Mapping[str, object]]) -> list[Mapping[str, object]]:
@@ -163,7 +147,11 @@ class Outcome:
     def fee(self) -> Decimal:
         if self.ask is None:
             return Decimal(0)
-        return Decimal("0.05") * self.ask * (Decimal(1) - self.ask)
+        rate = _decimal(self.row.get("taker_fee_rate"))
+        if rate is None or not Decimal(0) <= rate <= Decimal(1):
+            at = parse_time(self.row.get("generated_at"))
+            rate = weather_taker_rate_at(at) if at is not None else LEGACY_WEATHER_TAKER_RATE
+        return taker_fee_per_share(self.ask, rate)
 
     @property
     def per_share_pnl(self) -> Decimal | None:
@@ -194,7 +182,7 @@ def join_outcomes(
     return outcomes
 
 
-def wilson_interval(wins: int, total: int, z: float = 1.96) -> tuple[float, float]:
+def wilson_interval(wins: float, total: int, z: float = 1.96) -> tuple[float, float]:
     """95% Wilson interval for a hit rate; wide on purpose for small samples."""
     if total <= 0:
         return (0.0, 1.0)
@@ -215,6 +203,7 @@ class GroupStats:
     roi: float | None  # flat 1-share stakes, fees included, over priced rows
     low: float
     high: float
+    weather_events: int = 0
 
     @property
     def hit_rate(self) -> float:
@@ -230,10 +219,21 @@ def summarize(label: str, outcomes: Sequence[Outcome]) -> GroupStats:
     n = len(outcomes)
     wins = sum(1 for item in outcomes if item.won)
     pnls = [item.per_share_pnl for item in outcomes]
-    cost = [item.ask for item, pnl in zip(outcomes, pnls, strict=True) if pnl is not None and item.ask]
+    cost = [
+        item.ask + item.fee for item, pnl in zip(outcomes, pnls, strict=True)
+        if pnl is not None and item.ask is not None
+    ]
     total_cost = sum(cost, Decimal(0))
     total_pnl = sum((pnl for pnl in pnls if pnl is not None), Decimal(0))
-    low, high = wilson_interval(wins, n)
+    # Hourly repeats and adjacent outcomes from a station's daily extreme do
+    # not provide independent observations. Use the event count as the sample
+    # size for a conservative approximate interval around the quoted hit rate.
+    weather_events = len({
+        (item.row.get("station_id") or item.row.get("city") or item.row.get("market_id"),
+         item.row.get("target_date"), lane_of(str(item.row.get("title", ""))))
+        for item in outcomes
+    })
+    low, high = wilson_interval(wins / n * weather_events if n else 0, weather_events)
     return GroupStats(
         label=label,
         n=n,
@@ -243,6 +243,7 @@ def summarize(label: str, outcomes: Sequence[Outcome]) -> GroupStats:
         roi=float(total_pnl / total_cost) if total_cost > 0 else None,
         low=low,
         high=high,
+        weather_events=weather_events,
     )
 
 
@@ -273,6 +274,20 @@ def brier(outcomes: Sequence[Outcome]) -> float | None:
         return None
     return sum((item.probability - (1.0 if item.won else 0.0)) ** 2 for item in outcomes) / len(
         outcomes
+    )
+
+
+def paired_brier(outcomes: Sequence[Outcome], field: str) -> tuple[int, float, float] | None:
+    pairs = [
+        (item, float(value)) for item in outcomes
+        if (value := _decimal(item.row.get(field))) is not None and 0 <= value <= 1
+    ]
+    if not pairs:
+        return None
+    return (
+        len(pairs),
+        sum((item.probability - int(item.won)) ** 2 for item, _ in pairs) / len(pairs),
+        sum((value - int(item.won)) ** 2 for item, value in pairs) / len(pairs),
     )
 
 

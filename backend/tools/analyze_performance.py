@@ -43,26 +43,17 @@ from weather_trader.analysis.performance import (
     lane_of,
     local_hour,
     near_misses,
+    paired_brier,
     parse_time,
     reliability,
     resolution_from_payload,
     summarize,
 )
+from weather_trader.analysis.decision_journal import PaperDecisionJournal, SIGNAL_FIELDS
 
 TIMEOUT = 20.0
 HEADERS = {"Accept": "application/json", "User-Agent": "weather-trader-analysis/1.0"}
 GAMMA = "https://gamma-api.polymarket.com"
-# Fields worth keeping. The raw signal carries ~60 microstructure fields that
-# do not matter for calibration; dropping them keeps a day of data to a few MB.
-KEEP = (
-    "signal_id", "market_id", "token_id", "title", "city", "target_date", "outcome",
-    "generated_at", "model_probability", "raw_model_probability", "ask_price", "net_edge",
-    "allowed", "reasons", "station_id", "observed_extreme", "observed_unit", "model_version",
-    "first_mover_tier", "probabilistic_entry", "sealed_maker_entry", "hold_to_resolution_entry",
-    "single_source_monotonic_entry", "calibration_samples", "weather_age_seconds",
-)
-
-
 def data_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA")
     root = Path(base) if base else Path.home() / ".local" / "share"
@@ -91,6 +82,16 @@ def read_jsonl(path: Path) -> Iterator[dict[str, object]]:
                 continue  # a torn last line from an interrupted write
             if isinstance(row, dict):
                 yield row
+
+
+def read_signals(args: argparse.Namespace) -> Iterator[dict[str, object]]:
+    directory = data_dir()
+    journal = PaperDecisionJournal(args.journal or directory.parent / "paper-audit.sqlite3")
+    for rows in (read_jsonl(directory / "signals.jsonl"), journal.read_signals()):
+        for row in rows:
+            if args.revision and row.get("runtime_revision") != args.revision:
+                continue
+            yield row
 
 
 def append_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
@@ -144,8 +145,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 previous = last_seen.get(token)
                 if previous is not None and (moment - previous).total_seconds() < args.min_gap:
                     continue
-                row = {key: signal.get(key) for key in KEEP}
-                row["tz"] = zones.get(str(signal.get("market_id")))
+                row = {key: signal.get(key) for key in SIGNAL_FIELDS}
+                row["tz"] = row["tz"] or zones.get(str(signal.get("market_id")))
                 stored.append(row)
                 last_seen[token] = moment
         append_jsonl(path, stored)
@@ -160,7 +161,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     cutoff = (datetime.now(UTC) - timedelta(days=1)).date().isoformat()
     wanted = {
         str(row["market_id"])
-        for row in read_jsonl(directory / "signals.jsonl")
+        for row in read_signals(args)
         if str(row.get("target_date") or "9999") <= cutoff
     }
     path = directory / "resolutions.jsonl"
@@ -208,11 +209,11 @@ def print_table(title: str, stats: list[GroupStats], min_n: int) -> None:
     if not rows:
         print(f"  (ningún grupo con al menos {min_n} señales)")
         return
-    print(f"  {'grupo':<42}{'n':>6}{'dijo':>8}{'acertó':>8}{'IC 95%':>16}{'dif':>8}{'ROI*':>9}")
+    print(f"  {'grupo':<42}{'n':>6}{'eventos':>8}{'dijo':>8}{'acertó':>8}{'IC aprox.':>16}{'dif':>8}{'ROI*':>9}")
     for item in rows:
         interval = f"{item.low * 100:.0f}-{item.high * 100:.0f}%"
         print(
-            f"  {item.label[:41]:<42}{item.n:>6}{pct(item.mean_probability):>8}"
+            f"  {item.label[:41]:<42}{item.n:>6}{item.weather_events:>8}{pct(item.mean_probability):>8}"
             f"{pct(item.hit_rate):>8}{interval:>16}{item.gap * 100:>+7.1f}%{pct(item.roi):>9}"
         )
     hidden = len(stats) - len(rows)
@@ -222,7 +223,7 @@ def print_table(title: str, stats: list[GroupStats], min_n: int) -> None:
 
 def cmd_report(args: argparse.Namespace) -> int:
     directory = data_dir()
-    signals = list(read_jsonl(directory / "signals.jsonl"))
+    signals = list(read_signals(args))
     winners = {
         str(row["market_id"]): str(row["winner"])
         for row in read_jsonl(directory / "resolutions.jsonl")
@@ -249,6 +250,12 @@ def cmd_report(args: argparse.Namespace) -> int:
         )
     score = brier(outcomes)
     print(f"Brier global: {score:.4f}  (0 = perfecto; 0.25 = no sabe nada)")
+    for field, label in (("raw_model_probability", "probabilidad bruta"),
+                         ("market_mid_probability", "precio medio del libro")):
+        scores = paired_brier(outcomes, field)
+        if scores is not None:
+            count, model, baseline = scores
+            print(f"Brier en {count} señales comparables: calibrado {model:.4f} / {label} {baseline:.4f}")
     print(
         "* ROI = ganancia por dólar arriesgado comprando al precio guardado y esperando el pago, "
         "con comisión. 'dif' = acertó − dijo (negativo = el modelo se pasó de confiado)."
@@ -302,10 +309,13 @@ def cmd_report(args: argparse.Namespace) -> int:
         by_reason(candidates),
         args.min_n,
     )
-    try:
-        trades = fetch(f"{args.api}/v1/paper/trades")
-    except (urllib.error.URLError, TimeoutError, ValueError):
-        trades = None
+    journal = PaperDecisionJournal(args.journal or directory.parent / "paper-audit.sqlite3")
+    trades = list(journal.read_trades()) if not args.revision else []
+    if not trades and not args.revision:
+        try:
+            trades = fetch(f"{args.api}/v1/paper/trades")
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            trades = None
     if isinstance(trades, list) and trades:
         wins = sum(1 for t in trades if float(str(t.get("pnl", 0))) > 0)
         total = sum(float(str(t.get("pnl", 0))) for t in trades)
@@ -316,7 +326,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 def cmd_funnel(args: argparse.Namespace) -> int:
     """Which gates stand between a positive-edge signal and a bet?"""
     directory = data_dir()
-    rows = dedupe_hourly(read_jsonl(directory / "signals.jsonl"))
+    rows = dedupe_hourly(read_signals(args))
     winners = {
         str(row["market_id"]): str(row["winner"])
         for row in read_jsonl(directory / "resolutions.jsonl")
@@ -358,6 +368,8 @@ def main() -> int:
             stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--api", default="http://127.0.0.1:8080")
+    parser.add_argument("--journal", type=Path, help="ruta del registro SQLite si se usa otro DataDir")
+    parser.add_argument("--revision", help="filtra señales por revisión de código/perfil")
     sub = parser.add_subparsers(dest="command", required=True)
     collect = sub.add_parser("collect")
     collect.add_argument("--loop", type=int, default=0, help="repetir cada N segundos (0 = una vez)")

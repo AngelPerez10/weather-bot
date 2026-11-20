@@ -38,7 +38,8 @@ completa.
   = alguien tomó un ask (liquidez para un taker); **SELL** = alguien vendió contra
   una puja (liquidez para un maker que ya estuviera puesto).
 - Los prints no son un libro: cada fill está acotado a `tamaño × captura`
-  (1, 0.5, 0.25) y al presupuesto por mercado. Comisión taker 0.05·p·(1−p).
+  (1, 0.5, 0.25) y al presupuesto por mercado. La comisión taker se estima con
+  el coeficiente histórico de clima vigente en la fecha de cada fill.
 - `near` sólo compra en los 15 min siguientes a la señal: los prints posteriores
   existen en parte *porque* el resultado se aclaró, y usarlos filtra el futuro
   (en la prueba de 2 días inflaba el resultado de ~$30/día a ~$650/día).

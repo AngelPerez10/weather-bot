@@ -12,10 +12,17 @@ from zoneinfo import ZoneInfo
 from weather_trader.config import Settings
 from weather_trader.domain.models import HKO_STATION_ID, DiscoveredMarket, ResolutionSpec
 from weather_trader.market_data import LocalOrderBook, MarketTrade
+from weather_trader.market_data.fees import (
+    LEGACY_WEATHER_TAKER_RATE,
+    taker_fee_per_share,
+    weather_taker_rate_at,
+)
+from weather_trader.risk.temperature_exposure import TemperatureExposure, worst_temperature_loss
 from weather_trader.signals.gate import EntrySignalGate, SignalInput
 from weather_trader.signals.intraday_model import IntradayMaximumNoModel
 from weather_trader.signals.temperature_market import (
     QuestionTemperatureRange,
+    TemperatureQuestionParser,
     _effective_buffer,
     celsius_to_unit,
     yes_is_monotonically_certain,
@@ -389,6 +396,7 @@ class PaperTradingEngine:
         trades: list[MarketTrade] | None = None,
         *,
         allow_new_entries: bool = True,
+        entry_block_reason: str = "operator_paused",
     ) -> tuple[bool, tuple[PaperSignal, ...]]:
         """React to one WebSocket update without waiting for the REST cycle.
 
@@ -412,18 +420,18 @@ class PaperTradingEngine:
         self._arm_exit_orders(books, decision_time)
         self._process_resting_exits(books, decision_time, market_trades)
         self._mark_and_exit(books, decision_time, candidates_by_token)
-        self._process_orders(
-            books,
-            decision_time,
-            market_trades,
-            cancel_missing_books=False,
-            candidates_by_token=candidates_by_token,
-        )
-        new_order_ids = (
-            self._evaluate_entries(candidates, decision_time)
-            if allow_new_entries
-            else set()
-        )
+        if allow_new_entries:
+            self._process_orders(
+                books,
+                decision_time,
+                market_trades,
+                cancel_missing_books=False,
+                candidates_by_token=candidates_by_token,
+            )
+            new_order_ids = self._evaluate_entries(candidates, decision_time)
+        else:
+            self._cancel_open_entry_orders(entry_block_reason)
+            new_order_ids = set()
         self._process_new_orders_and_exit(
             books, decision_time, new_order_ids, candidates_by_token
         )
@@ -992,7 +1000,7 @@ class PaperTradingEngine:
             self.cash,
             self.realized_pnl,
             tuple(
-                (order_id, order.status, order.remaining_shares)
+                (order_id, order.status, order.remaining_shares, order.taker_consumed_depth)
                 for order_id, order in self.orders.items()
             ),
             tuple(
@@ -1234,6 +1242,9 @@ class PaperTradingEngine:
         now: datetime,
         forced_reasons: tuple[str, ...] = (),
     ) -> PaperSignal:
+        fee_rate = candidate.market.taker_fee_rate
+        if fee_rate is None:
+            fee_rate = weather_taker_rate_at(now)
         primary = candidate.primary_extrema
         primary_fetch_age = (
             max(
@@ -1663,11 +1674,11 @@ class PaperTradingEngine:
         ):
             source_reasons.append("ensemble_sanity_veto_uncorroborated_reading")
         min_edge = self._min_edge_for(probability)
-        sealed_maker_ceiling = self._sealed_maker_ceiling(probability, min_edge)
+        sealed_maker_ceiling = self._sealed_maker_ceiling(probability, min_edge, fee_rate)
         maker_quote = self._maker_limit(
             candidate.book,
             candidate.tick_size,
-            self._maker_ceiling(monotonic_confirmation, probability, min_edge),
+            self._maker_ceiling(monotonic_confirmation, probability, min_edge, fee_rate),
         )
         anomaly_maker_quote = bool(
             monotonic_confirmation
@@ -1756,10 +1767,11 @@ class PaperTradingEngine:
             if authoritative_extrema.latest_provider_received_at is not None
             else None
         )
-        source_received_at = authoritative_extrema.latest_provider_received_at or weather_timestamp
-        detection_delay_seconds = max(
-            0,
-            int((authoritative_extrema.latest_received_at - source_received_at).total_seconds()),
+        provider_at = authoritative_extrema.latest_provider_received_at
+        detection_delay_seconds = (
+            int((authoritative_extrema.latest_received_at - provider_at).total_seconds())
+            if provider_at is not None and weather_timestamp <= provider_at <= authoritative_extrema.latest_received_at
+            else None
         )
         arrival_age_seconds = max(
             0,
@@ -1796,19 +1808,7 @@ class PaperTradingEngine:
         spread = candidate.book.spread
         bid_depth = candidate.book.cumulative_depth("BUY", 5)
         final_exit_depth = candidate.book.bid_depth_at_or_above(self._settings.paper_exit_final)
-        now_timestamp_ms = int(now.timestamp() * 1000)
-        book_freshness_ms = candidate.book.validated_at_ms or candidate.book.received_at_ms
-        if book_freshness_ms is None or book_freshness_ms > now_timestamp_ms + 1000:
-            # Deterministic backtests may replay an exchange snapshot whose
-            # decision clock predates the wall-clock receipt time.
-            book_freshness_ms = candidate.book.timestamp_ms
-        book_age_ms = (
-            now_timestamp_ms - book_freshness_ms if book_freshness_ms is not None else None
-        )
-        entry_book_fresh = bool(
-            book_age_ms is not None
-            and -1000 <= book_age_ms <= self._settings.paper_entry_book_max_age_seconds * 1000
-        )
+        entry_book_fresh = self._fresh_entry_book_timestamp(candidate.book, now) is not None
         gate = (
             self._high_confidence_gate
             if probability >= self._settings.paper_high_confidence_min_probability
@@ -1845,7 +1845,7 @@ class PaperTradingEngine:
             model_probability=probability,
             # Entry selection is evaluated at executable liquidity.
             ask_price=reference_price,
-            fees=self._taker_fee_per_share(reference_price),
+            fees=taker_fee_per_share(reference_price, fee_rate),
             expected_slippage=Decimal(0),
             adverse_selection_penalty=self._SIGNAL_ADVERSE_SELECTION_PENALTY,
             data_uncertainty_penalty=self._SIGNAL_DATA_UNCERTAINTY_PENALTY,
@@ -2047,7 +2047,8 @@ class PaperTradingEngine:
             if self._settings.paper_require_monotonic_confirmation:
                 reasons.append("monotonic_confirmation_required")
             if candidate.forecast is None:
-                reasons.append("ensemble_forecast_unavailable")
+                if self._settings.paper_forecast_ensemble_enabled:
+                    reasons.append("ensemble_forecast_unavailable")
             elif not forecast_window_open:
                 reasons.append("ensemble_local_entry_window_not_open")
             elif candidate.forecast.member_count < self._settings.paper_forecast_min_members:
@@ -2064,9 +2065,9 @@ class PaperTradingEngine:
         fast_exit_ready = final_exit_depth >= candidate.min_order_size
         round_trip_net = (
             self._settings.paper_exit_final
-            - self._exit_fee_per_share(self._settings.paper_exit_final)
+            - taker_fee_per_share(self._settings.paper_exit_final, fee_rate)
             - reference_price
-            - self._taker_fee_per_share(reference_price)
+            - taker_fee_per_share(reference_price, fee_rate)
         )
         # A sealed-maker quote is priced (via `_sealed_maker_ceiling`) against
         # true settlement, not a forced 0.99 flip -- `reprice_and_exit` holds
@@ -2077,9 +2078,8 @@ class PaperTradingEngine:
         # is 0 by construction).
         round_trip_net_vs_settlement = (
             Decimal(1)
-            - self._exit_fee_per_share(Decimal(1))
             - reference_price
-            - self._taker_fee_per_share(reference_price)
+            - taker_fee_per_share(reference_price, fee_rate)
         )
         # Hold-to-resolution: the daily extreme is sealed, so the outcome is a
         # physical fact. A thin/wide book is only an exit-speed risk here -- the
@@ -2496,6 +2496,9 @@ class PaperTradingEngine:
             target_date=candidate.spec.local_date or candidate.extrema.local_date,
             outcome=candidate.outcome,
             generated_at=now,
+            tz=candidate.spec.timezone,
+            market_mid_probability=(bid + ask) / 2 if bid is not None and ask is not None else None,
+            taker_fee_rate=fee_rate,
             model_probability=probability,
             ask_price=reference_price,
             fair_price=decision.fair_price,
@@ -2546,6 +2549,9 @@ class PaperTradingEngine:
             projected_exit_seconds=projected_exit_seconds,
             provider_delay_seconds=provider_delay_seconds,
             detection_delay_seconds=detection_delay_seconds,
+            weather_observed_at=authoritative_extrema.latest_observed_at,
+            observation_to_receive_seconds=observation_lag_seconds,
+            decision_after_receive_seconds=arrival_age_seconds,
             local_time_priority=local_time_priority,
             first_mover_observation=first_mover_observation,
             observation_source=authoritative_extrema.latest_source or "",
@@ -2822,6 +2828,9 @@ class PaperTradingEngine:
             if elapsed < self._settings.paper_probabilistic_entry_min_interval_seconds:
                 return None
         ask = candidate.book.best_ask
+        fee_rate = signal.taker_fee_rate
+        if fee_rate is None:
+            fee_rate = weather_taker_rate_at(now)
         limit = self._maker_limit(
             candidate.book,
             candidate.tick_size,
@@ -2829,6 +2838,7 @@ class PaperTradingEngine:
                 signal.sealed_maker_entry,
                 signal.model_probability,
                 self._min_edge_for(signal.model_probability),
+                fee_rate,
             ),
         )
         if limit is None or limit <= 0 or (ask is not None and limit >= ask):
@@ -2932,6 +2942,7 @@ class PaperTradingEngine:
                 else self._max_order_notional()
             ),
             self._available_to_deploy(),
+            self._station_day_headroom(signal),
             max(
                 Decimal(0),
                 self._settings.paper_max_city_notional * self._bankroll_scale()
@@ -2977,7 +2988,7 @@ class PaperTradingEngine:
         min_tradeable_notional = max(
             applicable_min_notional,
             candidate.min_order_size
-            * (sizing_reference_price + self._taker_fee_per_share(sizing_reference_price)),
+            * (sizing_reference_price + taker_fee_per_share(sizing_reference_price, fee_rate)),
         )
         # An anomaly entry prices against a resting maker `limit`, not the
         # generic fair_price-minus-ask `net_edge` edge-scaling reads -- same
@@ -3017,9 +3028,9 @@ class PaperTradingEngine:
         }
         forecast_round_trip_net = (
             self._settings.paper_exit_final
-            - self._exit_fee_per_share(self._settings.paper_exit_final)
+            - taker_fee_per_share(self._settings.paper_exit_final, fee_rate)
             - (ask if ask is not None else Decimal(1))
-            - self._taker_fee_per_share(ask if ask is not None else Decimal(1))
+            - taker_fee_per_share(ask if ask is not None else Decimal(1), fee_rate)
         )
         forecast_flash_ready = bool(
             self._settings.paper_forecast_flash_entry
@@ -3060,9 +3071,8 @@ class PaperTradingEngine:
         # settlement round-trip clearing paper_sealed_settlement_min_net_edge.
         settlement_round_trip_net = (
             Decimal(1)
-            - self._exit_fee_per_share(Decimal(1))
             - (ask if ask is not None else Decimal(1))
-            - self._taker_fee_per_share(ask if ask is not None else Decimal(1))
+            - taker_fee_per_share(ask if ask is not None else Decimal(1), fee_rate)
         )
         # `entry_depth` above stops at paper_max_entry_price (~0.985); this lane
         # deliberately reaches past it to the ~0.99 offer it intends to take.
@@ -3108,7 +3118,7 @@ class PaperTradingEngine:
             or sealed_settlement_taker
         )
         if immediate_entry and ask is not None:
-            entry_all_in_price = ask + self._taker_fee_per_share(ask)
+            entry_all_in_price = ask + taker_fee_per_share(ask, fee_rate)
             executable_capacity = (
                 fast_capacity
                 if fast_exit_ready
@@ -3136,7 +3146,7 @@ class PaperTradingEngine:
             if self._settings.paper_require_fast_exit_liquidity:
                 return None
             sizing_price = limit if anomaly_entry else self._settings.paper_max_entry_price
-            maximum_all_in_price = sizing_price + self._taker_fee_per_share(sizing_price)
+            maximum_all_in_price = sizing_price + taker_fee_per_share(sizing_price, fee_rate)
             shares = (budget / maximum_all_in_price).quantize(
                 Decimal("0.0001"), rounding=ROUND_DOWN
             )
@@ -3209,7 +3219,7 @@ class PaperTradingEngine:
                 None
                 if anomaly_entry and not monotonic_flash_ready
                 else (
-                    now
+                    now + timedelta(milliseconds=self._settings.paper_taker_simulation_latency_ms)
                     if immediate_entry
                     else now
                     + timedelta(
@@ -3221,11 +3231,13 @@ class PaperTradingEngine:
                     )
                 )
             ),
+            taker_only=immediate_entry,
             model_probability=signal.model_probability,
+            taker_fee_rate=fee_rate,
             minimum_entry_price=style_floor,
             max_entry_price=(
                 limit
-                if (anomaly_entry or sealed_settlement_taker)
+                if (anomaly_entry or immediate_entry)
                 else self._settings.paper_max_entry_price
             ),
             expiry_reason=expiry_reason,
@@ -3304,6 +3316,22 @@ class PaperTradingEngine:
                 continue
             if order.side != "BUY" or order.purpose != "ENTRY":
                 continue
+            if (
+                not order.monotonic_at_submit
+                and not self._settings.paper_forecast_ensemble_enabled
+                and self._settings.paper_require_monotonic_confirmation
+            ):
+                self.orders[order_id] = order.model_copy(update={
+                    "status": "CANCELLED", "cancel_reason": "forecast_entries_disabled",
+                })
+                continue
+            current_candidate = (candidates_by_token or {}).get(order.token_id)
+            if current_candidate is not None:
+                rate = current_candidate.market.taker_fee_rate
+                if rate is None:
+                    rate = weather_taker_rate_at(now)
+                if order.taker_fee_rate != rate:
+                    order = order.model_copy(update={"taker_fee_rate": rate})
             expired = now >= order.expires_at
             book = books.get(order.token_id)
             if expired and (book is None or not book.synchronized):
@@ -3325,7 +3353,7 @@ class PaperTradingEngine:
                 pull_reason = self._revalidate_resting_entry(
                     order,
                     book,
-                    (candidates_by_token or {}).get(order.token_id),
+                    current_candidate,
                 )
                 if pull_reason is not None:
                     self.orders[order_id] = order.model_copy(
@@ -3335,7 +3363,7 @@ class PaperTradingEngine:
             current_level = book.bids.get(order.limit_price, Decimal(0))
             queue = order.queue_ahead_shares
             executable = Decimal(0)
-            for trade in trades:
+            for trade in (() if order.taker_only else trades):
                 if (
                     trade.token_id != order.token_id
                     or trade.side != "SELL"
@@ -3350,9 +3378,11 @@ class PaperTradingEngine:
                 ):
                     continue
                 if trade.price < order.limit_price:
-                    executable = order.remaining_shares
+                    # The print crossed our price level, but only its reported
+                    # size is evidence of liquidity available to the paper order.
+                    executable += trade.size
                     queue = Decimal(0)
-                    break
+                    continue
                 queue_consumed = min(queue, trade.size)
                 queue -= queue_consumed
                 executable += max(Decimal(0), trade.size - queue_consumed)
@@ -3366,18 +3396,31 @@ class PaperTradingEngine:
             ):
                 filled = Decimal(0)
             remaining_after_maker = order.remaining_shares - filled
+            consumed_depth = order.taker_consumed_depth
+            book_confirmed_ms = self._fresh_entry_book_timestamp(book, now)
             if (
                 remaining_after_maker > 0
                 and not expired
                 and order.aggressive_after is not None
                 and now >= order.aggressive_after
+                and book_confirmed_ms is not None
+                and (
+                    not self._settings.paper_taker_simulation_latency_ms
+                    or book_confirmed_ms >= int(order.aggressive_after.timestamp() * 1000)
+                )
             ):
-                for price, available in sorted(book.asks.items()):
+                # A new heartbeat, or a change at another price, does not
+                # replenish the shares already consumed at this ask level.
+                consumed_depth = {
+                    price: min(consumed, book.asks[price])
+                    for price, consumed in consumed_depth.items() if price in book.asks
+                }
+                for price, level_size in sorted(book.asks.items()):
                     if price > order.max_entry_price:
                         break
                     if price < order.minimum_entry_price:
                         continue
-                    fee = self._taker_fee_per_share(price)
+                    fee = taker_fee_per_share(price, self._order_fee_rate(order))
                     net_edge = order.model_probability - price - fee - Decimal("0.003")
                     high_confidence = (
                         order.model_probability
@@ -3393,8 +3436,11 @@ class PaperTradingEngine:
                         or net_edge < required_edge
                     ):
                         continue
+                    available = level_size - consumed_depth.get(price, Decimal(0))
                     taker_shares = min(remaining_after_maker, available)
-                    if taker_shares <= 0 or not self._fill_entry(
+                    if taker_shares <= 0:
+                        continue
+                    if not self._fill_entry(
                         order,
                         taker_shares,
                         price,
@@ -3404,6 +3450,7 @@ class PaperTradingEngine:
                         break
                     filled += taker_shares
                     remaining_after_maker -= taker_shares
+                    consumed_depth[price] = consumed_depth.get(price, Decimal(0)) + taker_shares
                     if remaining_after_maker <= 0:
                         break
             remaining = order.remaining_shares - filled
@@ -3412,6 +3459,7 @@ class PaperTradingEngine:
                 "remaining_shares": remaining,
                 "queue_ahead_shares": queue,
                 "last_level_size": current_level,
+                "taker_consumed_depth": consumed_depth,
                 "status": status,
             }
             if expired and status != "FILLED":
@@ -3419,6 +3467,18 @@ class PaperTradingEngine:
                 update["status"] = "EXPIRED"
                 update["cancel_reason"] = order.expiry_reason
             self.orders[order_id] = order.model_copy(update=update)
+
+    def _fresh_entry_book_timestamp(self, book: LocalOrderBook, now: datetime) -> int | None:
+        now_ms = int(now.timestamp() * 1000)
+        received_ms = book.validated_at_ms or book.received_at_ms
+        if received_ms is None or received_ms > now_ms + 1000:
+            received_ms = book.timestamp_ms
+        if (
+            received_ms is not None
+            and -1000 <= now_ms - received_ms <= self._settings.paper_entry_book_max_age_seconds * 1000
+        ):
+            return received_ms
+        return None
 
     def _fill_entry(
         self,
@@ -3429,7 +3489,7 @@ class PaperTradingEngine:
         *,
         taker: bool,
     ) -> bool:
-        fee = shares * self._taker_fee_per_share(price) if taker else Decimal(0)
+        fee = shares * taker_fee_per_share(price, self._order_fee_rate(order)) if taker else Decimal(0)
         cost = shares * price + fee
         if cost > self.cash:
             return False
@@ -3452,6 +3512,7 @@ class PaperTradingEngine:
                 mark_price=price,
                 unrealized_pnl=Decimal(0),
                 entry_fees=fee,
+                taker_fee_rate=order.taker_fee_rate,
                 station_id=order.station_id,
                 model_probability=order.model_probability,
                 quick_exit_probability=order.quick_exit_probability,
@@ -3601,6 +3662,7 @@ class PaperTradingEngine:
                     target,
                     now,
                     "full_gtc_exit_0.99",
+                    taker=False,
                 )
                 closed += 1
             elif queue != position.exit_queue_ahead_shares:
@@ -3683,6 +3745,13 @@ class PaperTradingEngine:
             book = books.get(position.token_id)
             if book is None or not book.synchronized:
                 continue
+            candidate = (candidates_by_token or {}).get(position.token_id)
+            if candidate is not None:
+                rate = candidate.market.taker_fee_rate
+                if rate is None:
+                    rate = weather_taker_rate_at(now)
+                if position.taker_fee_rate != rate:
+                    position = position.model_copy(update={"taker_fee_rate": rate})
             target = position.exit_order_price
             best_bid = book.best_bid
             best_ask = book.best_ask
@@ -3698,7 +3767,7 @@ class PaperTradingEngine:
                 update={
                     "mark_price": mark,
                     "unrealized_pnl": position.shares * mark
-                    - self._exit_fee(position.shares, mark)
+                    - self._exit_fee(position, position.shares, mark, now)
                     - position.cost_basis,
                     "best_bid": best_bid,
                     "best_ask": best_ask,
@@ -3749,11 +3818,6 @@ class PaperTradingEngine:
             # Falls back to the normal price-based behavior whenever no
             # candidate is available this cycle (e.g. reprice_and_exit's
             # books-only path) so the position is never left unprotected.
-            candidate = (
-                candidates_by_token.get(position.token_id)
-                if candidates_by_token is not None
-                else None
-            )
             data_still_supports_entry = bool(
                 candidate is not None
                 and self._position_data_still_supports_outcome(candidate)
@@ -3980,12 +4044,14 @@ class PaperTradingEngine:
         price: Decimal,
         now: datetime,
         reason: str,
+        *,
+        taker: bool = True,
     ) -> None:
         if shares <= 0:
             return
         allocated_cost = position.cost_basis * shares / position.shares
         allocated_entry_fee = position.entry_fees * shares / position.shares
-        exit_fee = self._exit_fee(shares, price)
+        exit_fee = self._exit_fee(position, shares, price, now) if taker else Decimal(0)
         proceeds = shares * price - exit_fee
         pnl = proceeds - allocated_cost
         self.cash += proceeds
@@ -4051,7 +4117,7 @@ class PaperTradingEngine:
                     "entry_fees": remaining_entry_fees,
                     "mark_price": price,
                     "unrealized_pnl": remaining * price
-                    - self._exit_fee(remaining, price)
+                    - self._exit_fee(position, remaining, price, now)
                     - remaining_cost,
                     "realized_pnl": position.realized_pnl + pnl,
                     "first_exit_completed": True,
@@ -4496,23 +4562,46 @@ class PaperTradingEngine:
 
     def _reserved_cost(self, order: PaperOrder) -> Decimal:
         price = max(order.limit_price, order.max_entry_price)
-        return order.remaining_shares * (price + self._taker_fee_per_share(price))
+        return order.remaining_shares * (price + taker_fee_per_share(price, self._order_fee_rate(order)))
 
-    def _exit_fee(self, shares: Decimal, price: Decimal) -> Decimal:
-        return (
-            shares * self._taker_fee_per_share(price)
-            if self._settings.paper_charge_exit_taker_fee
-            else Decimal(0)
-        )
+    def _station_day_headroom(self, signal: PaperSignal) -> Decimal:
+        fraction = self._settings.paper_station_day_loss_fraction
+        if not fraction:
+            return self._deploy_limit()
+        parser = TemperatureQuestionParser()
+        exposures: list[TemperatureExposure] = []
+        for position in self.positions.values():
+            if position.target_date == signal.target_date and (
+                (signal.station_id and position.station_id == signal.station_id)
+                or position.city == signal.city
+            ):
+                exposures.append(TemperatureExposure(
+                    parser.parse(position.title), position.outcome, position.shares, position.cost_basis
+                ))
+        for order in self.orders.values():
+            if (
+                order.status in {"OPEN", "PARTIAL"} and order.purpose == "ENTRY"
+                and order.target_date == signal.target_date
+                and ((signal.station_id and order.station_id == signal.station_id) or order.city == signal.city)
+            ):
+                exposures.append(TemperatureExposure(
+                    parser.parse(order.title), order.outcome, order.remaining_shares,
+                    self._reserved_cost(order), pending=True,
+                ))
+        bankroll = max(Decimal(0), self._settings.paper_bankroll + self.realized_pnl)
+        return max(Decimal(0), bankroll * fraction - worst_temperature_loss(exposures))
 
     @staticmethod
-    def _exit_fee_per_share(price: Decimal) -> Decimal:
-        return Decimal("0.05") * price * (Decimal(1) - price)
+    def _order_fee_rate(order: PaperOrder) -> Decimal:
+        return order.taker_fee_rate if order.taker_fee_rate is not None else weather_taker_rate_at(order.submitted_at)
 
-    @staticmethod
-    def _taker_fee_per_share(price: Decimal) -> Decimal:
-        """Weather-market taker fee: fee_rate * p * (1-p), per share."""
-        return Decimal("0.05") * price * (Decimal(1) - price)
+    def _exit_fee(
+        self, position: PaperPosition, shares: Decimal, price: Decimal, now: datetime
+    ) -> Decimal:
+        if not self._settings.paper_charge_exit_taker_fee:
+            return Decimal(0)
+        rate = position.taker_fee_rate
+        return shares * taker_fee_per_share(price, rate if rate is not None else weather_taker_rate_at(now))
 
     @staticmethod
     def _paper_spec_complete(spec: ResolutionSpec) -> bool:
@@ -4540,22 +4629,28 @@ class PaperTradingEngine:
         )
 
     @staticmethod
-    def _solve_price_below_cost_target(target: Decimal) -> Decimal:
+    def _solve_price_below_cost_target(
+        target: Decimal, fee_rate: Decimal = LEGACY_WEATHER_TAKER_RATE
+    ) -> Decimal:
         """Highest `p` with `p + 0.05*p*(1-p) <= target` (the taker-fee curve).
 
         Solves the quadratic `0.05*p**2 - 1.05*p + target == 0` for its
         smaller root.
         """
 
-        a = Decimal("0.05")
-        b = Decimal("1.05")
+        if fee_rate == 0:
+            return min(max(target, Decimal(0)), Decimal("0.999"))
+        a = fee_rate
+        b = 1 + fee_rate
         discriminant = b * b - 4 * a * target
         if discriminant <= 0:
             return Decimal("0")
         price = (b - discriminant.sqrt()) / (2 * a)
         return min(max(price, Decimal("0")), Decimal("0.999"))
 
-    def _sealed_maker_ceiling(self, probability: Decimal, min_edge: Decimal) -> Decimal:
+    def _sealed_maker_ceiling(
+        self, probability: Decimal, min_edge: Decimal, fee_rate: Decimal = LEGACY_WEATHER_TAKER_RATE
+    ) -> Decimal:
         """Highest sealed maker bid that still clears on both applicable gates.
 
         Computed live instead of the old flat 0.985 -- the point of making it
@@ -4589,7 +4684,6 @@ class PaperTradingEngine:
         settlement_value = Decimal(1)
         round_trip_target = (
             settlement_value
-            - self._exit_fee_per_share(settlement_value)
             - self._settings.paper_sealed_maker_min_net_edge
         )
         signal_gate_target = (
@@ -4603,9 +4697,12 @@ class PaperTradingEngine:
         # scratch (Decimal.sqrt() rounding vs. the gate's own arithmetic) --
         # so leave one tick of real headroom rather than a knife's edge.
         target = min(round_trip_target, signal_gate_target) - Decimal("0.0001")
-        return self._solve_price_below_cost_target(target)
+        return self._solve_price_below_cost_target(target, fee_rate)
 
-    def _maker_ceiling(self, sealed: bool, probability: Decimal, min_edge: Decimal) -> Decimal:
+    def _maker_ceiling(
+        self, sealed: bool, probability: Decimal, min_edge: Decimal,
+        fee_rate: Decimal = LEGACY_WEATHER_TAKER_RATE,
+    ) -> Decimal:
         """How high a resting bid may go.
 
         A sealed outcome is a physical fact, so what should cap the bid is
@@ -4615,7 +4712,7 @@ class PaperTradingEngine:
         """
 
         if sealed and self._settings.paper_sealed_maker_entry_enabled:
-            return self._sealed_maker_ceiling(probability, min_edge)
+            return self._sealed_maker_ceiling(probability, min_edge, fee_rate)
         return self._settings.paper_reference_target_entry
 
     @staticmethod

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from weather_trader.api.store import ReadModel
@@ -80,6 +80,19 @@ def test_a_bare_copy_never_replaces_the_awc_report_of_the_same_time() -> None:
     assert contract is not None and contract.maximum_celsius == Decimal("13.9")
 
 
+def test_a_secondary_receipt_cannot_refresh_the_contractual_source() -> None:
+    awc = _obs("1651", "KLGA 141651Z 18008KT 14/06 RMK T01390056", temp="13.9")
+    runtime = _runtime([awc])
+    later = NOW + timedelta(minutes=25)
+    runtime._ingest_weather_observations([awc.model_copy(update={"source": "nws_tgftp_metar"})], later)
+    contract = runtime._contractual_extrema(_spec(), ())
+    assert contract is not None and contract.latest_confirmed_at == NOW
+    runtime._ingest_weather_observations([awc], later)
+    refreshed = runtime._contractual_extrema(_spec(), ())
+    assert refreshed is not None and refreshed.latest_confirmed_at == later
+    assert refreshed.latest_received_at == awc.received_at
+
+
 def test_the_awc_report_replaces_an_earlier_bare_copy_but_keeps_its_arrival() -> None:
     copy = _obs("1651", "KLGA 141651Z 18008KT 14/06 RMK AO2 T01390056", source="nws_tgftp_metar", temp="14")
     awc = _obs("1651", "KLGA 141651Z 18008KT 14/06 RMK AO2 T01390056", temp="13.9").model_copy(
@@ -90,6 +103,7 @@ def test_the_awc_report_replaces_an_earlier_bare_copy_but_keeps_its_arrival() ->
     assert contract is not None and contract.maximum_celsius == Decimal("13.9")
     row = runtime._weather_cache[("KLGA", copy.observed_at)]
     assert row.source == AWC and row.received_at == copy.received_at
+    assert contract.latest_received_at == awc.received_at
 
 
 def test_without_an_awc_routine_report_there_is_no_contract() -> None:

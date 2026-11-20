@@ -11,12 +11,13 @@ decidían por intuición:
    bloqueó. Si bloquea sobre todo ganadoras, ese filtro cuesta dinero; si bloquea sobre
    todo perdedoras, se gana el puesto.
 
-## Por qué hay que recolectar
+## Origen de los datos
 
-En el PC local no hay Postgres (`WEATHER_TRADER_DATABASE_ENABLED=false`) y el bot sólo
-conserva las señales vivas en memoria, sin su resultado. La herramienta las guarda en
-`%LOCALAPPDATA%\weather-trader\analysis\` y, cuando el mercado ya cerró, consulta quién
-ganó. Así se acumula el único dato que falta: pronóstico del modelo contra resultado real.
+El lanzador local registra automáticamente muestras horarias de señales del motor y
+los cierres paper en `%LOCALAPPDATA%\weather-trader\paper-audit.sqlite3`. `resolve`,
+`report` y `funnel` leen ese registro y el JSONL histórico. Usa `--journal ruta` antes
+del subcomando si arrancaste con otro `DataDir`. `collect` sigue disponible para
+servicios sin el registro local configurado.
 
 ## Uso
 
@@ -45,10 +46,11 @@ contarlos juntos dobla el mismo hecho).
 
 - **dijo / acertó / dif**: probabilidad media que declaró el modelo, frecuencia real y su
   diferencia. Negativa = sobreconfiado.
-- **IC 95%**: intervalo de Wilson de la frecuencia real. Con pocas señales es ancho a
-  propósito; **no concluyas nada si el intervalo contiene lo que dijo el modelo**.
+- **IC aprox.** usa la cantidad de eventos por estación, fecha y máxima o mínima para
+  calcular un intervalo de Wilson aproximado. Varias observaciones del mismo evento
+  comparten el desenlace y aportan menos información independiente.
 - **ROI\***: ganancia por dólar arriesgado comprando al precio guardado y esperando el
-  pago, con comisión taker `0.05·p·(1−p)`. No es el P&L del bot: es el de comprar toda
+  pago, con la comisión de la señal o la tarifa histórica. Es el de comprar toda
   señal del grupo, útil para comparar grupos entre sí.
 - Una señal por ficha y hora (la última); el motor re-emite la misma cada ciclo.
 

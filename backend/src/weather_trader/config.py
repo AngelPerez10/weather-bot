@@ -230,6 +230,7 @@ class Settings(BaseSettings):
     paper_market_reactor_coalesce_ms: int = Field(default=50, ge=0, le=250)
     paper_data_loop_seconds: float = Field(default=1, ge=0.5, le=30)
     paper_signal_audit_heartbeat_seconds: int = Field(default=300, ge=60, le=3600)
+    paper_decision_journal_path: str | None = None
     paper_signal_event_retention_hours: int = Field(default=72, ge=24, le=720)
     # 2026-09-06: 72 -> 24. The pruning itself (`PaperRepository.prune_paper_history`,
     # runs hourly from runtime.py) was always working correctly -- the DB that
@@ -463,6 +464,8 @@ class Settings(BaseSettings):
     # large the biggest ones can get relative to money actually realized.
     paper_max_city_notional: Decimal = Field(default=Decimal(45), gt=0)
     paper_max_city_date_notional: Decimal = Field(default=Decimal(45), gt=0)
+    # Worst modeled loss across open inventory and pending orders for one station-day.
+    paper_station_day_loss_fraction: Decimal = Field(default=Decimal(0), ge=0, le=1)
     # Zero means unlimited simultaneous paper markets. Capital, order size,
     # edge, book quality, liquidity and correlated exposure remain in force.
     paper_max_open_markets: int = Field(default=0, ge=0, le=1000)
@@ -1263,6 +1266,7 @@ class Settings(BaseSettings):
     # genuinely old execution data.
     paper_exit_book_max_age_seconds: float = Field(default=4.0, gt=0, le=30)
     paper_entry_book_max_age_seconds: float = Field(default=4.0, gt=0, le=30)
+    paper_taker_simulation_latency_ms: int = Field(default=0, ge=0, le=10_000)
     paper_max_entry_spread: Decimal = Field(default=Decimal("0.02"), ge=0, le=1)
     paper_charge_exit_taker_fee: bool = True
     # Protective exit for positions the market has repriced hard against us.

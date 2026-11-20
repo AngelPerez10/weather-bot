@@ -85,7 +85,7 @@ def test_roi_is_profit_over_capital_at_risk() -> None:
     stats = summarize("x", outcomes)
     fee = Decimal("0.05") * Decimal("0.25")
     assert stats.n == 2 and stats.wins == 1
-    assert stats.roi == pytest.approx(float((Decimal(0) - 2 * fee) / Decimal("1.00")))
+    assert stats.roi == pytest.approx(float(-2 * fee / (Decimal("1.00") + 2 * fee)))
 
 
 def test_wilson_interval_is_wide_for_tiny_samples_and_narrow_for_big_ones() -> None:

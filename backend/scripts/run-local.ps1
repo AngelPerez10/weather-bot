@@ -38,6 +38,11 @@ $local = [ordered]@{
     # No PostgreSQL on this machine: the local checkpoint is the record.
     WEATHER_TRADER_DATABASE_ENABLED                           = "false"
     WEATHER_TRADER_LIVE_EXECUTION_ENABLED                     = "false"
+    WEATHER_TRADER_PAPER_FORECAST_ENSEMBLE_ENABLED             = "false"
+    WEATHER_TRADER_PAPER_ALLOW_ENSEMBLE_CONFIRMATION           = "false"
+    WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_ENABLED           = "false"
+    WEATHER_TRADER_PAPER_TAKER_SIMULATION_LATENCY_MS           = "250"
+    WEATHER_TRADER_PAPER_STATION_DAY_LOSS_FRACTION              = "0.10"
     # Resolution URLs the health check may prove reachable. Since Nov 2026 the
     # daily markets name aviationweather.gov; the rest are the older wordings.
     WEATHER_TRADER_ALLOWED_RESOLUTION_HOSTS                   = "aviationweather.gov,www.weather.gov,www.wunderground.com,weather.gov.hk,www.weather.gov.hk"
@@ -48,6 +53,7 @@ $local = [ordered]@{
     WEATHER_TRADER_PAPER_FORECAST_MIN_LOCAL_HOUR_MAXIMUM      = "10"
     WEATHER_TRADER_PAPER_FORECAST_MIN_LOCAL_HOUR_MINIMUM      = "0"
     WEATHER_TRADER_PAPER_CHECKPOINT_PATH                      = (Join-Path $DataDir "paper-state.json")
+    WEATHER_TRADER_PAPER_DECISION_JOURNAL_PATH                 = (Join-Path $DataDir "paper-audit.sqlite3")
     WEATHER_TRADER_MIRROR_CHECKPOINT_PATH                     = (Join-Path $DataDir "mirror-state.json")
     WEATHER_TRADER_DISTRIBUTION_CHECKPOINT_PATH               = (Join-Path $DataDir "distribution-state.json")
     WEATHER_TRADER_WEATHER_CACHE_CHECKPOINT_PATH              = (Join-Path $DataDir "weather-cache.json")

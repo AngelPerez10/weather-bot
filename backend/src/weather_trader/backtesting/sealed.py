@@ -23,15 +23,17 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from weather_trader.market_data.fees import (
+    LEGACY_WEATHER_TAKER_RATE,
+    taker_fee_per_share,
+    weather_taker_rate_at,
+)
 from weather_trader.weather.metar_settlement import (
     MetarReport,
     local_window,
     qualifying_reports,
     to_market_value,
 )
-
-TAKER_FEE_RATE = Decimal("0.05")
-
 
 @dataclass(frozen=True)
 class MarketBin:
@@ -149,7 +151,7 @@ def near_trigger(
 
 
 def taker_fee(price: Decimal) -> Decimal:
-    return TAKER_FEE_RATE * price * (Decimal(1) - price)
+    return taker_fee_per_share(price, LEGACY_WEATHER_TAKER_RATE)
 
 
 def simulate_fills(
@@ -177,7 +179,10 @@ def simulate_fills(
             continue
         if row.timestamp < available_at or row.timestamp > until:
             continue
-        fee = taker_fee(row.price) if mode == "taker" else Decimal(0)
+        fee = (
+            taker_fee_per_share(row.price, weather_taker_rate_at(row.timestamp))
+            if mode == "taker" else Decimal(0)
+        )
         unit_cost = row.price + fee
         remaining = budget - cost - fees
         if remaining <= 0:

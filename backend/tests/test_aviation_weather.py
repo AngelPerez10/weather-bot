@@ -121,6 +121,25 @@ def test_noaa_provider_splits_persistently_failing_station_chunk() -> None:
     assert any(ids == "KBAD" for ids in calls)
 
 
+async def test_awc_splits_a_saturated_response_and_skips_bad_rows() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ids = request.url.params["ids"]
+        calls.append(ids)
+        record = {"icaoId": ids.split(",")[0], "reportTime": "2026-11-19T20:51:00Z", "temp": 20}
+        if "," in ids:
+            return httpx.Response(200, json=[record] * 400)
+        return httpx.Response(200, json=[{**record, "temp": "NaN"}, record])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://test") as client:
+        observations = await AviationWeatherProvider(client).observations_for_stations(["KJFK", "KLGA"])
+
+    assert calls[0] == "KJFK,KLGA"
+    assert {row.station_id for row in observations} == {"KJFK", "KLGA"}
+    assert len(observations) == 2
+
+
 def test_noaa_provider_batches_station_metadata() -> None:
     calls: list[str] = []
 

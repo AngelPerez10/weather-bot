@@ -15,6 +15,10 @@ class WeatherProviderError(RuntimeError):
     """Raised when an official provider cannot provide an auditable observation."""
 
 
+class _MetarResponseAtLimit(WeatherProviderError):
+    pass
+
+
 class AviationWeatherProvider:
     """Official NOAA Aviation Weather METAR provider for ICAO stations.
 
@@ -30,6 +34,7 @@ class AviationWeatherProvider:
     # chunks keep one transient 502 from taking the whole universe with it,
     # which is what the halving recovery below exists to contain.
     _station_chunk_size = 24
+    _metar_response_limit = 400
     _max_chunk_attempts = 3
 
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
@@ -74,9 +79,15 @@ class AviationWeatherProvider:
         normalized = sorted({self._icao(station_id) for station_id in station_ids})
         if not normalized:
             return []
+        # Reserve space for one routine and one special report per hour.
+        # A busy station can still exceed this estimate; the actual cap below
+        # is authoritative and forces the request to be split again.
+        chunk_size = max(1, min(
+            self._station_chunk_size, (self._metar_response_limit - 1) // (2 * max(1, hours))
+        ))
         chunks = [
-            normalized[offset : offset + self._station_chunk_size]
-            for offset in range(0, len(normalized), self._station_chunk_size)
+            normalized[offset : offset + chunk_size]
+            for offset in range(0, len(normalized), chunk_size)
         ]
         semaphore = asyncio.Semaphore(2)
 
@@ -88,6 +99,11 @@ class AviationWeatherProvider:
             for attempt in range(self._max_chunk_attempts):
                 try:
                     return await request_chunk(chunk)
+                except _MetarResponseAtLimit:
+                    # A replay of the same query would still truncate.
+                    if len(chunk) == 1:
+                        raise
+                    break
                 except (WeatherProviderError, httpx.RequestError):
                     if attempt + 1 < self._max_chunk_attempts:
                         await asyncio.sleep(0.5 * (2**attempt))
@@ -197,11 +213,17 @@ class AviationWeatherProvider:
             params["hours"] = str(hours)
         payload = await self._get_json("/api/data/metar", params)
         received_at = datetime.now(UTC)
+        records = self._records(payload)
+        if len(records) >= self._metar_response_limit:
+            raise _MetarResponseAtLimit("AWC METAR response may be truncated")
         observations: list[Observation] = []
-        for record in self._records(payload):
+        for record in records:
             if record.get("temp") is None:
                 continue
-            observations.append(self._observation(record, received_at))
+            try:
+                observations.append(self._observation(record, received_at))
+            except (WeatherProviderError, ValueError, ArithmeticError):
+                continue
         return observations
 
     async def _get_json(self, path: str, params: Mapping[str, str]) -> Any:
@@ -244,6 +266,12 @@ class AviationWeatherProvider:
             flags.append("provider_quality_flagged")
         if provider_received_at and provider_received_at < observed_at:
             flags.append("provider_receipt_before_observation")
+        raw_report = str(record["rawOb"]) if record.get("rawOb") else None
+        report_type = record.get("metarType")
+        if not report_type and raw_report:
+            first_word = raw_report.split(maxsplit=1)[0].upper() if raw_report.strip() else ""
+            if first_word in {"METAR", "SPECI"}:
+                report_type = first_word
         return Observation(
             station_id=self._icao(str(record.get("icaoId") or "")),
             observed_at=observed_at,
@@ -253,8 +281,8 @@ class AviationWeatherProvider:
             original_unit="C",
             temperature_celsius=Decimal(str(record["temp"])),
             source=self.name,
-            report_type=str(record.get("metarType") or "METAR"),
-            raw_report=str(record.get("rawOb")) if record.get("rawOb") else None,
+            report_type=str(report_type) if report_type else None,
+            raw_report=raw_report,
             quality_flags=tuple(flags),
             # A METAR/SPECI is the official coded report -- the very row the
             # resolution page's "Show Hourly Data" view keeps -- never one of

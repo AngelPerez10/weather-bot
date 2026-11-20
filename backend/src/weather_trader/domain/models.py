@@ -60,6 +60,7 @@ class DiscoveredMarket(BaseModel):
     # exit fills in seconds or sits waiting, so entry ranking needs it
     # specifically rather than the all-time total.
     volume_24hr: Decimal | None = None
+    taker_fee_rate: Decimal | None = Field(default=None, ge=0, le=1)
     closes_at: datetime | None = None
     restricted: bool
     accepting_orders: bool
@@ -122,6 +123,7 @@ class Observation(BaseModel):
     temperature_celsius: Decimal
     source: str
     provider_received_at: datetime | None = None
+    source_first_received_at: datetime | None = None
     report_type: str | None = None
     raw_report: str | None = None
     quality_flags: tuple[str, ...] = ()
