@@ -46,6 +46,13 @@ $local = [ordered]@{
     # Clave vacía = plan gratuito de Open-Meteo (la del .env devolvía 401).
     WEATHER_TRADER_OPEN_METEO_API_KEY                          = ""
     WEATHER_TRADER_OPEN_METEO_ENSEMBLE_BASE_URL                = "https://ensemble-api.open-meteo.com"
+    # El plan gratuito corta en ~10,000 llamadas ponderadas/día (429). Con
+    # refresco cada 10 min se agotaba a media tarde y el pronóstico moría;
+    # cada 30 min alcanza para todo el día y el extremo observado se sigue
+    # fusionando en vivo con el pronóstico guardado.
+    WEATHER_TRADER_PAPER_FORECAST_REFRESH_SECONDS              = "1800"
+    WEATHER_TRADER_PAPER_FORECAST_MAX_AGE_SECONDS              = "3600"
+    WEATHER_TRADER_OPEN_METEO_DAILY_WEIGHTED_CALL_BUDGET       = "9000"
     WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MIN_PROBABILITY   = "0.95"
     WEATHER_TRADER_PAPER_PROBABILISTIC_RECENT_HISTORY_DAYS     = "7"
     WEATHER_TRADER_PAPER_PROBABILISTIC_MAX_ENSEMBLE_SHARE_ALREADY_WRONG = "0.25"
