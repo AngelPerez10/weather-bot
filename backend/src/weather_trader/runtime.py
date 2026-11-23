@@ -3821,6 +3821,7 @@ class DiscoveryRuntime:
             latest_observed_at=latest.observed_at,
             latest_provider_received_at=latest.provider_received_at,
             latest_source=latest.source,
+            freshness_observed_at=max(item.observed_at for item in day_rows),
         )
 
     def _routine_metar_rows(self, rows: Sequence[Observation]) -> list[Observation]:

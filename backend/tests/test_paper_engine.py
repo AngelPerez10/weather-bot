@@ -5605,6 +5605,7 @@ def test_no_bet_is_vetoed_when_the_station_hit_the_bin_this_week() -> None:
         paper_require_rapid_exit_book=True,
         paper_probabilistic_entry_enabled=True,
         paper_probabilistic_entry_min_interval_seconds=0,
+        paper_probabilistic_recent_history_days=7,
     )
     now = datetime(2026, 8, 7, 16, tzinfo=UTC)
     week = tuple(
@@ -5645,6 +5646,7 @@ def test_recent_history_veto_rounds_to_the_market_unit_and_spares_yes_bets() -> 
         paper_first_mover_primary_confirmation_seconds=0,
         paper_require_monotonic_confirmation=False,
         paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_recent_history_days=7,
     )
     week = ((date(2026, 8, 6), Decimal("32.6"), Decimal(26)),)
     engine = PaperTradingEngine(settings)
@@ -5866,3 +5868,191 @@ def test_settlement_taker_survives_the_behind_best_bid_rule_and_is_capped() -> N
     position = engine.positions["market-1"]
     assert position.average_entry >= Decimal("0.99")
     assert position.cost_basis <= Decimal(20) + Decimal("0.05")
+
+
+def test_forecast_only_entry_must_clear_the_lanes_own_edge() -> None:
+    """2026-11-23 review: at p >= 0.94 the general gate (0.5-2.5c) admitted a
+    forecast-only entry, so paper_probabilistic_entry_min_net_edge never
+    bound -- a 99.7% forecast bought at 0.975 for ~1.8c against the stake."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+
+    def signal_at(ask: str):
+        candidate = _candidate(now, str(Decimal(ask) - Decimal("0.02")), ask,
+                               bid_size="20", ask_size="20")
+        candidate = replace(
+            candidate,
+            represented=QuestionTemperatureRange(
+                lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+            ),
+            extrema=replace(
+                candidate.extrema,
+                maximum_celsius=Decimal(23),
+                latest_received_at=now - timedelta(minutes=58),
+            ),
+            primary_extrema=replace(
+                candidate.extrema,
+                maximum_celsius=Decimal(23),
+                latest_received_at=now,
+                latest_observed_at=now - timedelta(minutes=58),
+            ),
+            forecast=EnsembleExtremeForecast(
+                station_id="LFPB",
+                local_date=date(2026, 8, 7),
+                generated_at=now,
+                member_maxima_celsius=(Decimal(24),) * 182,
+                member_minima_celsius=(Decimal(15),) * 182,
+                model_count=4,
+                bias_celsius=Decimal("0.2"),
+            ),
+        )
+        engine = PaperTradingEngine(
+            Settings(
+                execution_mode="paper",
+                paper_first_mover_primary_confirmation_seconds=0,
+                paper_require_monotonic_confirmation=False,
+                paper_require_rapid_exit_book=True,
+                paper_probabilistic_entry_enabled=True,
+                paper_probabilistic_entry_min_probability=Decimal("0.95"),
+                paper_probabilistic_entry_min_net_edge=Decimal("0.02"),
+                paper_probabilistic_entry_max_order_notional=Decimal(10),
+            )
+        )
+        engine.cycle([candidate], now)
+        return engine.signals[-1]
+
+    thin = signal_at(".975")
+    assert thin.model_probability > Decimal("0.99")
+    assert thin.net_edge < Decimal("0.02")
+    assert thin.allowed is False
+    assert "probabilistic_net_edge_below_threshold" in thin.reasons
+
+    wide = signal_at(".95")
+    assert wide.net_edge >= Decimal("0.02")
+    assert wide.allowed is True
+
+
+def test_a_forecast_order_fills_on_the_lanes_own_bar() -> None:
+    """2026-11-23 review: the taker sweep re-applied the general 0.94 floor,
+    so a forecast order the lane approved at 82% was posted, never filled,
+    and held its capital until TTL."""
+
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    candidate = _candidate(now, ".67", ".70", bid_size="20", ask_size="20")
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
+        ),
+        extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now - timedelta(minutes=58),
+        ),
+        primary_extrema=replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(23),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=58),
+        ),
+        forecast=EnsembleExtremeForecast(
+            station_id="LFPB",
+            local_date=date(2026, 8, 7),
+            generated_at=now,
+            member_maxima_celsius=(Decimal(24),) * 150 + (Decimal(26),) * 32,
+            member_minima_celsius=(Decimal(15),) * 182,
+            model_count=4,
+            bias_celsius=Decimal("0.2"),
+        ),
+    )
+    engine = PaperTradingEngine(
+        Settings(
+            execution_mode="paper",
+            paper_first_mover_primary_confirmation_seconds=0,
+            paper_require_monotonic_confirmation=False,
+            paper_require_rapid_exit_book=True,
+            paper_probabilistic_entry_enabled=True,
+            paper_probabilistic_entry_max_order_notional=Decimal(10),
+        )
+    )
+
+    engine.cycle([candidate], now)
+    assert engine.signals[-1].allowed is True
+    for seconds in (1, 2, 3):
+        later = now + timedelta(seconds=seconds)
+        engine.cycle([candidate], later)
+
+    assert engine.account(now + timedelta(seconds=3)).open_positions == 1
+
+
+def test_a_no_bet_without_recent_history_is_blocked_not_waved_through() -> None:
+    """2026-11-23 review: with the history missing (right after a restart) the
+    veto passed every No; it now fails closed, tolerating one missing day."""
+
+    settings = Settings(
+        execution_mode="paper",
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_require_monotonic_confirmation=False,
+        paper_require_rapid_exit_book=True,
+        paper_probabilistic_entry_enabled=True,
+        paper_probabilistic_entry_min_interval_seconds=0,
+        paper_probabilistic_recent_history_days=7,
+    )
+    now = datetime(2026, 8, 7, 16, tzinfo=UTC)
+    calm = tuple(
+        (date(2026, 8, 6) - timedelta(days=i), Decimal(31), Decimal(26)) for i in range(7)
+    )
+
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_threshold_no_candidate(now, ())], now)
+    assert engine.account(now).open_positions == 0
+    assert "recent_history_unavailable" in engine.signals[-1].reasons
+
+    engine = PaperTradingEngine(settings)
+    engine.cycle([_threshold_no_candidate(now, calm[:6])], now)  # one day missing
+    assert "recent_history_unavailable" not in engine.signals[-1].reasons
+    assert engine.account(now).open_positions == 1
+
+
+def test_a_station_still_reporting_on_another_feed_is_not_stale() -> None:
+    """2026-11-23 review: routine-METAR markets judged freshness by the
+    hourly routine row alone. ``freshness_observed_at`` (newest row of any
+    feed) keeps the gate honest without moving the contract's value."""
+
+    now = datetime(2026, 8, 16, 6, 0, tzinfo=UTC)
+    candidate = _candidate(now, ".89", ".90", ask_size="100")
+
+    def with_age(freshness):
+        extrema = replace(
+            candidate.extrema,
+            maximum_celsius=Decimal(30),
+            latest_received_at=now,
+            latest_observed_at=now - timedelta(minutes=16),
+            freshness_observed_at=freshness,
+        )
+        engine = PaperTradingEngine(
+            Settings(
+                execution_mode="paper",
+                paper_first_mover_primary_confirmation_seconds=0,
+                paper_require_monotonic_confirmation=True,
+                paper_monotonic_flash_entry=True,
+                paper_weather_max_age_seconds=900,
+            )
+        )
+        engine.cycle(
+            [
+                replace(
+                    candidate,
+                    represented=QuestionTemperatureRange(
+                        lower=Decimal(29), upper=Decimal(29), unit="C", kind="maximum"
+                    ),
+                    extrema=extrema,
+                    primary_extrema=extrema,
+                )
+            ],
+            now,
+        )
+        return engine.signals[-1].reasons
+
+    assert "weather_data_stale" in with_age(None)
+    assert "weather_data_stale" not in with_age(now - timedelta(minutes=1))

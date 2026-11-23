@@ -117,3 +117,25 @@ def test_routine_wording_with_another_source_fails_closed() -> None:
     runtime = _runtime([_obs("1651", "KLGA 141651Z 18008KT 14/06 RMK T01390056", temp="13.9")])
     spec = _spec(source="https://www.weather.gov/wrh/timeseries?site=KLGA")
     assert runtime._contractual_extrema(spec, ()) is None
+
+
+def test_freshness_counts_any_feed_but_value_and_source_stay_routine() -> None:
+    """2026-11-23 review: freshness came from the routine row alone, so each
+    hour, between :51 + 60 min and the next AWC row, every routine market
+    read weather_data_stale. A newer row from any feed proves the station is
+    still reporting; the contract's value and provenance do not move."""
+
+    runtime = _runtime(
+        [
+            _obs("1651", "KLGA 141651Z 18008KT 14/06 RMK AO2 T01390056", temp="13.9"),
+            _obs("1751", "KLGA 141751Z 18008KT 15/06 RMK AO2 T01500056",
+                 source="nws_tgftp_metar", temp="15"),
+        ]
+    )
+    contract = runtime._contractual_extrema(_spec(), ())
+
+    assert contract is not None
+    assert contract.maximum_celsius == Decimal("13.9")
+    assert contract.latest_source == AWC
+    assert contract.latest_observed_at == datetime(2026, 11, 14, 16, 51, tzinfo=UTC)
+    assert contract.freshness_observed_at == datetime(2026, 11, 14, 17, 51, tzinfo=UTC)

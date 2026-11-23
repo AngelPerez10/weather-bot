@@ -151,6 +151,11 @@ class PaperOrder(BaseModel):
     # Carried onto the resulting position so `_arm_exit_orders` knows to skip
     # it. Defaults False so an older checkpoint reloads unaffected.
     sealed_settlement_entry: bool = False
+    # A forecast-only entry (probabilistic lane). Its taker fills are judged by
+    # that lane's own probability/edge, not the general 0.94/2.5c gate: with
+    # the general one an order the lane approved could never fill and held its
+    # capital until TTL (2026-11-23 review). False on older checkpoints.
+    probabilistic_entry: bool = False
 
 
 class PaperPosition(BaseModel):

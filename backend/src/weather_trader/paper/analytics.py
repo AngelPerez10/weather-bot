@@ -253,12 +253,41 @@ class PaperAnalytics:
         self.horizon_trial_ids: list[str] = []
         self._horizon_trial_id_set: set[str] = set()
 
+    # Probability bands calibrated independently (2026-11-23 review): one hit
+    # rate per station used to pull every probability toward it, so 20 wins at
+    # 0.97 lifted a raw 0.90 to 0.95 (past the entry floor) and cut a sealed
+    # 0.999 under the 0.997 strict bar. A band is corrected only by results
+    # observed in that same band.
+    _calibration_band_edges = (
+        Decimal("0.80"),
+        Decimal("0.90"),
+        Decimal("0.95"),
+        Decimal("0.98"),
+        Decimal("0.99"),
+    )
+    # Asymmetric on purpose: a losing record may cut up to 5 points, a clean
+    # one adds at most 1 -- twenty wins at 0.95 are not evidence of 0.995.
+    _max_upward_correction = Decimal("0.01")
+    _max_downward_correction = Decimal("0.05")
+
+    @classmethod
+    def _calibration_band(cls, probability: Decimal) -> str:
+        lower = Decimal(0)
+        for edge in cls._calibration_band_edges:
+            if probability < edge:
+                return f"p{lower}-{edge}"
+            lower = edge
+        return f"p{lower}-1"
+
     def calibrate(
         self, probability: Decimal, *, city: str, station_id: str
     ) -> tuple[Decimal, int, Decimal]:
         """Return calibrated probability, sample count and absolute correction."""
 
-        keys = [_station_key(station_id), _city_key(city), "global"]
+        band = self._calibration_band(probability)
+        keys = [
+            f"{key}|{band}" for key in (_station_key(station_id), _city_key(city), "global")
+        ]
         usable = [
             (self.calibration[key], weight)
             for key, weight in zip(keys, map(Decimal, ("0.70", "0.20", "0.10")), strict=True)
@@ -267,19 +296,12 @@ class PaperAnalytics:
         if not usable:
             return probability, 0, Decimal(0)
         # Station data is most specific; city and global observations provide a
-        # stable prior while keeping a small sample from over-correcting.
-        #
-        # 2026-09-11 16:31Z: the very first resolution ever observed -- a WIN
-        # (Guangzhou, p=0.997) -- cut every probability in the book by the full
-        # 0.05 clamp and stalled the forecast lane for a day (28 -> 1 fills).
-        # Two defects: (1) the 0/1-sample ramp only decided how the keys were
-        # mixed and was then normalised away, so one observation corrected at
-        # full strength; (2) the Laplace prior (s+1)/(n+2) is centred on 0.5,
-        # so a single 1/1 win "proved" a 67% hit rate against a 99.7% forecast.
-        # The observed rate is now smoothed towards the mean probability the
-        # model itself claimed for those trades, and the correction is scaled
-        # by the sample-size ramp, so a handful of results nudges and only a
-        # real track record (20+ resolutions) can move the full 0.05.
+        # stable prior. The observed rate is smoothed towards the mean
+        # probability the model itself claimed for those trades, and the
+        # correction is scaled by the sample-size ramp, so a handful of results
+        # nudges and only a real track record (20+ resolutions in the band) can
+        # move the full amount. (2026-09-11: a single Guangzhou win once cut
+        # every probability by 0.05 because neither safeguard existed.)
         weighted_rate = Decimal(0)
         total_weight = Decimal(0)
         samples = max(stats.count for stats, _ in usable)
@@ -295,7 +317,8 @@ class PaperAnalytics:
             return probability, samples, Decimal(0)
         target = weighted_rate / total_weight
         correction = total_weight * max(
-            Decimal("-0.05"), min(Decimal("0.05"), target - probability)
+            -self._max_downward_correction,
+            min(self._max_upward_correction, target - probability),
         )
         adjusted = min(Decimal("0.9995"), max(Decimal("0.0005"), probability + correction))
         return adjusted, samples, abs(adjusted - probability)
@@ -303,8 +326,13 @@ class PaperAnalytics:
     def observe_resolution(
         self, *, probability: Decimal, city: str, station_id: str, success: bool
     ) -> None:
+        band = self._calibration_band(probability)
         for key in (_station_key(station_id), _city_key(city), "global"):
+            # The unbanded totals feed /healthz metrics only.
             self.calibration.setdefault(key, CalibrationStats()).observe(
+                probability, success
+            )
+            self.calibration.setdefault(f"{key}|{band}", CalibrationStats()).observe(
                 probability, success
             )
 

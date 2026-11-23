@@ -57,6 +57,9 @@ $local = [ordered]@{
     # tenga pronóstico; ~28 MB por ciclo horario, piso propio de 0.97.
     WEATHER_TRADER_NBM_ENABLED                                 = "true"
     WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MIN_PROBABILITY   = "0.95"
+    # Margen mínimo propio del carril de pronóstico (decisión del usuario,
+    # 2026-11-23). Antes no se aplicaba con p >= 0.94 y entraba con 0.5-2.5c.
+    WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MIN_NET_EDGE      = "0.02"
     WEATHER_TRADER_PAPER_PROBABILISTIC_RECENT_HISTORY_DAYS     = "7"
     WEATHER_TRADER_PAPER_PROBABILISTIC_MAX_ENSEMBLE_SHARE_ALREADY_WRONG = "0.25"
     WEATHER_TRADER_PAPER_TAKER_SIMULATION_LATENCY_MS           = "250"

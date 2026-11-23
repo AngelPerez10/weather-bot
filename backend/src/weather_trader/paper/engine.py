@@ -62,6 +62,12 @@ class StationExtrema:
     # healthy. Only the primary-source *fetch* gate may use this; entry
     # freshness stays on latest_observed_at per the note above.
     latest_confirmed_at: datetime | None = None
+    # Newest row of ANY feed for this station-day, used only to judge whether
+    # the station is still reporting. Routine-METAR markets keep their value,
+    # source and arrival on the routine AWC row (no other feed can tell a
+    # SPECI apart), but judging freshness by that hourly row alone made every
+    # routine market "stale" for minutes each hour (2026-11-23 review).
+    freshness_observed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -1753,7 +1759,18 @@ class PaperTradingEngine:
         weather_timestamp = (
             authoritative_extrema.latest_observed_at or authoritative_extrema.latest_received_at
         )
-        weather_age = max(0, int((now - weather_timestamp).total_seconds()))
+        weather_age = max(
+            0,
+            int(
+                (
+                    now
+                    - max(
+                        weather_timestamp,
+                        authoritative_extrema.freshness_observed_at or weather_timestamp,
+                    )
+                ).total_seconds()
+            ),
+        )
         provider_delay_seconds = (
             max(
                 0,
@@ -1956,6 +1973,12 @@ class PaperTradingEngine:
         )
         if recent_history_contradiction:
             reasons.append("recent_history_contradicts_forecast")
+        # Fail closed (2026-11-23 review): with the history missing -- right
+        # after a restart, or a station the archive did not return -- the
+        # veto used to pass every No silently.
+        if not monotonic_confirmation and self._recent_history_unavailable(candidate):
+            reasons.append("recent_history_unavailable")
+            recent_history_contradiction = True
         forecast_off_track = bool(
             not monotonic_confirmation and self._ensemble_off_track(candidate)
         )
@@ -2344,11 +2367,26 @@ class PaperTradingEngine:
         # So the rapid-exit reasons are reported only when the rapid-exit gate
         # is genuinely the deciding one. `signal_allowed` below is unchanged --
         # this only trims what gets shown, never what admits a trade.
-        admissible_except_rapid_exit = bool(
-            (
-                decision.allowed
-                or (probabilistic_entry_ready and probabilistic_decision.allowed)
+        # A forecast-only entry must clear the probabilistic lane's OWN gate
+        # (its minimum net edge). It used to pass on the general gate alone,
+        # which at p >= 0.94 asks only 0.5-2.5c, so the lane's configured
+        # edge never bound and forecast bets were bought at 0.975-0.985 for
+        # ~1c of upside against the whole stake (2026-11-23 review).
+        forecast_only_entry = bool(probabilistic_entry_ready and not monotonic_confirmation)
+        if forecast_only_entry and not probabilistic_decision.allowed:
+            reasons.extend(
+                f"probabilistic_{reason}"
+                for reason in probabilistic_decision.reasons
+                if f"probabilistic_{reason}" not in reasons
             )
+        entry_gate_allowed = (
+            probabilistic_decision.allowed
+            if forecast_only_entry
+            else decision.allowed
+            or (probabilistic_entry_ready and probabilistic_decision.allowed)
+        )
+        admissible_except_rapid_exit = bool(
+            entry_gate_allowed
             and not forced_reasons
             and reference_price >= style_floor
             and station_matches
@@ -2736,6 +2774,18 @@ class PaperTradingEngine:
             ):
                 return True
         return False
+
+    def _recent_history_unavailable(self, candidate: PaperCandidate) -> bool:
+        """Whether a No the history veto must judge has too little history.
+
+        One missing day is tolerated (an archive gap); fewer than that and the
+        veto cannot vouch for the bet, so it blocks instead of passing.
+        """
+
+        days = self._settings.paper_probabilistic_recent_history_days
+        if days <= 0 or candidate.outcome != "No":
+            return False
+        return len(candidate.recent_daily_extremes) < max(1, days - 1)
 
     def _extreme_passed(self, candidate: PaperCandidate, now: datetime) -> bool:
         """Whether the station says the day's extreme is already behind it.
@@ -3191,6 +3241,9 @@ class PaperTradingEngine:
         weather_timestamp = (
             candidate.extrema.latest_observed_at or candidate.extrema.latest_received_at
         )
+        weather_timestamp = max(
+            weather_timestamp, candidate.extrema.freshness_observed_at or weather_timestamp
+        )
         weather_deadline = weather_timestamp + timedelta(
             seconds=self._settings.paper_weather_max_age_seconds
         )
@@ -3233,6 +3286,7 @@ class PaperTradingEngine:
             ),
             taker_only=immediate_entry,
             model_probability=signal.model_probability,
+            probabilistic_entry=signal.probabilistic_entry,
             taker_fee_rate=fee_rate,
             minimum_entry_price=style_floor,
             max_entry_price=(
@@ -3431,8 +3485,15 @@ class PaperTradingEngine:
                         if high_confidence
                         else self._settings.paper_min_edge
                     )
+                    required_probability = self._settings.paper_min_probability
+                    if order.probabilistic_entry:
+                        # Same bar that admitted the order (see the field).
+                        required_edge = self._settings.paper_probabilistic_entry_min_net_edge
+                        required_probability = (
+                            self._settings.paper_probabilistic_entry_min_probability
+                        )
                     if (
-                        order.model_probability < self._settings.paper_min_probability
+                        order.model_probability < required_probability
                         or net_edge < required_edge
                     ):
                         continue

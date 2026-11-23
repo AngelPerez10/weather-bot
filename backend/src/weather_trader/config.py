@@ -963,8 +963,11 @@ class Settings(BaseSettings):
     paper_probabilistic_entry_min_probability: Decimal = Field(
         default=Decimal("0.80"), ge=0, le=1
     )
+    # Enforced on every forecast-only entry since 2026-11-23 (before, the
+    # general gate admitted p >= 0.94 at 0.5-2.5c and this never bound).
+    # 0.02 by the user's decision that day; the VPS drop-in still pins 0.05.
     paper_probabilistic_entry_min_net_edge: Decimal = Field(
-        default=Decimal("0.05"), ge=0, le=1
+        default=Decimal("0.02"), ge=0, le=1
     )
     # Below this ask, the market is not pricing "a bit uncertain" -- it is
     # pricing outright disagreement with the model's confidence claim. The

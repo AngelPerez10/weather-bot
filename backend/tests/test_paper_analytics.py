@@ -253,3 +253,24 @@ def test_a_real_losing_record_still_pulls_the_probability_down() -> None:
 
     assert correction > Decimal("0.04")
     assert adjusted < Decimal("0.96")
+
+
+def test_calibration_corrects_each_probability_band_on_its_own() -> None:
+    """2026-11-23 review: one hit rate per station pulled every probability
+    toward it -- 20 wins at 0.97 lifted a raw 0.90 to 0.95 (past the entry
+    floor) and pulled a sealed 0.999 under the 0.997 strict bar."""
+
+    analytics = PaperAnalytics()
+    for _ in range(20):
+        analytics.observe_resolution(
+            probability=Decimal("0.97"), city="Madrid", station_id="LEMD", success=True
+        )
+
+    def calibrated(raw: str) -> Decimal:
+        return analytics.calibrate(Decimal(raw), city="Madrid", station_id="LEMD")[0]
+
+    assert calibrated("0.90") == Decimal("0.90")
+    assert calibrated("0.92") == Decimal("0.92")
+    assert calibrated("0.999") == Decimal("0.999")
+    # Its own band moves, but a clean record adds at most one point.
+    assert Decimal("0.97") < calibrated("0.97") <= Decimal("0.98")

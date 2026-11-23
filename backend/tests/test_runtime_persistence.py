@@ -1608,7 +1608,9 @@ async def test_recent_history_groups_completed_local_days_and_drops_today() -> N
 
     now = datetime(2026, 9, 12, 16, tzinfo=UTC)  # 11:00 in America/Panama
     runtime = _weather_refresh_runtime(now)
-    runtime._settings = Settings(execution_mode="paper")
+    runtime._settings = Settings(
+        execution_mode="paper", paper_probabilistic_recent_history_days=7
+    )
     runtime._read_model.specs["market"] = ResolutionSpec(
         market_id="market",
         station_id="MPMG",
