@@ -822,6 +822,9 @@ class DiscoveryRuntime:
         self._twc_weather_refreshed_at: datetime | None = None
         self._forecast_cache: dict[tuple[str, date], EnsembleExtremeForecast] = {}
         self._forecast_refreshed_at: datetime | None = None
+        # Weighted calls the last full ensemble refresh charged; paces the
+        # scheduled refresh so the free daily quota lasts to the UTC reset.
+        self._forecast_full_refresh_cost = 0
         self._forecast_attempted_station_ids: set[tuple[str, date]] = set()
         self._station_metadata_cache: dict[str, StationMetadata] = {}
         self._book_cache: dict[str, LocalOrderBook] = {}
@@ -1443,15 +1446,24 @@ class DiscoveryRuntime:
                         forecast_due = (
                             self._forecast_refreshed_at is None
                             or now - self._forecast_refreshed_at
-                            >= timedelta(seconds=self._settings.paper_forecast_refresh_seconds)
-                        )
-                        if self._settings.paper_forecast_ensemble_enabled and (
-                            forecast_due
-                            or not requestable.issubset(
-                                self._forecast_attempted_station_ids
+                            >= timedelta(
+                                seconds=self._forecast_refresh_interval_seconds(now)
                             )
+                        )
+                        new_forecast_station_ids = {
+                            station_id
+                            for station_id, _ in requestable
+                            - self._forecast_attempted_station_ids
+                        }
+                        if self._settings.paper_forecast_ensemble_enabled and (
+                            forecast_due or new_forecast_station_ids
                         ):
-                            await self._refresh_forecasts(now)
+                            await self._refresh_forecasts(
+                                now,
+                                station_ids=(
+                                    None if forecast_due else new_forecast_station_ids
+                                ),
+                            )
                             await self._persist_forecast_usage_checkpoint()
             except Exception as exc:
                 # Cached data remains usable within its normal freshness limits.
@@ -3325,9 +3337,29 @@ class DiscoveryRuntime:
                     marked_at.setdefault(station_id, now)
         return weather_changed, changed_station_ids
 
-    async def _refresh_forecasts(self, now: datetime) -> None:
+    async def _refresh_forecasts(
+        self, now: datetime, *, station_ids: set[str] | None = None
+    ) -> None:
+        """Refresh ensemble forecasts.
+
+        ``station_ids`` limits the download to stations whose market day just
+        became requestable (2026-11-23): re-downloading every station each time
+        a new local day started roughly doubled the daily weighted calls. A
+        partial refresh never resets the scheduled full-refresh clock and never
+        drops other stations' cached forecasts.
+        """
+
         refresh_started = perf_counter()
-        stations = self._active_forecast_stations(now)
+        all_stations = self._active_forecast_stations(now)
+        stations = (
+            all_stations
+            if station_ids is None
+            else {
+                key: timezone
+                for key, timezone in all_stations.items()
+                if key[0] in station_ids
+            }
+        )
         requestable = {
             station_date
             for station_date, timezone in stations.items()
@@ -3384,6 +3416,10 @@ class DiscoveryRuntime:
                 )
             )
 
+        if station_ids is None:
+            estimate = getattr(self._forecast, "estimated_weighted_calls", None)
+            if callable(estimate):
+                self._forecast_full_refresh_cost = int(estimate(requests))
         # Five-location batches keep response sizes bounded. The provider parses
         # every coordinate independently, so one bad station no longer triggers
         # paid re-downloads of the valid locations in its batch.
@@ -3402,24 +3438,58 @@ class DiscoveryRuntime:
         )
         self._forecast_cache.update(refreshed_forecasts)
         successes = len(forecasts)
-        active_keys = set(stations)
+        active_keys = set(all_stations)
         self._forecast_cache = {
             station_date: forecast
             for station_date, forecast in self._forecast_cache.items()
             if station_date in active_keys
         }
-        self._forecast_refreshed_at = now
+        if station_ids is None:
+            self._forecast_refreshed_at = now
         if forecast_changed:
             self._paper_entry_inputs_revision += 1
             if self._settings.paper_allow_ensemble_confirmation:
                 self._paper_pending_entry_station_ids.update(
                     station_id for station_id, _ in refreshed_forecasts
                 )
-        self._paper_forecast_refresh_error = (
-            self._forecast.last_error if requests and not forecasts else None
-        )
+        if station_ids is None or (requests and not forecasts):
+            self._paper_forecast_refresh_error = (
+                self._forecast.last_error if requests and not forecasts else None
+            )
         self._paper_forecast_refresh_ms = (perf_counter() - refresh_started) * 1000
-        logger.info("Ensemble refresh prepared %d/%d stations", successes, len(stations))
+        logger.info(
+            "Ensemble %s refresh prepared %d/%d stations",
+            "full" if station_ids is None else "incremental",
+            successes,
+            len(stations),
+        )
+
+    def _forecast_refresh_interval_seconds(self, now: datetime) -> float:
+        """Scheduled full-refresh interval, stretched to last the UTC day.
+
+        The configured interval is a floor. When the remaining weighted budget
+        cannot pay one full refresh per interval until the provider's UTC
+        reset, the interval grows so the budget is spread over the rest of the
+        day instead of running out by mid-day (2026-11-23). A tenth of the
+        remaining budget is held back for incremental refreshes of stations
+        whose market day starts later.
+        """
+
+        base = float(self._settings.paper_forecast_refresh_seconds)
+        cost = self._forecast_full_refresh_cost
+        remaining_of = getattr(self._forecast, "remaining_weighted_calls", None)
+        if cost <= 0 or not callable(remaining_of):
+            return base
+        utc_now = now.astimezone(UTC)
+        next_reset = datetime.combine(
+            utc_now.date() + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+        )
+        seconds_left = max(1.0, (next_reset - utc_now).total_seconds())
+        spendable = int(remaining_of(now)) * 0.9
+        affordable_refreshes = spendable / cost
+        if affordable_refreshes < 1:
+            return seconds_left
+        return max(base, seconds_left / affordable_refreshes)
 
     def _requestable_forecast_station_ids(self, now: datetime) -> set[tuple[str, date]]:
         return {
@@ -5977,6 +6047,10 @@ class DiscoveryRuntime:
             "paper_forecast_weighted_calls_today": (self._forecast.weighted_calls_today),
             "paper_forecast_daily_weighted_budget": (
                 self._settings.open_meteo_daily_weighted_call_budget
+            ),
+            "paper_forecast_full_refresh_cost": self._forecast_full_refresh_cost,
+            "paper_forecast_effective_refresh_seconds": round(
+                self._forecast_refresh_interval_seconds(datetime.now(UTC)), 1
             ),
             "paper_forecast_parse_failures": (self._forecast.station_parse_failure_count),
             "paper_forecast_last_skipped_stations": ",".join(

@@ -165,30 +165,45 @@ class OpenMeteoEnsembleProvider:
             for item in requests
         ):
             raise EnsembleForecastError("station_coordinates_unavailable")
+        # One coordinate per station (2026-11-23): a two-day response already
+        # carries today AND tomorrow, so requesting the station once per target
+        # day doubled the weighted calls and exhausted the free daily quota by
+        # mid-day. Each request is still parsed independently against the
+        # shared payload, so today/tomorrow projections are unchanged.
+        locations: list[EnsembleForecastRequest] = []
+        location_index: dict[tuple[str, ...], int] = {}
+        request_locations: list[int] = []
+        for item in requests:
+            key = self._location_key(item)
+            if key not in location_index:
+                location_index[key] = len(locations)
+                locations.append(item)
+            request_locations.append(location_index[key])
         params = {
-            "latitude": ",".join(str(item.station.latitude) for item in requests),
-            "longitude": ",".join(str(item.station.longitude) for item in requests),
+            "latitude": ",".join(str(item.station.latitude) for item in locations),
+            "longitude": ",".join(str(item.station.longitude) for item in locations),
             "hourly": "temperature_2m",
             "models": self._models,
             # Two days: the distribution lane prices tomorrow's bins the
             # evening before (2026-09-15); today's projection is unchanged.
             "forecast_days": "2",
-            "timezone": ",".join(item.timezone for item in requests),
+            "timezone": ",".join(item.timezone for item in locations),
             # Temperature markets resolve over land. This prevents coastal
             # stations from being projected onto a nearby sea grid cell.
             "cell_selection": "land",
         }
-        elevations = [item.station.elevation_meters for item in requests]
+        elevations = [item.station.elevation_meters for item in locations]
         if all(value is not None for value in elevations):
             params["elevation"] = ",".join(str(value) for value in elevations)
         payload = await self._request_payload(params)
         payloads = payload if isinstance(payload, list) else [payload]
-        if len(payloads) != len(requests) or not all(
+        if len(payloads) != len(locations) or not all(
             isinstance(item, dict) for item in payloads
         ):
             raise EnsembleForecastError("ensemble_batch_payload_invalid")
         results: dict[str, EnsembleExtremeForecast] = {}
-        for request, item in zip(requests, payloads, strict=True):
+        for request, location in zip(requests, request_locations, strict=True):
+            item = payloads[location]
             station_id = request.station.station_id.upper()
             # Keyed by station AND day: the same station is requested for
             # today and tomorrow in one refresh (2026-09-15), and keying by
@@ -214,6 +229,34 @@ class OpenMeteoEnsembleProvider:
                 self.station_parse_failure_count += 1
                 self.last_station_errors[station_id] = str(error)
         return results
+
+    @staticmethod
+    def _location_key(item: EnsembleForecastRequest) -> tuple[str, ...]:
+        """Requests sharing this key are served by one coordinate in a call."""
+
+        return (
+            item.station.station_id.upper(),
+            str(item.station.latitude),
+            str(item.station.longitude),
+            str(item.station.elevation_meters),
+            item.timezone,
+        )
+
+    def estimated_weighted_calls(
+        self, requests: Sequence[EnsembleForecastRequest]
+    ) -> int:
+        """Weighted calls a refresh of ``requests`` will charge to the budget."""
+
+        locations = {self._location_key(item) for item in requests}
+        models = max(1, len(self._models.split(",")))
+        return len(locations) * models
+
+    def remaining_weighted_calls(self, now: datetime) -> int:
+        """Budget left for the current UTC day (a new day starts at zero)."""
+
+        if now.astimezone(UTC).date() != self._weighted_call_date:
+            return self._daily_weighted_call_budget
+        return max(0, self._daily_weighted_call_budget - self.weighted_calls_today)
 
     async def past_member_extremes(
         self,
@@ -290,9 +333,15 @@ class OpenMeteoEnsembleProvider:
         if batch_size < 1 or max_concurrency < 1:
             raise ValueError("batch_size and max_concurrency must be positive")
         self.last_station_errors = {}
+        # Batch by coordinate, not by request: a station's today and tomorrow
+        # requests must share a batch so they share one paid coordinate.
+        groups: dict[tuple[str, ...], list[EnsembleForecastRequest]] = {}
+        for item in requests:
+            groups.setdefault(self._location_key(item), []).append(item)
+        ordered_groups = list(groups.values())
         batches = [
-            list(requests[offset : offset + batch_size])
-            for offset in range(0, len(requests), batch_size)
+            [item for group in ordered_groups[offset : offset + batch_size] for item in group]
+            for offset in range(0, len(ordered_groups), batch_size)
         ]
         semaphore = asyncio.Semaphore(max_concurrency)
 
@@ -316,12 +365,16 @@ class OpenMeteoEnsembleProvider:
                         "ensemble_daily_",
                     )
                 )
-                if provider_failure or len(batch) == 1:
+                batch_groups: dict[tuple[str, ...], list[EnsembleForecastRequest]] = {}
+                for item in batch:
+                    batch_groups.setdefault(self._location_key(item), []).append(item)
+                split_groups = list(batch_groups.values())
+                if provider_failure or len(split_groups) == 1:
                     return {}
-                midpoint = len(batch) // 2
+                midpoint = len(split_groups) // 2
                 recovered = await asyncio.gather(
-                    recover_batch(batch[:midpoint]),
-                    recover_batch(batch[midpoint:]),
+                    recover_batch([i for g in split_groups[:midpoint] for i in g]),
+                    recover_batch([i for g in split_groups[midpoint:] for i in g]),
                 )
                 return {
                     station_id: forecast

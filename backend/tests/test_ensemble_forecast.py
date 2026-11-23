@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import httpx
@@ -310,8 +310,11 @@ def test_batch_keeps_today_and_tomorrow_for_the_same_station() -> None:
         "temperature_2m_member01_ncep_gefs025": [24, 26, 17, 30],
     }
 
+    captured: list[dict[str, str]] = []
+
     async def fake_payload(params):
-        return [{"hourly": hourly}, {"hourly": hourly}]
+        captured.append(params)
+        return [{"hourly": hourly} for _ in params["latitude"].split(",")]
 
     provider._request_payload = fake_payload  # type: ignore[method-assign]
     station = StationMetadata(station_id="LTBA", name="x", latitude=Decimal("41"), longitude=Decimal("28"))
@@ -326,3 +329,70 @@ def test_batch_keeps_today_and_tomorrow_for_the_same_station() -> None:
     ]
     results = asyncio.run(provider.forecast_extremes_batch(requests))
     assert {f.local_date for f in results.values()} == {date(2026, 8, 8), date(2026, 8, 9)}
+    # 2026-11-23: today and tomorrow share ONE paid coordinate.
+    assert len(captured) == 1
+    assert captured[0]["latitude"] == "41"
+
+
+def _request(station_id: str, target: date, now: datetime) -> EnsembleForecastRequest:
+    return EnsembleForecastRequest(
+        station=StationMetadata(
+            station_id=station_id,
+            name=station_id,
+            latitude=Decimal(len(station_id)),
+            longitude=Decimal(ord(station_id[-1])),
+        ),
+        timezone="UTC",
+        target_date=target,
+        now=now,
+        observed_maximum_celsius=Decimal(25),
+        observed_minimum_celsius=Decimal(20),
+        latest_temperature_celsius=Decimal(25),
+    )
+
+
+def test_resilient_batches_keep_a_station_days_in_one_coordinate() -> None:
+    """Batching by request split a station's today/tomorrow across two calls
+    and paid for the coordinate twice; batching by coordinate never does."""
+
+    now = datetime(2026, 8, 10, 12, tzinfo=UTC)
+    hourly = {
+        "time": ["2026-08-10T12:00", "2026-08-11T12:00"],
+        "temperature_2m_member01_icon_seamless_eps": [25, 26],
+    }
+    calls: list[int] = []
+
+    provider = OpenMeteoEnsembleProvider(max_bias_celsius=Decimal(3))
+
+    async def fake_payload(params):
+        locations = params["latitude"].split(",")
+        calls.append(len(locations))
+        return [{"hourly": hourly} for _ in locations]
+
+    provider._request_payload = fake_payload  # type: ignore[method-assign]
+    requests = [
+        _request(station_id, target, now)
+        for station_id in ("KAAA", "KBBB", "KCCC")
+        for target in (date(2026, 8, 10), date(2026, 8, 11))
+    ]
+
+    results = asyncio.run(
+        provider.forecast_extremes_resilient(requests, batch_size=2, max_concurrency=1)
+    )
+
+    assert len(results) == 6
+    assert sorted(calls) == [1, 2]  # 3 coordinates, never 6
+    assert provider.estimated_weighted_calls(requests) == 3 * 4
+
+
+def test_remaining_weighted_calls_resets_on_a_new_utc_day() -> None:
+    provider = OpenMeteoEnsembleProvider(daily_weighted_call_budget=9000)
+    provider.restore_usage(
+        {"utc_date": datetime.now(UTC).date().isoformat(), "weighted_calls": 8000}
+    )
+    today = datetime.now(UTC)
+    assert provider.remaining_weighted_calls(today) == 1000
+    tomorrow = datetime.combine(
+        today.date() + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+    )
+    assert provider.remaining_weighted_calls(tomorrow) == 9000
