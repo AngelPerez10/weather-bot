@@ -11,7 +11,7 @@ export default defineConfig({
     },
   },
   server: {
-    port: Number(process.env.WEATHER_UI_PORT || 5173),
+    port: Number(process.env.WEATHER_UI_PORT || 5174),
     strictPort: true,
     proxy: {
       "/healthz": {

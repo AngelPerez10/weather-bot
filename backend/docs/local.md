@@ -61,7 +61,7 @@ corepack pnpm install
 corepack pnpm exec vite --host 127.0.0.1
 ```
 
-Abre http://127.0.0.1:5173. Ya no hace falta túnel SSH: Vite reenvía las
+Abre http://127.0.0.1:5174. Ya no hace falta túnel SSH: Vite reenvía las
 peticiones al backend local en el puerto 8080.
 
 El bot sólo opera mientras la PC está encendida y sin suspender.

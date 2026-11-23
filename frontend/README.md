@@ -21,7 +21,7 @@ corepack pnpm install
 corepack pnpm exec vite --host 127.0.0.1
 ```
 
-Abra [http://127.0.0.1:5173](http://127.0.0.1:5173). Vite envía
+Abra [http://127.0.0.1:5174](http://127.0.0.1:5174). Vite envía
 `/healthz`, `/v1` y `/metrics` a `http://127.0.0.1:8080`, que corresponde
 al túnel del VPS.
 
