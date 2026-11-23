@@ -5,7 +5,7 @@ import json
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 SIGNAL_FIELDS = (
@@ -21,10 +21,32 @@ SIGNAL_FIELDS = (
 
 
 class PaperDecisionJournal:
-    """Durable hourly samples from all evaluated tokens and completed trades."""
+    """Durable hourly samples from all evaluated tokens and completed trades.
 
-    def __init__(self, path: Path) -> None:
+    One row per token per hour is ~1.4 KB and ~1,900 tokens are evaluated, so
+    the file grew ~65 MB per running day and was never pruned (2026-11-23).
+    Rejected samples older than ``rejected_retention`` are THINNED, not wiped:
+    calibration needs weeks of history, so each old token keeps its favoured
+    side (model probability >= 0.5, the side the report scores), one sample
+    every six UTC hours plus its latest sample. That is ~1/12 of the rows.
+    Authorized samples and closed trades are tiny and always kept. A first
+    version deleted every old rejected row and wiped 2026-11-20's samples.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        rejected_retention: timedelta = timedelta(hours=72),
+        rejected_max_age: timedelta = timedelta(days=60),
+        prune_interval: timedelta = timedelta(hours=6),
+    ) -> None:
         self.path = path
+        self._rejected_retention = rejected_retention
+        self._rejected_max_age = rejected_max_age
+        self._prune_interval = prune_interval
+        self._last_pruned_at: datetime | None = None
+        self.pruned_rows = 0
 
     async def append(
         self,
@@ -67,6 +89,50 @@ class PaperDecisionJournal:
             connection.execute("CREATE TABLE IF NOT EXISTS closures (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             connection.executemany("INSERT OR IGNORE INTO decisions VALUES (?, ?, ?, ?, ?)", rows)
             connection.executemany("INSERT OR IGNORE INTO closures VALUES (?, ?)", closed)
+        self.prune()
+
+    def prune(self, now: datetime | None = None) -> int:
+        """Delete expired rejected samples and compact; at most every interval."""
+
+        now = now or datetime.now(UTC)
+        if (
+            self._last_pruned_at is not None
+            and now - self._last_pruned_at < self._prune_interval
+        ) or not self.path.is_file():
+            return 0
+        self._last_pruned_at = now
+        cutoff = (now - self._rejected_retention).replace(
+            minute=0, second=0, microsecond=0
+        )
+        with closing(sqlite3.connect(self.path)) as connection:
+            with connection:
+                deleted = connection.execute(
+                    """
+                    DELETE FROM decisions
+                    WHERE allowed = 0 AND hour < :cutoff AND (
+                        CAST(COALESCE(json_extract(payload, '$.model_probability'), '0')
+                             AS REAL) < 0.5
+                        OR (
+                            CAST(substr(hour, 12, 2) AS INTEGER) % 6 != 0
+                            AND EXISTS (
+                                SELECT 1 FROM decisions AS later
+                                WHERE later.token = decisions.token
+                                  AND later.hour > decisions.hour
+                            )
+                        )
+                    )
+                    """,
+                    {"cutoff": cutoff.isoformat()},
+                ).rowcount
+                deleted += connection.execute(
+                    "DELETE FROM decisions WHERE allowed = 0 AND hour < ?",
+                    ((now - self._rejected_max_age).isoformat(),),
+                ).rowcount
+            if deleted:
+                # SQLite keeps freed pages; VACUUM gives the space back.
+                connection.execute("VACUUM")
+        self.pruned_rows += max(0, deleted)
+        return max(0, deleted)
 
     def read_signals(self) -> Iterator[dict[str, object]]:
         return self._read("SELECT payload FROM decisions ORDER BY hour")

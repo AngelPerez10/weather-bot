@@ -134,6 +134,25 @@ class Settings(BaseSettings):
     # is cheap; it only runs while a Hong Kong market is live for its local day.
     hko_enabled: bool = True
     hko_refresh_seconds: int = Field(default=5, ge=2, le=60)
+    # NOAA National Blend of Models hourly guidance (NBH): free fallback for
+    # the forecast lane when Open-Meteo has no forecast for a station's running
+    # day (free quota exhausted, outage). Covers US stations and some others
+    # (Panama MPMG). Each new cycle is a ~28 MB download (no gzip/Range), done
+    # at most once per hourly cycle. Off by default; run-local.ps1 enables it.
+    nbm_enabled: bool = False
+    nbm_base_url: str = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/blend/prod"
+    # How often to check for a newer cycle; forecasts are rebuilt from the held
+    # cycle against the live observations every nbm_rebuild_seconds.
+    nbm_refresh_seconds: int = Field(default=900, ge=300, le=3600)
+    nbm_rebuild_seconds: int = Field(default=60, ge=15, le=900)
+    nbm_max_cycle_age_seconds: int = Field(default=10_800, ge=3600, le=21_600)
+    # NBM's TSD is known to run tight; never let one hour claim less spread.
+    nbm_sigma_floor_fahrenheit: Decimal = Field(default=Decimal("1.5"), ge=0, le=10)
+    # Uncalibrated source: a forecast-lane entry backed only by NBM needs at
+    # least this probability (never less than the lane's own floor).
+    paper_nbm_entry_min_probability: Decimal = Field(
+        default=Decimal("0.97"), ge=Decimal("0.5"), le=1
+    )
     # A spec cannot drop primary_source_unverified until the exact resolution
     # URL has been proven reachable. Discovery stays offline, so this health
     # check runs beside it and its verdict is cached for this long.
@@ -231,6 +250,10 @@ class Settings(BaseSettings):
     paper_data_loop_seconds: float = Field(default=1, ge=0.5, le=30)
     paper_signal_audit_heartbeat_seconds: int = Field(default=300, ge=60, le=3600)
     paper_decision_journal_path: str | None = None
+    # Rejected hourly samples older than this are pruned from the local audit
+    # journal (it grew ~65 MB per running day); authorized samples and closed
+    # trades are kept.
+    paper_decision_journal_rejected_retention_hours: int = Field(default=72, ge=6, le=24 * 60)
     paper_signal_event_retention_hours: int = Field(default=72, ge=24, le=720)
     # 2026-09-06: 72 -> 24. The pruning itself (`PaperRepository.prune_paper_history`,
     # runs hourly from runtime.py) was always working correctly -- the DB that

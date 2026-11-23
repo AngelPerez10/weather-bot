@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -90,10 +90,50 @@ class AviationWeatherProvider:
             for offset in range(0, len(normalized), chunk_size)
         ]
         semaphore = asyncio.Semaphore(2)
+        window_end = datetime.now(UTC)
 
-        async def request_chunk(chunk: list[str]) -> list[Observation]:
+        async def request_chunk(
+            chunk: list[str], window_hours: int = hours, ending: datetime | None = None
+        ) -> list[Observation]:
             async with semaphore:
-                return await self._fetch_metars(",".join(chunk), hours=hours)
+                return await self._fetch_metars(
+                    ",".join(chunk),
+                    hours=window_hours,
+                    date_value=None if ending is None else f"{ending:%Y%m%d_%H%M}",
+                )
+
+        async def fetch_station_window(
+            station: str, window_hours: int, ending: datetime
+        ) -> list[Observation]:
+            """One station whose window still truncates: halve the window.
+
+            Half-hourly stations send 384 routine reports in 8 days and SPECIs
+            in bad weather push them past AWC's 400-row cap (2026-11-23). One
+            such station used to abort the whole 7-day history refresh.
+            """
+
+            try:
+                return await request_chunk(
+                    [station],
+                    window_hours,
+                    None if ending == window_end else ending,
+                )
+            except _MetarResponseAtLimit:
+                if window_hours < 2:
+                    raise
+            recent = window_hours // 2
+            halves = await asyncio.gather(
+                fetch_station_window(station, recent, ending),
+                fetch_station_window(
+                    station, window_hours - recent, ending - timedelta(hours=recent)
+                ),
+            )
+            unique = {
+                (item.station_id, item.observed_at): item
+                for half in halves
+                for item in half
+            }
+            return list(unique.values())
 
         async def fetch_chunk(chunk: list[str]) -> list[Observation]:
             for attempt in range(self._max_chunk_attempts):
@@ -102,7 +142,7 @@ class AviationWeatherProvider:
                 except _MetarResponseAtLimit:
                     # A replay of the same query would still truncate.
                     if len(chunk) == 1:
-                        raise
+                        return await fetch_station_window(chunk[0], hours, window_end)
                     break
                 except (WeatherProviderError, httpx.RequestError):
                     if attempt + 1 < self._max_chunk_attempts:

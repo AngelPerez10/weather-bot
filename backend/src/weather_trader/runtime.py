@@ -83,6 +83,7 @@ from weather_trader.weather import (
     AviationWeatherProvider,
     CheckWxObservationProvider,
     EnsembleExtremeForecast,
+    EnsembleForecastError,
     EnsembleForecastRequest,
     NationalWeatherServiceProvider,
     OpenMeteoEnsembleProvider,
@@ -97,6 +98,7 @@ from weather_trader.weather import (
 )
 from weather_trader.weather.hko import HKO_STATION_ID, HkoObservationProvider
 from weather_trader.weather.metar_settlement import routine_metar_temperature
+from weather_trader.weather.nbm import NbmHourlyProvider
 
 logger = logging.getLogger(__name__)
 
@@ -513,6 +515,7 @@ class DiscoveryRuntime:
     # Defaults for state added after many tests began building the runtime with
     # ``__new__``; real instances overwrite them in ``__init__``.
     _hko: HkoObservationProvider | None = None
+    _nbm: NbmHourlyProvider | None = None
     _paper_hko_refresh_error: str | None = None
     _paper_hko_last_refresh_at: datetime | None = None
     _publish_minutes_seeded = False
@@ -546,7 +549,12 @@ class DiscoveryRuntime:
         profile = hashlib.sha256(json.dumps(self._paper_profile, sort_keys=True).encode())
         self._paper_profile_revision = profile.hexdigest()[:12]
         self._paper_journal = (
-            PaperDecisionJournal(Path(settings.paper_decision_journal_path))
+            PaperDecisionJournal(
+                Path(settings.paper_decision_journal_path),
+                rejected_retention=timedelta(
+                    hours=settings.paper_decision_journal_rejected_retention_hours
+                ),
+            )
             if settings.paper_decision_journal_path else None
         )
         self._paper_journal_error: str | None = None
@@ -707,6 +715,22 @@ class DiscoveryRuntime:
         self._hko = HkoObservationProvider() if settings.hko_enabled else None
         self._paper_hko_refresh_error: str | None = None
         self._paper_hko_last_refresh_at: datetime | None = None
+        self._nbm = (
+            NbmHourlyProvider(
+                base_url=settings.nbm_base_url,
+                max_bias_celsius=settings.paper_forecast_max_bias_celsius,
+                sigma_floor_fahrenheit=settings.nbm_sigma_floor_fahrenheit,
+                max_cycle_age=timedelta(seconds=settings.nbm_max_cycle_age_seconds),
+            )
+            if settings.nbm_enabled
+            else None
+        )
+        # NBM fallback forecasts for stations' running day; consulted only
+        # when Open-Meteo has none for the same (station, day).
+        self._nbm_forecast_cache: dict[tuple[str, date], EnsembleExtremeForecast] = {}
+        self._nbm_checked_at: datetime | None = None
+        self._paper_nbm_refresh_error: str | None = None
+        self._paper_nbm_last_rebuild_at: datetime | None = None
         open_meteo_api_key = (
             settings.open_meteo_api_key.get_secret_value()
             if settings.open_meteo_api_key is not None
@@ -1059,6 +1083,13 @@ class DiscoveryRuntime:
                         name="weather-hko-contractual",
                     )
                 )
+            if self._nbm is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_nbm_forecast(),
+                        name="weather-nbm-forecast-fallback",
+                    )
+                )
             if self._checkwx_corroboration is not None:
                 self._tasks.append(
                     asyncio.create_task(
@@ -1165,6 +1196,7 @@ class DiscoveryRuntime:
             "nws_weather": self._nws_weather,
             "weather_gov_timeseries": self._weather_gov_timeseries,
             "hko": self._hko,
+            "nbm": self._nbm,
         }
         for name, client in optional.items():
             if client is not None:
@@ -2063,7 +2095,7 @@ class DiscoveryRuntime:
                         extrema=extrema,
                         token_id=no_token_id,
                         book=no_book,
-                        forecast=self._forecast_cache.get(station_key),
+                        forecast=self._candidate_forecast(station_key),
                         primary_extrema=contractual,
                         secondary_extrema=secondary,
                         outcome="No",
@@ -2082,7 +2114,7 @@ class DiscoveryRuntime:
                         extrema=extrema,
                         token_id=yes_token_id,
                         book=yes_book,
-                        forecast=self._forecast_cache.get(station_key),
+                        forecast=self._candidate_forecast(station_key),
                         primary_extrema=contractual,
                         secondary_extrema=secondary,
                         outcome="Yes",
@@ -2824,6 +2856,108 @@ class DiscoveryRuntime:
             self._paper_pending_entry_station_ids.update(changed_station_ids)
             self._paper_cycle_wakeup.set()
 
+    def _candidate_forecast(
+        self, station_key: tuple[str, date]
+    ) -> EnsembleExtremeForecast | None:
+        """Open-Meteo while it is fresh; otherwise the NBM fallback.
+
+        Open-Meteo entries survive a failed refresh (quota, outage) for the
+        rest of the local day, so "present" is not "usable": an old one used
+        to hide a fresh NBM forecast exactly when the fallback was needed.
+        """
+
+        open_meteo = self._forecast_cache.get(station_key)
+        if open_meteo is not None and self._forecast_is_fresh(open_meteo):
+            return open_meteo
+        return self._nbm_forecast_cache.get(station_key) or open_meteo
+
+    def _forecast_is_fresh(
+        self, forecast: EnsembleExtremeForecast, now: datetime | None = None
+    ) -> bool:
+        age = ((now or datetime.now(UTC)) - forecast.generated_at).total_seconds()
+        return age <= self._settings.paper_forecast_max_age_seconds
+
+    def _nbm_fallback_in_use(self, key: tuple[str, date], now: datetime) -> bool:
+        open_meteo = self._forecast_cache.get(key)
+        return open_meteo is None or not self._forecast_is_fresh(open_meteo, now)
+
+    async def _run_nbm_forecast(self) -> None:
+        """Keep NBM fallback forecasts current apart from the trading cycle."""
+
+        while True:
+            try:
+                if self._read_model.markets:
+                    await self._refresh_nbm(datetime.now(UTC))
+            except Exception as exc:  # noqa: BLE001 - keep the fallback task alive
+                self._paper_nbm_refresh_error = type(exc).__name__
+                logger.warning("NBM forecast loop error: %s", type(exc).__name__)
+            await asyncio.sleep(float(self._settings.nbm_rebuild_seconds))
+
+    async def _refresh_nbm(self, now: datetime) -> None:
+        """Download a newer NBM cycle when due, then rebuild today's forecasts.
+
+        Rebuilding is pure computation over the held cycle, so it runs every
+        loop against the live observed extremes; the download only happens
+        when a newer hourly cycle has been published.
+        """
+
+        assert self._nbm is not None
+        if (
+            self._nbm_checked_at is None
+            or (now - self._nbm_checked_at).total_seconds()
+            >= self._settings.nbm_refresh_seconds
+        ):
+            self._nbm_checked_at = now
+            await self._nbm.refresh(now)
+        rebuilt: dict[tuple[str, date], EnsembleExtremeForecast] = {}
+        errors: dict[str, str] = {}
+        filters = self._contract_row_filters()
+        for (station_id, target_date), timezone in self._active_forecast_stations(
+            now
+        ).items():
+            if now.astimezone(ZoneInfo(timezone)).date() != target_date:
+                continue
+            extrema = self._extrema(
+                station_id,
+                timezone,
+                target_date,
+                **filters.get((station_id, target_date), {}),
+            )
+            if extrema is None or extrema.latest_temperature_celsius is None:
+                continue
+            guidance = self._nbm.guidance(station_id)
+            if guidance is None:
+                continue
+            try:
+                rebuilt[(station_id, target_date)] = self._nbm.forecast(
+                    station_id=station_id,
+                    timezone=timezone,
+                    target_date=target_date,
+                    now=now,
+                    observed_maximum_celsius=extrema.maximum_celsius,
+                    observed_minimum_celsius=extrema.minimum_celsius,
+                    latest_temperature_celsius=extrema.latest_temperature_celsius,
+                    guidance=guidance,
+                )
+            except EnsembleForecastError as error:
+                errors[station_id] = str(error)
+        changed = {
+            key
+            for key, forecast in rebuilt.items()
+            if self._nbm_fallback_in_use(key, now)
+            and self._nbm_forecast_cache.get(key) != forecast
+        }
+        self._nbm_forecast_cache = rebuilt
+        if changed:
+            self._paper_entry_inputs_revision += 1
+            self._paper_pending_entry_station_ids.update(
+                station_id for station_id, _ in changed
+            )
+        self._paper_nbm_last_rebuild_at = now
+        self._paper_nbm_refresh_error = (
+            next(iter(errors.values())) if errors and not rebuilt else None
+        )
+
     async def _run_hko_weather(self) -> None:
         """Poll the Observatory's own CSVs apart from the trading cycle."""
 
@@ -3360,20 +3494,32 @@ class DiscoveryRuntime:
                 if key[0] in station_ids
             }
         )
+        filters = self._contract_row_filters()
+
+        def contract_extrema(
+            station_id: str, timezone: str, target_date: date
+        ) -> StationExtrema | None:
+            day = min(target_date, now.astimezone(ZoneInfo(timezone)).date())
+            return self._extrema(
+                station_id, timezone, day, **filters.get((station_id, day), {})
+            )
+
         requestable = {
             station_date
             for station_date, timezone in stations.items()
             if (
-                extrema := self._extrema(
-                    station_date[0],
-                    timezone,
-                    min(station_date[1], now.astimezone(ZoneInfo(timezone)).date()),
-                )
+                extrema := contract_extrema(station_date[0], timezone, station_date[1])
             )
             is not None
             and extrema.latest_temperature_celsius is not None
         }
-        self._forecast_attempted_station_ids.update(requestable)
+        # Only running-day keys: a key fetched as "tomorrow" must still count
+        # as new when its local day starts, or it keeps yesterday's projection.
+        self._forecast_attempted_station_ids.update(
+            key
+            for key in requestable
+            if key[1] == now.astimezone(ZoneInfo(stations[key])).date()
+        )
         missing_metadata = sorted(
             {station_id for station_id, _ in requestable} - self._station_metadata_cache.keys()
         )
@@ -3391,10 +3537,9 @@ class DiscoveryRuntime:
 
         requests: list[EnsembleForecastRequest] = []
         for (station_id, target_date), timezone in sorted(stations.items()):
-            local_today = now.astimezone(ZoneInfo(timezone)).date()
             # A tomorrow request still needs today's live reading for the
             # bias term; the provider ignores the observed extremes for it.
-            extrema = self._extrema(station_id, timezone, min(target_date, local_today))
+            extrema = contract_extrema(station_id, timezone, target_date)
             if extrema is None or extrema.latest_temperature_celsius is None:
                 continue
             metadata = self._station_metadata_cache.get(station_id)
@@ -3484,14 +3629,40 @@ class DiscoveryRuntime:
         next_reset = datetime.combine(
             utc_now.date() + timedelta(days=1), datetime.min.time(), tzinfo=UTC
         )
-        seconds_left = max(1.0, (next_reset - utc_now).total_seconds())
-        spendable = int(remaining_of(now)) * 0.9
-        affordable_refreshes = spendable / cost
+        last = self._forecast_refreshed_at or utc_now
+        span = max(1.0, (next_reset - last).total_seconds())
+        affordable_refreshes = int(remaining_of(now)) * 0.9 / cost
         if affordable_refreshes < 1:
-            return seconds_left
-        return max(base, seconds_left / affordable_refreshes)
+            # Not even one full refresh left: wait for the provider reset.
+            return span
+        return max(base, span / affordable_refreshes)
+
+    def _contract_row_filters(self) -> dict[tuple[str, date], dict[str, bool]]:
+        """Per (station, local day): which rows the markets settle on.
+
+        Forecast members are merged with the day's observed extremes, so those
+        extremes must come from the same rows the contract counts: a SPECI or a
+        five-minute reading the contract ignores used to push every member past
+        a bin the settlement never sees (2026-11-23 review).
+        """
+
+        filters: dict[tuple[str, date], dict[str, bool]] = {}
+        for spec in self._read_model.specs.values():
+            if not spec.station_id or spec.local_date is None:
+                continue
+            entry = filters.setdefault(
+                (spec.station_id.upper(), spec.local_date),
+                {"routine_metar": False, "hourly_only": False},
+            )
+            entry["routine_metar"] |= bool(spec.routine_metar_only)
+            entry["hourly_only"] |= bool(spec.hourly_data_only)
+        for entry in filters.values():
+            if entry["routine_metar"]:
+                entry["hourly_only"] = False
+        return filters
 
     def _requestable_forecast_station_ids(self, now: datetime) -> set[tuple[str, date]]:
+        filters = self._contract_row_filters()
         return {
             (spec.station_id.upper(), spec.local_date)
             for spec in self._read_model.specs.values()
@@ -3502,7 +3673,16 @@ class DiscoveryRuntime:
             and len(spec.station_id) == 4
             and spec.station_id.isalpha()
             and spec.station_id not in {"NOAA", "METAR"}
-            and (extrema := self._extrema(spec.station_id, spec.timezone, spec.local_date))
+            and (
+                extrema := self._extrema(
+                    spec.station_id,
+                    spec.timezone,
+                    spec.local_date,
+                    **filters.get(
+                        (spec.station_id.upper(), spec.local_date), {}
+                    ),
+                )
+            )
             is not None
             and extrema.latest_temperature_celsius is not None
         }
@@ -6049,6 +6229,32 @@ class DiscoveryRuntime:
                 self._settings.open_meteo_daily_weighted_call_budget
             ),
             "paper_forecast_full_refresh_cost": self._forecast_full_refresh_cost,
+            "paper_nbm_enabled": int(self._nbm is not None),
+            "paper_nbm_cycle": (
+                self._nbm.cycle.isoformat()
+                if self._nbm is not None and self._nbm.cycle is not None
+                else None
+            ),
+            "paper_nbm_station_count": len(self._nbm_forecast_cache),
+            "paper_nbm_fallback_in_use_count": sum(
+                1
+                for key in self._nbm_forecast_cache
+                if self._nbm_fallback_in_use(key, datetime.now(UTC))
+            ),
+            "paper_nbm_download_count": (
+                self._nbm.download_count if self._nbm is not None else 0
+            ),
+            "paper_nbm_downloaded_megabytes": (
+                round(self._nbm.downloaded_bytes / 1_000_000, 1)
+                if self._nbm is not None
+                else 0
+            ),
+            "paper_nbm_refresh_error": self._paper_nbm_refresh_error,
+            "paper_nbm_last_rebuild_at": (
+                self._paper_nbm_last_rebuild_at.isoformat()
+                if self._paper_nbm_last_rebuild_at is not None
+                else None
+            ),
             "paper_forecast_effective_refresh_seconds": round(
                 self._forecast_refresh_interval_seconds(datetime.now(UTC)), 1
             ),

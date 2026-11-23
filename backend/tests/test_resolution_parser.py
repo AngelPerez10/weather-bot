@@ -287,3 +287,19 @@ def test_older_rules_are_not_routine_metar_only() -> None:
         primary_source_accessible=True,
     )
     assert spec.routine_metar_only is False
+
+
+def test_a_yearless_question_takes_the_year_nearest_today(monkeypatch) -> None:
+    """2026-11-23 review: the current year alone read "January 1" as last
+    January on Dec 31, and "December 31" as next December on Jan 1."""
+
+    import weather_trader.resolution_rules.parser as parser_module
+
+    parser = ResolutionRulesParser()
+    monkeypatch.setattr(parser_module, "_utc_today", lambda: date(2026, 12, 31))
+    assert parser._extract_date("Will it be 8°C on January 1?") == date(2027, 1, 1)
+    assert parser._extract_date("Will it be 8°C on December 31?") == date(2026, 12, 31)
+    monkeypatch.setattr(parser_module, "_utc_today", lambda: date(2027, 1, 1))
+    assert parser._extract_date("Will it be 8°C on December 31?") == date(2026, 12, 31)
+    monkeypatch.setattr(parser_module, "_utc_today", lambda: date(2026, 11, 23))
+    assert parser._extract_date("Will it be 8°C on November 24?") == date(2026, 11, 24)

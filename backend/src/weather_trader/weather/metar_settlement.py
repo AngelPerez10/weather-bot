@@ -22,8 +22,12 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 _TIME_GROUP = re.compile(r"\b(\d{2})(\d{2})(\d{2})Z\b")
-_T_GROUP = re.compile(r"\bT([01])(\d{3})([01])(\d{3})\b")
-_BODY_TEMP = re.compile(r"(?:^|\s)(M?\d{2})/(?:M?\d{2})?(?=\s|$)")
+# The dew point may be missing: ``T0050`` (temperature only) in the remark,
+# and ``05/`` (US) or ``M05///`` (ICAO) in the body. A report counts unless it
+# has no temperature in either place (2026-11-23 review: ``M05///`` dropped a
+# routine report the contract counts).
+_T_GROUP = re.compile(r"\bT([01])(\d{3})(?:[01]\d{3})?\b")
+_BODY_TEMP = re.compile(r"(?:^|\s)(M?\d{2})/(?:M?\d{2}|//)?(?=\s|$)")
 
 
 @dataclass(frozen=True)
@@ -74,7 +78,8 @@ def parse_metar(raw: str, *, reference: datetime) -> MetarReport | None:
         int(time_match.group(1)), int(time_match.group(2)), int(time_match.group(3)), reference
     )
     temperature: Decimal | None = None
-    remark = _T_GROUP.search(text)
+    remarks = text.split(" RMK ", 1)[1] if " RMK " in text else ""
+    remark = _T_GROUP.search(remarks)
     if remark is not None:
         sign = Decimal(-1) if remark.group(1) == "1" else Decimal(1)
         temperature = sign * Decimal(remark.group(2)) / Decimal(10)

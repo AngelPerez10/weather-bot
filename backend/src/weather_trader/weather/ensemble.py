@@ -29,6 +29,8 @@ class EnsembleExtremeForecast:
     bias_celsius: Decimal
     bias_capped: bool = False
     model_version: str = "open-meteo-icon-gefs-ecmwf-weathernext-v2"
+    # Which provider built it: "open_meteo" or "nbm" (fallback, own floor).
+    source: str = "open_meteo"
 
     @property
     def member_count(self) -> int:

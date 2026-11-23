@@ -3135,6 +3135,27 @@ def test_probabilistic_entry_lane_fires_at_moderate_confidence_not_near_certaint
     strict_engine.cycle([candidate], now)
     assert strict_engine.signals[-1].allowed is False
 
+    # 2026-11-23: the same forecast built by the NBM fallback must clear the
+    # fallback's own, stricter floor (0.97 by default) -- and nothing else
+    # about the decision may change: with that floor lowered it is allowed.
+    nbm_candidate = replace(candidate, forecast=replace(candidate.forecast, source="nbm"))
+    nbm_settings = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_require_monotonic_confirmation": False,
+        "paper_require_rapid_exit_book": True,
+        "paper_probabilistic_entry_enabled": True,
+        "paper_probabilistic_entry_max_order_notional": Decimal(10),
+    }
+    nbm_engine = PaperTradingEngine(Settings(**nbm_settings))
+    nbm_engine.cycle([nbm_candidate], now)
+    assert nbm_engine.signals[-1].allowed is False
+    lenient_nbm_engine = PaperTradingEngine(
+        Settings(**nbm_settings, paper_nbm_entry_min_probability=Decimal("0.80"))
+    )
+    lenient_nbm_engine.cycle([nbm_candidate], now)
+    assert lenient_nbm_engine.signals[-1].allowed is True
+
 
 def test_probabilistic_entry_lane_fires_despite_the_mandatory_monotonic_gate() -> None:
     """The 2026-09-01 case: paper_require_monotonic_confirmation defaults to

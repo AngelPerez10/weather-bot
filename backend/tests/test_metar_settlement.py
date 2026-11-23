@@ -123,3 +123,26 @@ def test_daily_extreme_uses_routine_reports_on_the_local_date() -> None:
 def test_daily_extreme_is_none_without_routine_reports() -> None:
     reports = [_report("1530", "16.9", routine=False)]
     assert daily_extreme(reports, "America/New_York", date(2026, 11, 12), "maximum", "F") is None
+
+
+def test_a_missing_dew_point_keeps_the_temperature() -> None:
+    """2026-11-23 review: ``M05///`` (ICAO) and ``05/`` (US) carry a valid
+    temperature; the contract only drops a report with none at all."""
+
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from weather_trader.weather.metar_settlement import parse_metar
+    from weather_trader.weather.metar_text import decode_temperature_celsius
+
+    reference = datetime(2026, 11, 23, 12, tzinfo=UTC)
+    icao = "METAR UUWW 231130Z 00000MPS 9999 OVC010 M05/// Q1012 NOSIG"
+    us = "METAR KLGA 231151Z 32010KT 10SM CLR 05/ A2992 RMK AO2 T0050"
+    for raw, expected in ((icao, Decimal(-5)), (us, Decimal(5))):
+        report = parse_metar(raw, reference=reference)
+        assert report is not None and report.temperature_c == expected
+        assert decode_temperature_celsius(raw) == expected
+    # Still nothing when the temperature itself is missing.
+    blank = "METAR UUWW 231130Z 00000MPS 9999 OVC010 ///// Q1012"
+    report = parse_metar(blank, reference=reference)
+    assert report is not None and report.temperature_c is None

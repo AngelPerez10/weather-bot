@@ -5,7 +5,7 @@ import logging
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -29,6 +29,7 @@ from weather_trader.signals.temperature_market import (
     yes_is_monotonically_impossible,
 )
 from weather_trader.weather import EnsembleExtremeForecast
+from weather_trader.weather.metar_settlement import round_half_up
 
 from .analytics import PaperAnalytics
 from .models import (
@@ -181,9 +182,7 @@ class PaperTradingEngine:
         self._intraday_model = IntradayMaximumNoModel()
         self.orders: _VersionedOrders = _VersionedOrders()
         self._reserved_for_orders_cache: tuple[int, Decimal] | None = None
-        self._entered_markets_today_cache: (
-            tuple[tuple[int, date], set[str]] | None
-        ) = None
+        self._entered_markets_today_cache: tuple[tuple[int], set[str]] | None = None
         self._daily_entry_count_cache: tuple[tuple[int, date], int] | None = None
         self._daily_value_entry_count_cache: tuple[tuple[int, date], int] | None = None
         self._last_preemption_at: datetime | None = None
@@ -1913,9 +1912,16 @@ class PaperTradingEngine:
         # A real but lower bar (moderate default: 80%), for the probabilistic
         # lane only -- the whole point of that lane is to act before the
         # market has priced in what forecast_confirmation would require.
+        probabilistic_min_probability = self._settings.paper_probabilistic_entry_min_probability
+        if candidate.forecast is not None and candidate.forecast.source == "nbm":
+            # NBM is a fallback whose pseudo-members are not yet calibrated
+            # against our own resolutions (2026-11-23): its own, stricter floor.
+            probabilistic_min_probability = max(
+                probabilistic_min_probability,
+                self._settings.paper_nbm_entry_min_probability,
+            )
         probabilistic_forecast_confirmation = bool(
-            forecast_quality_ok
-            and probability >= self._settings.paper_probabilistic_entry_min_probability
+            forecast_quality_ok and probability >= probabilistic_min_probability
         )
         if candidate.forecast is not None and candidate.forecast.bias_capped:
             reasons.append("ensemble_bias_capped")
@@ -2695,12 +2701,10 @@ class PaperTradingEngine:
             observed = celsius_to_unit(extrema.minimum_celsius, represented.unit)
         if not members:
             return False
-        observed = observed.to_integral_value(rounding=ROUND_HALF_UP)
+        observed = Decimal(round_half_up(observed))
         wrong = 0
         for member in members:
-            value = celsius_to_unit(member, represented.unit).to_integral_value(
-                rounding=ROUND_HALF_UP
-            )
+            value = Decimal(round_half_up(celsius_to_unit(member, represented.unit)))
             if (represented.kind == "maximum" and value < observed) or (
                 represented.kind == "minimum" and value > observed
             ):
@@ -2726,9 +2730,7 @@ class PaperTradingEngine:
         represented = candidate.represented
         for _, maximum_celsius, minimum_celsius in candidate.recent_daily_extremes[:days]:
             extreme = maximum_celsius if represented.kind == "maximum" else minimum_celsius
-            value = celsius_to_unit(extreme, represented.unit).to_integral_value(
-                rounding=ROUND_HALF_UP
-            )
+            value = Decimal(round_half_up(celsius_to_unit(extreme, represented.unit)))
             if (represented.lower is None or value >= represented.lower) and (
                 represented.upper is None or value <= represented.upper
             ):
@@ -2796,9 +2798,7 @@ class PaperTradingEngine:
             return None
         successes = 0
         for extreme in extremes:
-            rounded = celsius_to_unit(extreme, candidate.represented.unit).to_integral_value(
-                rounding=ROUND_HALF_UP
-            )
+            rounded = Decimal(round_half_up(celsius_to_unit(extreme, candidate.represented.unit)))
             if (candidate.represented.lower is None or rounded >= candidate.represented.lower) and (
                 candidate.represented.upper is None or rounded <= candidate.represented.upper
             ):
@@ -4334,9 +4334,13 @@ class PaperTradingEngine:
         # this among the top costs on a saturated core purely because the book
         # never shrinks. Memoised on the same order-book version counter as
         # `_reserved_for_orders`, plus the operator date it is asking about.
-        timezone = ZoneInfo(self._settings.paper_trading_timezone)
-        target_date = now.astimezone(timezone).date()
-        key = (self.orders.version, target_date)
+        #
+        # Keyed on market_id alone (2026-11-23 review): each market is one
+        # local day and its id is unique, so any filled entry still in the
+        # book means "already traded". Filtering by the operator's calendar
+        # day let a Tokyo market stopped out at 05:30Z be re-bought at 06:00Z
+        # (midnight in Mexico City, still the same day in Tokyo).
+        key = (self.orders.version,)
         cached = self._entered_markets_today_cache
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -4344,7 +4348,6 @@ class PaperTradingEngine:
             order.market_id
             for order in self.orders.values()
             if order.purpose == "ENTRY"
-            and order.submitted_at.astimezone(timezone).date() == target_date
             and (
                 order.status in {"PARTIAL", "FILLED"}
                 or order.remaining_shares < order.original_shares

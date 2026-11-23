@@ -178,11 +178,13 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 todo.append(market_id)
     todo = todo[: args.max]
     resolved = 0
+    failed = 0
     rows: list[dict[str, object]] = []
     for market_id in todo:
         try:
             payload = fetch(f"{GAMMA}/markets/{market_id}")
         except (urllib.error.URLError, TimeoutError, ValueError):
+            failed += 1
             continue
         result = resolution_from_payload(payload) if isinstance(payload, dict) else None
         rows.append(
@@ -195,7 +197,10 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         resolved += 1 if result else 0
         time.sleep(0.05)
     append_jsonl(path, rows)
-    print(f"consultados {len(rows)} mercados; {resolved} ya tienen resultado final")
+    print(
+        f"candidatos {len(wanted)} (día ya terminado); consultados {len(rows)}; "
+        f"{resolved} con resultado final; {failed} consultas fallidas"
+    )
     return 0
 
 

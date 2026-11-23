@@ -199,3 +199,50 @@ def test_reconciler_marks_stale_corrections_and_improbable_jumps() -> None:
     assert {"stale", "physically_improbable_jump"} <= set(
         result.observations[2].quality_flags
     )
+
+
+def test_a_single_station_over_the_row_cap_is_fetched_in_time_windows() -> None:
+    """2026-11-23: half-hourly stations plus SPECIs exceed AWC's 400 rows in
+    the 192 h recent-history window; one of them aborted the whole refresh
+    (_MetarResponseAtLimit). The station's window is halved instead."""
+
+    calls: list[tuple[str, str | None]] = []
+    base = datetime(2026, 11, 23, 23, 0, tzinfo=UTC)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hours = int(request.url.params["hours"])
+        ending = request.url.params.get("date")
+        calls.append((request.url.params["hours"], ending))
+        if hours > 100:
+            return httpx.Response(200, json=[{"icaoId": "EHAM", "temp": 5,
+                                              "obsTime": 1}] * 400)
+        end = base if ending is None else datetime.strptime(ending, "%Y%m%d_%H%M").replace(
+            tzinfo=UTC
+        )
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "icaoId": "EHAM",
+                    "temp": 5,
+                    "obsTime": int((end - timedelta(minutes=30 * step)).timestamp()),
+                }
+                for step in range(hours * 2)
+            ],
+        )
+
+    async def run() -> list[Observation]:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://test"
+        ) as client:
+            return await AviationWeatherProvider(client).observations_for_stations(
+                ["EHAM"], hours=192
+            )
+
+    observations = asyncio.run(run())
+
+    assert ("192", None) in calls
+    assert ("96", None) in calls
+    assert any(hours == "96" and ending is not None for hours, ending in calls)
+    assert len(observations) >= 380
+    assert len({item.observed_at for item in observations}) == len(observations)

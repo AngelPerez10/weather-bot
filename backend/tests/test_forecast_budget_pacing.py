@@ -66,6 +66,7 @@ def _runtime(provider: OpenMeteoEnsembleProvider) -> DiscoveryRuntime:
         for index, station_id in enumerate(STATIONS)
     }
     runtime._weather = SimpleNamespace()
+    runtime._read_model = SimpleNamespace(specs={})
     runtime._active_forecast_stations = lambda now: {
         (station_id, day): "UTC"
         for station_id in STATIONS
@@ -125,3 +126,72 @@ def test_scheduled_refresh_stretches_to_last_until_the_utc_reset() -> None:
     # Not even one refresh left: wait for the reset instead of failing all day.
     runtime._forecast.weighted_calls_today = 8950
     assert runtime._forecast_refresh_interval_seconds(NOW) == 12 * 3600
+
+
+def test_only_running_day_keys_count_as_attempted() -> None:
+    """2026-11-23 review: tomorrow's keys were marked attempted, so at local
+    midnight the new day never triggered an incremental refresh and kept
+    yesterday's "tomorrow" projection (no observed merge, stale bias)."""
+
+    runtime = _runtime(_provider([]))
+
+    asyncio.run(runtime._refresh_forecasts(NOW))
+
+    assert runtime._forecast_attempted_station_ids == {
+        (station_id, TODAY) for station_id in STATIONS
+    }
+
+
+def test_pacing_is_measured_from_the_last_full_refresh() -> None:
+    """Recomputing against a shrinking day fired refreshes early and drained
+    the holdback; the interval must be fixed once a refresh has happened."""
+
+    runtime = _runtime(_provider([]))
+    runtime._forecast_full_refresh_cost = 200
+    runtime._forecast.weighted_calls_today = 9000 - 1000
+    runtime._forecast._weighted_call_date = NOW.date()
+    runtime._forecast_refreshed_at = NOW  # 12 h before the UTC reset
+    expected = 12 * 3600 / 4.5
+
+    later = NOW.replace(hour=20)
+    assert runtime._forecast_refresh_interval_seconds(NOW) == expected
+    assert runtime._forecast_refresh_interval_seconds(later) == expected
+
+    # Under one refresh of budget left: the next one waits for the reset.
+    runtime._forecast.weighted_calls_today = 8950
+    assert runtime._forecast_refresh_interval_seconds(later) == 12 * 3600
+
+
+def test_forecast_observed_extremes_use_the_contract_rows() -> None:
+    """2026-11-23 review: members were merged with the blended extremes
+    (SPECI, five-minute rows) of routine-METAR markets."""
+
+    runtime = _runtime(_provider([]))
+    runtime._read_model = SimpleNamespace(
+        specs={
+            "m": SimpleNamespace(
+                station_id="KAAA",
+                local_date=TODAY,
+                routine_metar_only=True,
+                hourly_data_only=True,
+            )
+        }
+    )
+    calls: list[tuple[str, dict[str, bool]]] = []
+
+    def recording_extrema(station_id, timezone, day, **kwargs):
+        calls.append((station_id, kwargs))
+        return SimpleNamespace(
+            maximum_celsius=Decimal(25),
+            minimum_celsius=Decimal(20),
+            latest_temperature_celsius=Decimal(25),
+        )
+
+    runtime._extrema = recording_extrema
+
+    asyncio.run(runtime._refresh_forecasts(NOW))
+
+    kaaa = {tuple(sorted(kwargs.items())) for station, kwargs in calls if station == "KAAA"}
+    assert kaaa == {(("hourly_only", False), ("routine_metar", True))}
+    other = {tuple(sorted(kwargs.items())) for station, kwargs in calls if station == "KBBB"}
+    assert other == {()}

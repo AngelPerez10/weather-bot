@@ -53,6 +53,9 @@ $local = [ordered]@{
     WEATHER_TRADER_PAPER_FORECAST_REFRESH_SECONDS              = "1800"
     WEATHER_TRADER_PAPER_FORECAST_MAX_AGE_SECONDS              = "3600"
     WEATHER_TRADER_OPEN_METEO_DAILY_WEIGHTED_CALL_BUDGET       = "9000"
+    # Respaldo gratuito de NOAA (NBM, EE.UU. y Panamá) donde Open-Meteo no
+    # tenga pronóstico; ~28 MB por ciclo horario, piso propio de 0.97.
+    WEATHER_TRADER_NBM_ENABLED                                 = "true"
     WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MIN_PROBABILITY   = "0.95"
     WEATHER_TRADER_PAPER_PROBABILISTIC_RECENT_HISTORY_DAYS     = "7"
     WEATHER_TRADER_PAPER_PROBABILISTIC_MAX_ENSEMBLE_SHARE_ALREADY_WRONG = "0.25"

@@ -71,6 +71,10 @@ CITY_TIMEZONES = {
 }
 
 
+def _utc_today() -> date:
+    return datetime.now(UTC).date()
+
+
 class ResolutionRulesParser:
     """A deterministic, fail-closed parser. LLM extraction may be added only upstream."""
 
@@ -229,13 +233,30 @@ class ResolutionRulesParser:
         if not match:
             return None
         month, day, year = match.groups()
-        try:
-            parsed = datetime.strptime(
-                f"{month} {day} {year or datetime.now(UTC).year}", "%B %d %Y"
-            ).replace(tzinfo=UTC)
-            return parsed.date()
-        except ValueError:
+        if year:
+            try:
+                return datetime.strptime(f"{month} {day} {year}", "%B %d %Y").date()
+            except ValueError:
+                return None
+        # Questions carry no year ("on November 24?"). Daily markets are listed
+        # a day or two ahead and settle a day or two after, so the right year
+        # is the one that puts the date nearest to today: on Dec 31 "January 1"
+        # is next year, on Jan 1 "December 31" is last year (2026-11-23 review;
+        # the current year alone read both wrong).
+        today = _utc_today()
+        candidates = []
+        for offset in (-1, 0, 1):
+            try:
+                candidates.append(
+                    datetime.strptime(
+                        f"{month} {day} {today.year + offset}", "%B %d %Y"
+                    ).date()
+                )
+            except ValueError:
+                continue  # February 29 outside a leap year
+        if not candidates:
             return None
+        return min(candidates, key=lambda value: abs((value - today).days))
 
     def _extract_station(
         self, rules: str

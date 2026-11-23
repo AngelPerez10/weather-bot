@@ -124,3 +124,41 @@ async def test_invalid_checkpoint_blocks_entries_without_overwriting_it(tmp_path
         assert "paper_local_checkpoint_unhealthy" in payload["shadow_live_blockers"]
     finally:
         await runtime._close_clients()
+
+
+def test_a_market_traded_before_operator_midnight_stays_traded_after_it() -> None:
+    """2026-11-23 review: "already traded today" filtered by the operator's
+    calendar day (America/Mexico_City), so a Tokyo market stopped out at
+    05:30Z could be re-bought at 06:00Z, still the same day in Tokyo."""
+
+    from datetime import UTC, date, datetime, timedelta
+    from decimal import Decimal
+
+    from weather_trader.config import Settings
+    from weather_trader.paper.engine import PaperTradingEngine
+    from weather_trader.paper.models import PaperOrder
+
+    engine = PaperTradingEngine(Settings(execution_mode="paper"))
+    bought = datetime(2026, 11, 23, 5, 0, tzinfo=UTC)  # 23:00 on the 22nd in CDMX
+    engine.orders["tokyo"] = PaperOrder(
+        order_id="tokyo",
+        signal_id="s",
+        market_id="tokyo-market",
+        token_id="t",
+        title="Tokyo",
+        city="Tokyo",
+        target_date=date(2026, 11, 23),
+        outcome="No",
+        side="BUY",
+        purpose="ENTRY",
+        limit_price=Decimal("0.95"),
+        original_shares=Decimal(5),
+        remaining_shares=Decimal(0),
+        queue_ahead_shares=Decimal(0),
+        submitted_at=bought,
+        expires_at=bought + timedelta(minutes=5),
+        status="FILLED",
+    )
+
+    after_midnight_in_mexico = datetime(2026, 11, 23, 6, 30, tzinfo=UTC)
+    assert "tokyo-market" in engine._entered_markets_today(after_midnight_in_mexico)
