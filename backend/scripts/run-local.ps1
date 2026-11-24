@@ -75,6 +75,9 @@ $local = [ordered]@{
     WEATHER_TRADER_PAPER_FORECAST_MIN_LOCAL_HOUR_MINIMUM      = "0"
     WEATHER_TRADER_PAPER_CHECKPOINT_PATH                      = (Join-Path $DataDir "paper-state.json")
     WEATHER_TRADER_PAPER_DECISION_JOURNAL_PATH                 = (Join-Path $DataDir "paper-audit.sqlite3")
+    # Registro de la carrera: libro del token ganador en el instante en que un
+    # reporte decide un rango (punto 1, 2026-11-24). Pocas filas al día.
+    WEATHER_TRADER_PAPER_RACE_LOG_PATH                        = (Join-Path $DataDir "race-log.jsonl")
     WEATHER_TRADER_MIRROR_CHECKPOINT_PATH                     = (Join-Path $DataDir "mirror-state.json")
     WEATHER_TRADER_DISTRIBUTION_CHECKPOINT_PATH               = (Join-Path $DataDir "distribution-state.json")
     WEATHER_TRADER_WEATHER_CACHE_CHECKPOINT_PATH              = (Join-Path $DataDir "weather-cache.json")

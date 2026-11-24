@@ -22,6 +22,7 @@ import httpx
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from weather_trader.analysis.decision_journal import PaperDecisionJournal
+from weather_trader.analysis.race_log import RaceLog, RaceMarket
 from weather_trader.api.store import ReadModel
 from weather_trader.config import ExecutionMode, Settings
 from weather_trader.database import (
@@ -99,6 +100,7 @@ from weather_trader.weather import (
 from weather_trader.weather.hko import HKO_STATION_ID, HkoObservationProvider
 from weather_trader.weather.metar_settlement import routine_metar_temperature
 from weather_trader.weather.nbm import NbmHourlyProvider
+from weather_trader.weather.tgftp_cycle import TgftpCycleProvider
 
 logger = logging.getLogger(__name__)
 
@@ -516,6 +518,8 @@ class DiscoveryRuntime:
     # ``__new__``; real instances overwrite them in ``__init__``.
     _hko: HkoObservationProvider | None = None
     _nbm: NbmHourlyProvider | None = None
+    _tgftp_cycle: TgftpCycleProvider | None = None
+    _race_log: RaceLog | None = None
     _paper_hko_refresh_error: str | None = None
     _paper_hko_last_refresh_at: datetime | None = None
     _publish_minutes_seeded = False
@@ -729,6 +733,22 @@ class DiscoveryRuntime:
         # when Open-Meteo has none for the same (station, day).
         self._nbm_forecast_cache: dict[tuple[str, date], EnsembleExtremeForecast] = {}
         self._nbm_checked_at: datetime | None = None
+        self._tgftp_cycle = (
+            TgftpCycleProvider(base_url=settings.tgftp_base_url)
+            if settings.tgftp_cycle_enabled
+            else None
+        )
+        self._paper_tgftp_cycle_error: str | None = None
+        self._race_log = (
+            RaceLog(
+                Path(settings.paper_race_log_path),
+                correction_buffer=settings.paper_monotonic_correction_buffer,
+            )
+            if settings.paper_race_log_path
+            else None
+        )
+        self._paper_tgftp_cycle_rows = 0
+        self._paper_tgftp_cycle_last_poll_at: datetime | None = None
         self._paper_nbm_refresh_error: str | None = None
         self._paper_nbm_last_rebuild_at: datetime | None = None
         open_meteo_api_key = (
@@ -1083,6 +1103,13 @@ class DiscoveryRuntime:
                         name="weather-hko-contractual",
                     )
                 )
+            if self._tgftp_cycle is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_tgftp_cycle(),
+                        name="weather-tgftp-cycle-tail",
+                    )
+                )
             if self._nbm is not None:
                 self._tasks.append(
                     asyncio.create_task(
@@ -1197,6 +1224,7 @@ class DiscoveryRuntime:
             "weather_gov_timeseries": self._weather_gov_timeseries,
             "hko": self._hko,
             "nbm": self._nbm,
+            "tgftp_cycle": self._tgftp_cycle,
         }
         for name, client in optional.items():
             if client is not None:
@@ -2881,6 +2909,41 @@ class DiscoveryRuntime:
         open_meteo = self._forecast_cache.get(key)
         return open_meteo is None or not self._forecast_is_fresh(open_meteo, now)
 
+    async def _run_tgftp_cycle(self) -> None:
+        """Tail the whole-world METAR cycle files every second."""
+
+        while True:
+            try:
+                if self._read_model.markets:
+                    await self._refresh_tgftp_cycle(datetime.now(UTC))
+            except Exception as exc:  # noqa: BLE001 - keep the fast feed alive
+                self._paper_tgftp_cycle_error = type(exc).__name__
+                logger.warning("tgftp cycle tail error: %s", type(exc).__name__)
+            await asyncio.sleep(float(self._settings.tgftp_cycle_poll_seconds))
+
+    async def _refresh_tgftp_cycle(self, now: datetime) -> None:
+        assert self._tgftp_cycle is not None
+        station_ids = {
+            station_id
+            for station_id in self._active_observation_station_ids(now)
+            if self._is_icao_station(station_id)
+        }
+        if not station_ids:
+            return
+        observations = await self._tgftp_cycle.poll(now, station_ids)
+        self._paper_tgftp_cycle_last_poll_at = now
+        self._paper_tgftp_cycle_error = self._tgftp_cycle.last_error
+        if not observations:
+            return
+        self._paper_tgftp_cycle_rows += len(observations)
+        weather_changed, changed_station_ids = self._ingest_weather_observations(
+            observations, now
+        )
+        if weather_changed:
+            self._paper_entry_inputs_revision += 1
+            self._paper_pending_entry_station_ids.update(changed_station_ids)
+            self._paper_cycle_wakeup.set()
+
     async def _run_nbm_forecast(self) -> None:
         """Keep NBM fallback forecasts current apart from the trading cycle."""
 
@@ -3469,7 +3532,72 @@ class DiscoveryRuntime:
                 # long the original one waited for its confirmation.
                 if marked_at is not None:
                     marked_at.setdefault(station_id, now)
+        if changed_station_ids and self._race_log is not None:
+            try:
+                self._observe_race(changed_station_ids, now)
+            except Exception as exc:  # noqa: BLE001 - measurement only
+                logger.warning("Race log unavailable: %s", type(exc).__name__)
         return weather_changed, changed_station_ids
+
+    def _observe_race(self, station_ids: set[str], now: datetime) -> None:
+        """Record the book at the instant a report decides a bin."""
+
+        assert self._race_log is not None
+        wanted = {station_id.upper() for station_id in station_ids}
+        markets: list[tuple[RaceMarket, ResolutionSpec]] = []
+        for market in self._read_model.markets.values():
+            spec = self._read_model.specs.get(market.market_id)
+            if (
+                spec is None
+                or (spec.station_id or "").upper() not in wanted
+                or not spec.timezone
+                or spec.local_date is None
+                or not self._is_market_local_today(spec, now)
+            ):
+                continue
+            represented = self._question_parser.parse(market.question)
+            tokens = {item.label.casefold(): item.token_id for item in market.outcomes}
+            if represented is None or "yes" not in tokens or "no" not in tokens:
+                continue
+            markets.append(
+                (
+                    RaceMarket(
+                        market_id=market.market_id,
+                        question=market.question,
+                        station_id=(spec.station_id or "").upper(),
+                        represented=represented,
+                        yes_token_id=tokens["yes"],
+                        no_token_id=tokens["no"],
+                        routine_metar_only=spec.routine_metar_only,
+                    ),
+                    spec,
+                )
+            )
+        specs = {item.market_id: spec for item, spec in markets}
+
+        def blended(item: RaceMarket) -> StationExtrema | None:
+            spec = specs[item.market_id]
+            assert spec.timezone and spec.local_date
+            return self._extrema(item.station_id, spec.timezone, spec.local_date)
+
+        def contract(item: RaceMarket) -> StationExtrema | None:
+            spec = specs[item.market_id]
+            assert spec.timezone and spec.local_date
+            return self._extrema(
+                item.station_id,
+                spec.timezone,
+                spec.local_date,
+                hourly_only=spec.hourly_data_only,
+                routine_metar=spec.routine_metar_only,
+            )
+
+        self._race_log.observe(
+            now,
+            (item for item, _ in markets),
+            blended,
+            contract,
+            self._book_cache.get,
+        )
 
     async def _refresh_forecasts(
         self, now: datetime, *, station_ids: set[str] | None = None
@@ -6230,6 +6358,28 @@ class DiscoveryRuntime:
                 self._settings.open_meteo_daily_weighted_call_budget
             ),
             "paper_forecast_full_refresh_cost": self._forecast_full_refresh_cost,
+            "paper_race_log_recorded": (
+                self._race_log.recorded if self._race_log is not None else 0
+            ),
+            "paper_race_log_with_ask_le_097": (
+                self._race_log.with_ask_at_097 if self._race_log is not None else 0
+            ),
+            "paper_tgftp_cycle_enabled": int(self._tgftp_cycle is not None),
+            "paper_tgftp_cycle_rows": self._paper_tgftp_cycle_rows,
+            "paper_tgftp_cycle_requests": (
+                self._tgftp_cycle.request_count if self._tgftp_cycle else 0
+            ),
+            "paper_tgftp_cycle_megabytes": (
+                round(self._tgftp_cycle.bytes_read / 1_000_000, 2)
+                if self._tgftp_cycle
+                else 0
+            ),
+            "paper_tgftp_cycle_error": self._paper_tgftp_cycle_error,
+            "paper_tgftp_cycle_last_poll_at": (
+                self._paper_tgftp_cycle_last_poll_at.isoformat()
+                if self._paper_tgftp_cycle_last_poll_at
+                else None
+            ),
             "paper_nbm_enabled": int(self._nbm is not None),
             "paper_nbm_cycle": (
                 self._nbm.cycle.isoformat()

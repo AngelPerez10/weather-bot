@@ -250,6 +250,9 @@ class Settings(BaseSettings):
     paper_data_loop_seconds: float = Field(default=1, ge=0.5, le=30)
     paper_signal_audit_heartbeat_seconds: int = Field(default=300, ge=60, le=3600)
     paper_decision_journal_path: str | None = None
+    # JSONL race log (analysis/race_log.py): book state of each bin's
+    # winning token the instant a report first decides it. Off when unset.
+    paper_race_log_path: str | None = None
     # Rejected hourly samples older than this are pruned from the local audit
     # journal (it grew ~65 MB per running day); authorized samples and closed
     # trades are kept.
@@ -427,6 +430,11 @@ class Settings(BaseSettings):
     # The reference trader works 48 cities; anything outside this set falls back
     # to the AWC API and gives up the tgftp lead entirely.
     tgftp_station_count: int = Field(default=48, ge=1, le=48)
+    # Whole-world tail of the NWS hourly cycle files (weather/tgftp_cycle.py):
+    # one ranged request per file per poll covers EVERY station, cutting the
+    # published -> noticed gap from a measured ~46 s median to ~1-2 s.
+    tgftp_cycle_enabled: bool = True
+    tgftp_cycle_poll_seconds: float = Field(default=1.0, ge=0.5, le=30)
     # Open positions remain auditable after they disappear from active Gamma
     # discovery. Resolution polling is intentionally outside the hot path.
     paper_market_resolution_refresh_seconds: int = Field(default=60, ge=15, le=900)
