@@ -71,7 +71,9 @@ $local = [ordered]@{
     WEATHER_TRADER_PORT                                       = "$Port"
     WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MAX_ORDER_NOTIONAL = "5"
     WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MIN_ASK_PRICE    = "0.70"
-    WEATHER_TRADER_PAPER_FORECAST_MIN_LOCAL_HOUR_MAXIMUM      = "10"
+    # 2026-11-29 (decisión del usuario tras Atlanta, que entró a las 10:08
+    # locales con toda la tarde por delante): máximas desde las 13h locales.
+    WEATHER_TRADER_PAPER_FORECAST_MIN_LOCAL_HOUR_MAXIMUM      = "13"
     WEATHER_TRADER_PAPER_FORECAST_MIN_LOCAL_HOUR_MINIMUM      = "0"
     WEATHER_TRADER_PAPER_CHECKPOINT_PATH                      = (Join-Path $DataDir "paper-state.json")
     WEATHER_TRADER_PAPER_DECISION_JOURNAL_PATH                 = (Join-Path $DataDir "paper-audit.sqlite3")
