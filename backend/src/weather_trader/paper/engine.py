@@ -1967,6 +1967,16 @@ class PaperTradingEngine:
         )
         if exact_bucket and not exact_bucket_window_open:
             reasons.append("exact_bucket_extreme_window_not_open")
+        # Folded into the same flag so every forecast path that honours the
+        # exact-bucket clock also honours this; a sealed entry never needs it.
+        if (
+            exact_bucket
+            and candidate.outcome == "Yes"
+            and not self._settings.paper_probabilistic_exact_bucket_yes_enabled
+            and not monotonic_confirmation
+        ):
+            reasons.append("exact_bucket_yes_disabled")
+            exact_bucket_window_open = False
         recent_history_contradiction = bool(
             not monotonic_confirmation
             and self._recent_history_contradicts_no(candidate)
@@ -2748,6 +2758,34 @@ class PaperTradingEngine:
             ):
                 wrong += 1
         return Decimal(wrong) / Decimal(len(members)) > limit
+
+    def _off_track_threatens_position(self, candidate: PaperCandidate) -> bool:
+        """Whether an open forecast position must leave because its forecast
+        is off track (`_ensemble_off_track`).
+
+        An off-track day runs past the members in one direction: hotter for a
+        maximum, colder for a minimum. Only an outcome that can never be hurt
+        by the extreme moving further that way is safe to keep: "X or higher"
+        Yes / "X or below" No on a maximum, and "X or below" Yes / "X or
+        higher" No on a minimum. Every other shape -- bands, exact buckets and
+        the opposite thresholds -- may land in its losing region, and the
+        forecast that priced it can no longer say how likely that is
+        (Atlanta 2026-11-24).
+        """
+
+        if not self._ensemble_off_track(candidate):
+            return False
+        represented = candidate.represented
+        lower, upper = represented.lower, represented.upper
+        if represented.kind == "maximum":
+            only_helped = (candidate.outcome == "Yes" and upper is None and lower is not None) or (
+                candidate.outcome == "No" and lower is None and upper is not None
+            )
+        else:
+            only_helped = (candidate.outcome == "Yes" and lower is None and upper is not None) or (
+                candidate.outcome == "No" and upper is None and lower is not None
+            )
+        return not only_helped
 
     def _recent_history_contradicts_no(self, candidate: PaperCandidate) -> bool:
         """Whether the station itself, on a recent completed day, produced the
@@ -3966,6 +4004,46 @@ class PaperTradingEngine:
                     "forecast_invalidated_exit",
                 )
                 closed += 1
+                continue
+            # The forecast that priced this position has been disproven by
+            # today's readings (Atlanta 2026-11-24): leave at the bid instead
+            # of riding an unpriced bet to settlement. A reading that already
+            # seals the outcome, or a locked band, keeps the position.
+            if (
+                self._settings.paper_probabilistic_off_track_exit_enabled
+                and not entered_on_seal
+                and candidate is not None
+                and not data_still_supports_entry
+                and not band_reading_locked
+                and fresh_post_entry_book
+                and best_bid is not None
+                and confirmation_elapsed
+                and self._off_track_threatens_position(candidate)
+            ):
+                off_track_floor = (
+                    position.average_entry
+                    - self._settings.paper_probabilistic_off_track_exit_max_loss
+                )
+                if best_bid >= off_track_floor:
+                    self._close(
+                        market_id,
+                        updated,
+                        updated.shares,
+                        best_bid,
+                        now,
+                        "forecast_off_track_exit",
+                    )
+                    closed += 1
+                    continue
+                # Air pocket: rest the exit at the floor; the next cycle sells
+                # as soon as a buyer reaches it, and the target returns to
+                # 0.99 if the forecast catches up first.
+                self.positions[market_id] = updated.model_copy(
+                    update={
+                        "exit_order_price": max(off_track_floor, Decimal("0.01")),
+                        "exit_status": "off_track_resting_at_floor",
+                    }
+                )
                 continue
             # The price-based drawdown stop for forecast entries is opt-in now
             # (`paper_probabilistic_entry_max_drawdown`, default 0 = off); the

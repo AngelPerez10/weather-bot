@@ -5503,6 +5503,9 @@ def test_forecast_entry_waits_until_the_station_has_left_the_extreme() -> None:
         paper_probabilistic_entry_enabled=True,
         paper_probabilistic_entry_min_interval_seconds=0,
         paper_probabilistic_extreme_reversal_enabled=True,
+        # Exercises the reversal gate on the Munich shape, which the lane no
+        # longer buys by default (2026-11-29).
+        paper_probabilistic_exact_bucket_yes_enabled=True,
     )
     # 13:56Z = 15:56 in Europe/Paris, past the 15h exact-bucket hour floor.
     now = datetime(2026, 8, 7, 13, 56, tzinfo=UTC)
@@ -5660,11 +5663,16 @@ def test_recent_history_veto_rounds_to_the_market_unit_and_spares_yes_bets() -> 
 
 
 def _minimum_no_candidate(
-    now: datetime, members_min: tuple[Decimal, ...], observed_min: Decimal
+    now: datetime,
+    members_min: tuple[Decimal, ...],
+    observed_min: Decimal,
+    *,
+    bid: str = ".85",
+    ask: str = ".86",
 ) -> PaperCandidate:
     """Warsaw 2026-09-13 shape: 'lowest 5C or below' No on a 99.7% ensemble."""
 
-    candidate = _candidate(now, ".85", ".86", bid_size="20", ask_size="20")
+    candidate = _candidate(now, bid, ask, bid_size="20", ask_size="20")
     extrema = replace(
         candidate.extrema,
         maximum_celsius=Decimal(19),
@@ -5729,6 +5737,132 @@ def test_forecast_lane_is_vetoed_once_observations_have_proven_the_ensemble_wron
     assert "ensemble_off_track_vs_observations" not in engine.signals[-1].reasons
 
 
+def _off_track_exit_settings(**overrides: object) -> Settings:
+    base: dict[str, object] = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_require_monotonic_confirmation": False,
+        "paper_require_rapid_exit_book": True,
+        "paper_probabilistic_entry_enabled": True,
+        "paper_probabilistic_entry_min_interval_seconds": 0,
+    }
+    base.update(overrides)
+    return Settings(**base)
+
+
+_WARM_MEMBERS = (Decimal(11),) * 90 + (Decimal(12),) * 60 + (Decimal(13),) * 32
+
+
+def test_an_open_forecast_position_is_sold_once_observations_disprove_its_forecast() -> None:
+    """Atlanta 2026-11-24: an hour after entry the station had beaten the
+    members and the off-track check fired, but it only blocked new entries;
+    the open No rode to settlement and lost the whole stake (-$10.24)."""
+
+    now = datetime(2026, 8, 7, 4, tzinfo=UTC)
+    engine = PaperTradingEngine(_off_track_exit_settings())
+    engine.cycle([_minimum_no_candidate(now, _WARM_MEMBERS, Decimal(13))], now)
+    assert engine.account(now).open_positions == 1
+
+    later = now + timedelta(minutes=5)
+    engine.cycle(
+        [_minimum_no_candidate(later, _WARM_MEMBERS, Decimal(7), bid=".78", ask=".80")], later
+    )
+
+    assert engine.account(later).open_positions == 0
+    trade = engine.closed_trades[-1]
+    assert trade.reason == "forecast_off_track_exit"
+    assert trade.exit_price == Decimal(".78")
+
+
+def test_the_off_track_exit_rests_at_its_floor_instead_of_dumping_into_an_air_pocket() -> None:
+    now = datetime(2026, 8, 7, 4, tzinfo=UTC)
+    engine = PaperTradingEngine(_off_track_exit_settings())
+    engine.cycle([_minimum_no_candidate(now, _WARM_MEMBERS, Decimal(13))], now)
+    entry = engine.positions["market-1"].average_entry
+
+    later = now + timedelta(minutes=5)
+    engine.cycle(
+        [_minimum_no_candidate(later, _WARM_MEMBERS, Decimal(7), bid=".30", ask=".80")], later
+    )
+
+    position = engine.positions["market-1"]
+    assert position.exit_order_price == entry - Decimal("0.20")
+    assert position.exit_status == "off_track_resting_at_floor"
+    assert not engine.closed_trades
+
+
+def test_the_off_track_exit_can_be_switched_off() -> None:
+    now = datetime(2026, 8, 7, 4, tzinfo=UTC)
+    engine = PaperTradingEngine(
+        _off_track_exit_settings(paper_probabilistic_off_track_exit_enabled=False)
+    )
+    engine.cycle([_minimum_no_candidate(now, _WARM_MEMBERS, Decimal(13))], now)
+    later = now + timedelta(minutes=5)
+    engine.cycle(
+        [_minimum_no_candidate(later, _WARM_MEMBERS, Decimal(7), bid=".78", ask=".80")], later
+    )
+    assert engine.account(later).open_positions == 1
+
+
+def test_an_off_track_forecast_only_threatens_outcomes_the_miss_can_hurt() -> None:
+    """A day running colder than forecast can only help 'X or higher' No and
+    'X or below' Yes on a minimum; every other shape may land in its losing
+    region, so it leaves."""
+
+    now = datetime(2026, 8, 7, 4, tzinfo=UTC)
+    engine = PaperTradingEngine(_off_track_exit_settings())
+    base = _minimum_no_candidate(now, _WARM_MEMBERS, Decimal(7))
+
+    def shape(lower: int | None, upper: int | None, outcome: str) -> PaperCandidate:
+        return replace(
+            base,
+            outcome=outcome,
+            represented=QuestionTemperatureRange(
+                lower=None if lower is None else Decimal(lower),
+                upper=None if upper is None else Decimal(upper),
+                unit="C",
+                kind="minimum",
+            ),
+        )
+
+    assert engine._off_track_threatens_position(shape(None, 5, "No"))  # Warsaw
+    assert engine._off_track_threatens_position(shape(4, 5, "No"))
+    assert engine._off_track_threatens_position(shape(4, 5, "Yes"))
+    assert not engine._off_track_threatens_position(shape(None, 5, "Yes"))
+    assert not engine._off_track_threatens_position(shape(15, None, "No"))
+    # A forecast still tracking the day threatens nothing.
+    tracking = replace(shape(None, 5, "No"), extrema=replace(base.extrema, minimum_celsius=Decimal(13)))
+    tracking = replace(tracking, primary_extrema=tracking.extrema)
+    assert not engine._off_track_threatens_position(tracking)
+
+
+def test_the_forecast_lane_no_longer_buys_yes_on_an_exact_bucket() -> None:
+    """Madrid 2026-11-24: 'highest exactly 8C' Yes at 0.89, peak 77 minutes
+    behind it, then a late warm front printed 9C. Exact-bucket Yes wins
+    cents and loses the stake; the lane skips it unless re-enabled."""
+
+    now = datetime(2026, 8, 7, 15, tzinfo=UTC)  # 17:00 in Paris
+    candidate = _forecast_yes_candidate(now, ".88", ".89", observed_maximum=24)
+    candidate = replace(
+        candidate,
+        represented=QuestionTemperatureRange(
+            lower=Decimal(24), upper=Decimal(24), unit="C", kind="maximum"
+        ),
+        forecast=replace(candidate.forecast, member_maxima_celsius=(Decimal(24),) * 182),
+    )
+    blocked = PaperTradingEngine(_forecast_exit_settings())
+    blocked.cycle([candidate], now)
+    assert "exact_bucket_yes_disabled" in blocked.signals[-1].reasons
+    assert blocked.account(now).open_positions == 0
+    assert blocked.account(now).open_orders == 0
+
+    allowed = PaperTradingEngine(
+        _forecast_exit_settings(paper_probabilistic_exact_bucket_yes_enabled=True)
+    )
+    allowed.cycle([candidate], now)
+    assert "exact_bucket_yes_disabled" not in allowed.signals[-1].reasons
+
+
 def test_reversal_before_the_afternoon_does_not_count_as_the_extreme_passing() -> None:
     """Seattle 2026-09-13: 55F overnight, 54F from dawn on, bought 'No 64-65F'
     at 10:09 local because the reading sat 1F under the running maximum for
@@ -5743,6 +5877,7 @@ def test_reversal_before_the_afternoon_does_not_count_as_the_extreme_passing() -
         paper_probabilistic_entry_min_interval_seconds=0,
         paper_probabilistic_extreme_reversal_enabled=True,
         paper_forecast_min_local_hour_maximum=10,
+        paper_probabilistic_exact_bucket_yes_enabled=True,
     )
     # 08:09Z = 10:09 in Europe/Paris; reading 21C for 40 minutes under a 22C max.
     morning = datetime(2026, 8, 7, 7, 29, tzinfo=UTC)

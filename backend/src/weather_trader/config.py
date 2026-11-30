@@ -687,6 +687,27 @@ class Settings(BaseSettings):
     paper_probabilistic_max_ensemble_share_already_wrong: Decimal = Field(
         default=Decimal("0.25"), ge=0, le=1
     )
+    # 2026-11-24 Atlanta: "64-65F" No bought at 10:08 local on a 99.2%
+    # forecast; an hour later the station (60F) had already beaten the
+    # members and this very check flagged the forecast as off track, but it
+    # only blocked NEW entries -- the open position rode to settlement and
+    # lost -$10.24 when the maximum landed on 64.04F. An open forecast-lane
+    # position whose forecast the observations have disproven is now sold at
+    # the best bid (`forecast_off_track_exit`), unless the miss can only help
+    # it (e.g. "X or higher" Yes on a day running hotter than forecast) or the
+    # reading has already sealed it. A bid more than
+    # `paper_probabilistic_off_track_exit_max_loss` under the entry is an air
+    # pocket: the exit rests at that floor instead of dumping into it.
+    paper_probabilistic_off_track_exit_enabled: bool = True
+    paper_probabilistic_off_track_exit_max_loss: Decimal = Field(
+        default=Decimal("0.20"), ge=0, le=1
+    )
+    # 2026-11-24 Madrid: "highest exactly 8C" Yes at 0.89 -- the peak had been
+    # behind it for 77 minutes, then a late warm front printed 9C. A Yes on an
+    # exact bucket wins cents and loses the whole stake (history: 19 of 20
+    # won, net -$0.87). The forecast lane no longer buys them; a sealed
+    # (monotonic) entry is unaffected and No on exact buckets is unchanged.
+    paper_probabilistic_exact_bucket_yes_enabled: bool = False
     # 2026-09-14: OFF by default. Measured over two full days (2,244 resolved
     # markets, 7,117 real fills): waiting for the reversal left the lane with
     # 2 entries/day and no margin (by then the market had repriced), while
