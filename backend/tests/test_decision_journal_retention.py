@@ -45,8 +45,12 @@ def test_old_rejected_samples_are_thinned_and_the_file_shrinks(tmp_path) -> None
     signals.append(_signal("authorized", day, allowed=True, probability="0.3"))
     signals.append(_signal("recent", NOW - timedelta(hours=1), allowed=False, probability="0.1"))
     closed = [{"payload": {"trade_id": "t1", "pnl": "1"}}]
-    journal._last_pruned_at = NOW  # keep the first write from pruning
+    # append() prunes on the real clock; pinning the last pass to "now" keeps
+    # this write from pruning on any date (it used to break once the fixed
+    # NOW was more than 72 h in the past), then the controlled pass runs.
+    journal._last_pruned_at = datetime.now(UTC)
     asyncio.run(journal.append(signals, closed, "rev"))
+    journal._last_pruned_at = None
     size_before = path.stat().st_size
 
     journal.prune(NOW + timedelta(hours=7))
