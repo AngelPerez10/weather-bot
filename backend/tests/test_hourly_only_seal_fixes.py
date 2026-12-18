@@ -20,7 +20,7 @@ from weather_trader.config import Settings
 from weather_trader.paper import PaperTradingEngine
 from weather_trader.signals.temperature_market import QuestionTemperatureRange
 
-from test_paper_engine import _candidate
+from paper_engine_helpers import _candidate
 
 _BETWEEN_68_69_F = QuestionTemperatureRange(
     lower=Decimal(68), upper=Decimal(69), unit="F", kind="maximum"

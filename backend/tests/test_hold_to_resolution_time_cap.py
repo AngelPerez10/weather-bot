@@ -15,7 +15,7 @@ from decimal import Decimal
 from weather_trader.config import Settings
 from weather_trader.paper import PaperPosition, PaperTradingEngine
 
-from test_paper_engine import _candidate
+from paper_engine_helpers import _candidate
 
 
 def _engine(**overrides) -> PaperTradingEngine:
