@@ -4,13 +4,12 @@ import asyncio
 import logging
 from collections.abc import Iterable
 from decimal import Decimal, InvalidOperation
-from time import perf_counter
+from time import perf_counter, time
 from typing import Any
 
 import httpx
 
 from .order_book import LocalOrderBook
-
 
 logger = logging.getLogger(__name__)
 
@@ -83,72 +82,60 @@ class ClobMarketDataClient:
             "max_ms": max(samples, default=None),
         }
 
+    @classmethod
+    def _decode_books(
+        cls, response: httpx.Response, requested: set[str], received_ms: int
+    ) -> dict[str, LocalOrderBook]:
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise TypeError("CLOB /books returned a non-list payload")
+        result: dict[str, LocalOrderBook] = {}
+        for raw in payload:
+            if not isinstance(raw, dict):
+                continue
+            token = str(raw.get("asset_id") or "")
+            if token not in requested:
+                continue
+            tick = cls._decimal(raw.get("tick_size"))
+            minimum = cls._decimal(raw.get("min_order_size"))
+            if tick is None or not 0 < tick < 1 or minimum is None or minimum <= 0:
+                continue
+            book = LocalOrderBook(token_id=token, tick_size=tick, min_order_size=minimum)
+            try:
+                book.apply({**raw, "event_type": "book", "asset_id": token})
+            except (KeyError, TypeError, ValueError, InvalidOperation):
+                # Reconcile the other tokens and retry this incomplete one.
+                continue
+            # Stamp each individual response, never the end of a slower batch.
+            book.received_at_ms = book.validated_at_ms = received_ms
+            book.last_trade_price = cls._decimal(raw.get("last_trade_price"))
+            result[token] = book
+        return result
+
+    async def _batch(self, tokens: list[str]) -> dict[str, LocalOrderBook]:
+        response = await self._timed_post("/books", [{"token_id": token} for token in tokens])
+        received_ms = int(time() * 1000)
+        response.raise_for_status()
+        return await asyncio.to_thread(self._decode_books, response, set(tokens), received_ms)
+
     async def books(self, token_ids: Iterable[str]) -> dict[str, LocalOrderBook]:
         ids = list(dict.fromkeys(token_ids))
         results: dict[str, LocalOrderBook] = {}
         batches = [ids[offset : offset + 100] for offset in range(0, len(ids), 100)]
         responses = await asyncio.gather(
-            *(
-                self._timed_post(
-                    "/books",
-                    [{"token_id": token_id} for token_id in batch],
-                )
-                for batch in batches
-            ),
-            return_exceptions=True,
+            *(self._batch(batch) for batch in batches), return_exceptions=True
         )
         failures: list[Exception] = []
         for batch, response in zip(batches, responses, strict=True):
             if isinstance(response, BaseException):
-                # gather(return_exceptions=True) also hands back CancelledError
-                # and KeyboardInterrupt, which are not failures of this batch
-                # and must not be swallowed into `failures` -- shutdown has to
-                # keep propagating.
                 if not isinstance(response, Exception):
                     raise response
                 failures.append(response)
                 logger.warning(
-                    "CLOB book batch failed tokens=%d error=%s",
-                    len(batch),
-                    type(response).__name__,
+                    "CLOB book batch failed tokens=%d error=%s", len(batch), type(response).__name__
                 )
-                continue
-            try:
-                response.raise_for_status()
-                payload: Any = response.json()
-            except Exception as exc:
-                failures.append(exc)
-                logger.warning(
-                    "CLOB book batch rejected tokens=%d error=%s",
-                    len(batch),
-                    type(exc).__name__,
-                )
-                continue
-            if not isinstance(payload, list):
-                failures.append(TypeError("CLOB /books returned a non-list payload"))
-                continue
-            for raw in payload:
-                if not isinstance(raw, dict) or not raw.get("asset_id"):
-                    continue
-                book = LocalOrderBook(token_id=str(raw["asset_id"]))
-                book.apply(
-                    {
-                        "event_type": "book",
-                        "asset_id": str(raw["asset_id"]),
-                        "bids": raw.get("bids", []),
-                        "asks": raw.get("asks", []),
-                        "hash": raw.get("hash"),
-                        "timestamp": raw.get("timestamp"),
-                    }
-                )
-                book.tick_size = self._decimal(
-                    raw.get("tick_size"), Decimal("0.01")
-                ) or Decimal("0.01")
-                book.min_order_size = self._decimal(
-                    raw.get("min_order_size"), Decimal(5)
-                ) or Decimal(5)
-                book.last_trade_price = self._decimal(raw.get("last_trade_price"), None)
-                results[book.token_id] = book
+            else:
+                results.update(response)
         if failures and not results:
             raise failures[0]
         if failures:
@@ -161,8 +148,9 @@ class ClobMarketDataClient:
         return results
 
     @staticmethod
-    def _decimal(value: Any, fallback: Decimal | None) -> Decimal | None:
+    def _decimal(value: Any) -> Decimal | None:
         try:
-            return Decimal(str(value)) if value is not None else fallback
+            number = Decimal(str(value))
         except (InvalidOperation, ValueError):
-            return fallback
+            return None
+        return number if number.is_finite() else None

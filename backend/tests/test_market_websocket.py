@@ -139,3 +139,6 @@ async def test_market_websocket_retries_rejected_handshake(monkeypatch) -> None:
 
     assert attempts == 2
     assert client.reconnect_count == 1
+    assert client.last_error is None
+    assert client.last_disconnect == "InvalidStatus"
+    assert client.last_disconnect_at is not None

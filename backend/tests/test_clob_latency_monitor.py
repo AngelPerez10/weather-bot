@@ -60,8 +60,9 @@ async def test_a_429_is_counted_as_throttled() -> None:
         return httpx.Response(429, json={"error": "rate limited"})
 
     client = _client_with(handler)
-    with pytest.raises(Exception):
+    with pytest.raises(httpx.HTTPStatusError) as rejected:
         await client.books(["token-a"])
+    assert rejected.value.response.status_code == 429
 
     assert client.latency_stats["throttled"] == 1
     assert client.latency_stats["requests"] == 1
@@ -76,7 +77,7 @@ async def test_a_timeout_still_records_its_latency() -> None:
         raise httpx.ConnectTimeout("timed out", request=request)
 
     client = _client_with(handler)
-    with pytest.raises(Exception):
+    with pytest.raises(httpx.ConnectTimeout):
         await client.books(["token-a"])
 
     stats = client.latency_stats
