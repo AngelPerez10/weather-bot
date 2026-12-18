@@ -843,6 +843,9 @@ def test_noaa_timeseries_market_uses_noaa_as_its_contractual_source() -> None:
     assert extrema.latest_source == "noaa_aviation_weather"
     assert extrema.maximum_celsius == Decimal(30)
 
+    runtime._settings = Settings(execution_mode="paper", paper_require_contractual_seal=True)
+    assert runtime._contractual_extrema(spec, secondary) is None
+
 
 def test_timeseries_market_prefers_nws_over_metar_when_available() -> None:
     """weather.gov markets should read the feed behind their own resolution page.

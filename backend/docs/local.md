@@ -25,7 +25,7 @@ Remove-Item Env:DISABLE_SQLALCHEMY_CEXT
 ## 2. Secretos (opcional, pero define cuánto opera)
 
 El perfil `run-local.ps1` opera con observaciones meteorológicas y desactiva
-las consultas a Open-Meteo. CheckWX, Synoptic y Telegram son opcionales.
+las entradas por pronóstico, Open-Meteo y NBM. CheckWX, Synoptic y Telegram son opcionales.
 Configúralos en el archivo local de secretos si los necesitas.
 
 ## 3. Arrancar
@@ -48,10 +48,33 @@ vive en el checkpoint local (`paper-state.json`), con respaldo rotativo
 entradas y conserva el archivo para recuperación. El respaldo puede ser anterior
 a la última operación. Compara ambos estados antes de restaurar manualmente.
 
-Comprueba la revisión cargada y el perfil efectivo en `/v1/execution/readiness`.
-El perfil configura 250 ms de latencia simulada para tomas de liquidez y limita
-la pérdida modelada por estación y día al 10% de la banca ajustada por P&L
-realizado. El 10% es un límite paper configurable para estas pruebas.
+### Capital y riesgo de la simulación
+
+La banca inicial y el límite base de inversión son de **1.000 USD en total**.
+El motor reserva 20 USD y el 10 % de los beneficios realizados positivos.
+Una cuenta nueva tiene 980 USD disponibles. Al recuperar una cuenta con base
+de 300 USD se añaden 700 USD a la caja una sola vez. La aportación conserva
+el resultado, las posiciones, las órdenes y los cierres. El motor guarda
+la base de 1.000 USD al arrancar. Si falta la base anterior o se encuentra otra
+inesperada, las entradas se pausan y se conserva el archivo.
+
+El perfil pausa nuevas señales al acumular 15 USD de pérdidas netas realizadas
+en el día de Ciudad de México. La pérdida modelada por estación y fecha se
+limita al 3 % de la banca ajustada por resultado realizado (30 USD al inicio).
+Las posiciones abiertas pueden generar pérdidas adicionales. La simulación
+mantiene 250 ms de latencia para las compras que toman liquidez.
+
+La fuente de resolución del mercado debe haber registrado un extremo que
+determine el resultado con el margen de corrección del motor. La comprobación
+se repite antes de ejecutar la compra. El motivo `contractual_seal_required`
+indica que la evidencia no basta. La espera puede dejar días sin compras y
+una corrección del reporte aún puede causar pérdidas.
+
+Comprueba `paper_profile` y `execution_remains_disabled` en
+`/v1/execution/readiness`, y caja, reserva y resultado en `/v1/paper/account`.
+En `race-log.jsonl` usa sólo `sample=report` con `book_status=fresh` para
+medir ofertas al recibir el reporte. Una fila `sample=delayed_book` documenta
+la cotización posterior y su demora. Ninguna de esas filas demuestra ejecución.
 
 ## 4. Panel
 

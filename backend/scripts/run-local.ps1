@@ -38,11 +38,21 @@ $local = [ordered]@{
     # No PostgreSQL on this machine: the local checkpoint is the record.
     WEATHER_TRADER_DATABASE_ENABLED                           = "false"
     WEATHER_TRADER_LIVE_EXECUTION_ENABLED                     = "false"
-    # 2026-11-20 (pedido del usuario): pronóstico reactivado para operar más,
-    # pero con filtros estrictos para que una pérdida no borre las ganancias.
-    WEATHER_TRADER_PAPER_FORECAST_ENSEMBLE_ENABLED             = "true"
-    WEATHER_TRADER_PAPER_ALLOW_ENSEMBLE_CONFIRMATION           = "true"
-    WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_ENABLED           = "true"
+    # Capital simulado total. Aportar la diferencia una sola vez al recuperar
+    # la cuenta anterior, sin convertir la aportación en beneficio.
+    WEATHER_TRADER_PAPER_BANKROLL                             = "1000"
+    WEATHER_TRADER_PAPER_BANKROLL_TOP_UP_FROM                 = "300"
+    WEATHER_TRADER_PAPER_DEPLOY_LIMIT                         = "1000"
+    # Conservar los umbrales nominales de riesgo de la banca de 300 USD.
+    WEATHER_TRADER_PAPER_DAILY_LOSS_FRACTION                  = "0.015"
+    WEATHER_TRADER_PAPER_STATION_DAY_LOSS_FRACTION            = "0.03"
+    # Sólo operar tras una lectura decisiva de la fuente del contrato.
+    WEATHER_TRADER_PAPER_REQUIRE_CONTRACTUAL_SEAL             = "true"
+    WEATHER_TRADER_PAPER_FIRST_MOVER_SECONDARY_ENABLED        = "false"
+    WEATHER_TRADER_PAPER_FORECAST_ENSEMBLE_ENABLED            = "false"
+    WEATHER_TRADER_PAPER_ALLOW_ENSEMBLE_CONFIRMATION          = "false"
+    WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_ENABLED          = "false"
+    # Parámetros conservados para pruebas del perfil de pronóstico.
     # Clave vacía = plan gratuito de Open-Meteo (la del .env devolvía 401).
     WEATHER_TRADER_OPEN_METEO_API_KEY                          = ""
     WEATHER_TRADER_OPEN_METEO_ENSEMBLE_BASE_URL                = "https://ensemble-api.open-meteo.com"
@@ -55,7 +65,7 @@ $local = [ordered]@{
     WEATHER_TRADER_OPEN_METEO_DAILY_WEIGHTED_CALL_BUDGET       = "9000"
     # Respaldo gratuito de NOAA (NBM, EE.UU. y Panamá) donde Open-Meteo no
     # tenga pronóstico; ~28 MB por ciclo horario, piso propio de 0.97.
-    WEATHER_TRADER_NBM_ENABLED                                 = "true"
+    WEATHER_TRADER_NBM_ENABLED                                 = "false"
     WEATHER_TRADER_PAPER_PROBABILISTIC_ENTRY_MIN_PROBABILITY   = "0.95"
     # Margen mínimo propio del carril de pronóstico (decisión del usuario,
     # 2026-11-23). Antes no se aplicaba con p >= 0.94 y entraba con 0.5-2.5c.
@@ -63,7 +73,6 @@ $local = [ordered]@{
     WEATHER_TRADER_PAPER_PROBABILISTIC_RECENT_HISTORY_DAYS     = "7"
     WEATHER_TRADER_PAPER_PROBABILISTIC_MAX_ENSEMBLE_SHARE_ALREADY_WRONG = "0.25"
     WEATHER_TRADER_PAPER_TAKER_SIMULATION_LATENCY_MS           = "250"
-    WEATHER_TRADER_PAPER_STATION_DAY_LOSS_FRACTION              = "0.10"
     # Resolution URLs the health check may prove reachable. Since Nov 2026 the
     # daily markets name aviationweather.gov; the rest are the older wordings.
     WEATHER_TRADER_ALLOWED_RESOLUTION_HOSTS                   = "aviationweather.gov,www.weather.gov,www.wunderground.com,weather.gov.hk,www.weather.gov.hk"

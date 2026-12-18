@@ -1241,15 +1241,10 @@ class PaperTradingEngine:
             "single_source",
         }
 
-    def _signal(
-        self,
-        candidate: PaperCandidate,
-        now: datetime,
-        forced_reasons: tuple[str, ...] = (),
-    ) -> PaperSignal:
-        fee_rate = candidate.market.taker_fee_rate
-        if fee_rate is None:
-            fee_rate = weather_taker_rate_at(now)
+    def _primary_status(
+        self, candidate: PaperCandidate, now: datetime
+    ) -> tuple[bool, bool, bool]:
+        """Check identity, freshness and disagreement at submission and execution."""
         primary = candidate.primary_extrema
         primary_fetch_age = (
             max(
@@ -1287,28 +1282,46 @@ class PaperTradingEngine:
             and represented_primary_difference
             > self._settings.paper_primary_source_max_disagreement_celsius
         )
-        primary_ready = bool(primary_fresh and not source_disagreement)
+        return primary_identity_matches, primary_fresh, source_disagreement
 
-        primary_impossible = bool(
-            primary_ready
-            and primary is not None
-            and yes_is_monotonically_impossible(
-                candidate.represented,
-                observed_maximum_celsius=primary.maximum_celsius,
-                observed_minimum_celsius=primary.minimum_celsius,
-                correction_buffer=self._settings.paper_monotonic_correction_buffer,
-                bounded_correction_buffer=self._settings.paper_bounded_monotonic_buffer,
-            )
+    def _contract_matches(self, candidate: PaperCandidate, now: datetime) -> bool:
+        spec, primary = candidate.spec, candidate.primary_extrema
+        if not self._paper_spec_complete(spec) or primary is None or not spec.timezone:
+            return False
+        observed = primary.latest_observed_at or primary.latest_received_at
+        fresh_at = max(observed, primary.freshness_observed_at or observed)
+        return bool(
+            not spec.resolution_basis_conflict
+            and not spec.ambiguities
+            and spec.resolution_source
+            and spec.rules_hash == candidate.market.rule_hash
+            and candidate.market.accepting_orders
+            and not (set(candidate.market.no_trade_reasons) - {"market_restricted"})
+            and primary.station_id.upper() == (spec.station_id or "").upper()
+            and primary.local_date == spec.local_date == now.astimezone(ZoneInfo(spec.timezone)).date()
+            and candidate.represented.unit == spec.unit
+            and primary.latest_received_at <= now
+            and (primary.latest_confirmed_at or primary.latest_received_at) <= now
+            and 0 <= (now - fresh_at).total_seconds() <= self._settings.paper_weather_max_age_seconds
         )
-        primary_certain = bool(
-            primary_ready
-            and primary is not None
-            and yes_is_monotonically_certain(
-                candidate.represented,
-                observed_maximum_celsius=primary.maximum_celsius,
-                observed_minimum_celsius=primary.minimum_celsius,
-                correction_buffer=self._settings.paper_monotonic_correction_buffer,
-            )
+
+    def _signal(
+        self,
+        candidate: PaperCandidate,
+        now: datetime,
+        forced_reasons: tuple[str, ...] = (),
+    ) -> PaperSignal:
+        fee_rate = candidate.market.taker_fee_rate
+        if fee_rate is None:
+            fee_rate = weather_taker_rate_at(now)
+        primary = candidate.primary_extrema
+        primary_identity_matches, primary_fresh, source_disagreement = self._primary_status(
+            candidate, now
+        )
+        primary_ready = primary_fresh and not source_disagreement
+        primary_impossible, primary_certain = (
+            self._monotonic_verdicts(candidate, primary)
+            if primary_ready and primary is not None else (False, False)
         )
         primary_monotonic_confirmation = (
             candidate.outcome == "No" and primary_impossible
@@ -1460,6 +1473,10 @@ class PaperTradingEngine:
             self._primary_pending_since.pop(candidate.token_id, None)
 
         source_reasons: list[str] = []
+        if self._settings.paper_require_contractual_seal and (
+            not primary_monotonic_confirmation or not self._contract_matches(candidate, now)
+        ):
+            source_reasons.append("contractual_seal_required")
         if hourly_seal_withheld:
             source_reasons.append("hourly_only_market_requires_contractual_seal")
         if single_source_awaiting_corroboration:
@@ -1885,7 +1902,7 @@ class PaperTradingEngine:
             or sealed_maker_quote
             or (ask is None and bid is not None),
             daily_loss_limit_reached=self._daily_realized_pnl(now)
-            <= -(self._settings.paper_bankroll * Decimal("0.05")),
+            <= -(self._settings.paper_bankroll * self._settings.paper_daily_loss_fraction),
             market_loss_limit_reached=False,
             station_disagreement=source_disagreement and not secondary_first_mover,
             rules_unchanged="rules_changed" not in candidate.market.no_trade_reasons,
@@ -3289,6 +3306,14 @@ class PaperTradingEngine:
         expiry_reason: Literal["maker_ttl_expired", "weather_data_stale"] = (
             "weather_data_stale" if weather_deadline <= ttl_deadline else "maker_ttl_expired"
         )
+        # Crossing a resting bid into the ask also incurs taker latency,
+        # even when the strategy's passive wait is configured as zero.
+        passive_wait = (
+            0 if immediate_entry
+            else self._settings.paper_first_mover_aggressive_after_seconds
+            if fast_release_entry
+            else self._settings.paper_aggressive_after_seconds
+        )
         return PaperOrder(
             order_id=order_id,
             signal_id=signal.signal_id,
@@ -3309,17 +3334,9 @@ class PaperTradingEngine:
             aggressive_after=(
                 None
                 if anomaly_entry and not monotonic_flash_ready
-                else (
-                    now + timedelta(milliseconds=self._settings.paper_taker_simulation_latency_ms)
-                    if immediate_entry
-                    else now
-                    + timedelta(
-                        seconds=(
-                            self._settings.paper_first_mover_aggressive_after_seconds
-                            if fast_release_entry
-                            else self._settings.paper_aggressive_after_seconds
-                        )
-                    )
+                else now + timedelta(
+                    seconds=passive_wait,
+                    milliseconds=self._settings.paper_taker_simulation_latency_ms,
                 )
             ),
             taker_only=immediate_entry,
@@ -3391,6 +3408,24 @@ class PaperTradingEngine:
             return "entry_observation_reversed"
         return None
 
+    def _contract_still_supports_order(
+        self, order: PaperOrder, candidate: PaperCandidate | None, now: datetime
+    ) -> bool:
+        if (
+            order.probabilistic_entry or not order.monotonic_at_submit
+            or candidate is None or candidate.primary_extrema is None
+            or candidate.market.market_id != order.market_id
+            or candidate.outcome != order.outcome
+            or candidate.spec.local_date != order.target_date
+            or candidate.spec.station_id != order.station_id
+            or not self._contract_matches(candidate, now)
+        ):
+            return False
+        _, fresh, disagreement = self._primary_status(candidate, now)
+        return fresh and not disagreement and self._outcome_is_monotonic_for_extrema(
+            candidate, candidate.primary_extrema
+        )
+
     def _process_orders(
         self,
         books: dict[str, LocalOrderBook],
@@ -3439,6 +3474,14 @@ class PaperTradingEngine:
                         "status": "CANCELLED",
                         "cancel_reason": "orderbook_unavailable",
                     }
+                )
+                continue
+            if (
+                self._settings.paper_require_contractual_seal
+                and not self._contract_still_supports_order(order, current_candidate, now)
+            ):
+                self.orders[order_id] = order.model_copy(
+                    update={"status": "CANCELLED", "cancel_reason": "contractual_seal_required"}
                 )
                 continue
             if not expired:

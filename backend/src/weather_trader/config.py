@@ -401,6 +401,9 @@ class Settings(BaseSettings):
     # authority for monotonic certainty. METAR/CheckWX may trigger a refresh,
     # but cannot authorize an entry by itself.
     paper_require_primary_source_confirmation: bool = True
+    # Require a decisive observation from the contract itself, including
+    # while an entry is pending. Forecast and secondary shortcuts cannot waive it.
+    paper_require_contractual_seal: bool = False
     paper_primary_source_refresh_seconds: int = Field(default=300, ge=30, le=1800)
     paper_primary_source_priority_refresh_seconds: int = Field(default=10, ge=5, le=120)
     paper_primary_source_retry_seconds: int = Field(default=90, ge=10, le=600)
@@ -443,9 +446,10 @@ class Settings(BaseSettings):
     # books while the execution router remains physically unable to transmit.
     paper_shadow_live_enabled: bool = True
     paper_bankroll: Decimal = Field(default=Decimal(300), gt=0)
-    # Paper capital starts with $150 available to deploy and grows with every
-    # realized profit. The reserve remains as a backwards-compatible state
-    # field, but is disabled by default and in the VPS deployment.
+    # Only a checkpoint with this explicit starting balance may receive a
+    # one-time contribution up to paper_bankroll. Never infer it from P&L.
+    paper_bankroll_top_up_from: Decimal | None = Field(default=None, gt=0)
+    paper_daily_loss_fraction: Decimal = Field(default=Decimal("0.05"), gt=0, le=1)
     paper_deploy_limit: Decimal = Field(default=Decimal(150), gt=0)
     paper_reserve: Decimal = Field(default=Decimal(0), ge=0)
     paper_profit_deploy_share: Decimal = Field(default=Decimal("1.00"), ge=0, le=1)

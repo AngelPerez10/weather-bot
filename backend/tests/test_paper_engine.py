@@ -2,6 +2,8 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
 from weather_trader.config import Settings
 from weather_trader.domain.models import (
     DiscoveredMarket,
@@ -19,6 +21,7 @@ from weather_trader.paper import (
     PaperTradingEngine,
     StationExtrema,
 )
+from weather_trader.paper.models import PaperClosedTrade
 from weather_trader.signals.temperature_market import (
     QuestionTemperatureRange,
     TemperatureQuestionParser,
@@ -86,6 +89,92 @@ def _candidate(
         token_id="no",
         book=book,
     )
+
+
+def _verified_contract(candidate: PaperCandidate) -> PaperCandidate:
+    return replace(
+        candidate,
+        spec=candidate.spec.model_copy(update={"ambiguities": ()}),
+        market=candidate.market.model_copy(update={"no_trade_reasons": ("market_restricted",)}),
+    )
+
+
+def test_larger_bankroll_keeps_daily_stop_and_station_budget() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    engine = PaperTradingEngine(Settings(
+        execution_mode="paper", paper_bankroll=Decimal(1000), paper_deploy_limit=Decimal(1000),
+        paper_daily_loss_fraction=Decimal("0.015"), paper_station_day_loss_fraction=Decimal("0.03"),
+        paper_first_mover_primary_confirmation_seconds=0, paper_require_contractual_seal=True,
+    ))
+    candidate = _verified_contract(_candidate(now, ".94", ".95"))
+    signal = engine._signal(candidate, now)
+    assert signal.allowed
+    assert engine._station_day_headroom(signal) == Decimal(30)
+    engine.closed_trades.append(PaperClosedTrade(
+        trade_id="prior", market_id="other", title="Other", city="Other", target_date=now.date(),
+        outcome="No", entry_average=Decimal("0.75"), exit_price=Decimal(0),
+        shares=Decimal(20), pnl=Decimal(-15), closed_at=now, reason="market_resolution_loss",
+    ))
+    engine.realized_pnl = Decimal(-15)
+    blocked = engine._signal(candidate, now)
+    assert not blocked.allowed
+    assert "daily_loss_limit_reached" in blocked.reasons
+    assert engine._station_day_headroom(blocked) == Decimal("29.55")
+
+
+def test_contractual_seal_cannot_be_waived_by_forecast_or_secondary_feeds() -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    settings = Settings(
+        execution_mode="paper", paper_require_contractual_seal=True,
+        paper_first_mover_primary_confirmation_seconds=0,
+        paper_first_mover_secondary_enabled=True, paper_first_mover_enabled=True,
+        paper_probabilistic_entry_enabled=True,
+    )
+    engine = PaperTradingEngine(settings)
+    verified = _verified_contract(_candidate(now, ".94", ".95"))
+    assert engine._signal(verified, now).allowed
+    secondary = tuple(
+        replace(verified.extrema, latest_source=source)
+        for source in ("noaa_aviation_weather", "checkwx_metar")
+    )
+    for unsafe in (
+        _verified_contract(_wide_book_probabilistic_candidate(now)),
+        _candidate(now, ".94", ".95"),
+        replace(verified, primary_extrema=None, secondary_extrema=secondary),
+        replace(verified, primary_extrema=replace(verified.extrema, maximum_celsius=Decimal(22)),
+                secondary_extrema=secondary),
+        replace(verified, primary_extrema=replace(verified.extrema, latest_received_at=now - timedelta(hours=1))),
+        replace(verified, spec=verified.spec.model_copy(update={"resolution_basis_conflict": True})),
+        replace(verified, spec=verified.spec.model_copy(update={"unit": "F"})),
+    ):
+        signal = engine._signal(unsafe, now)
+        assert not signal.allowed
+        assert "contractual_seal_required" in signal.reasons
+
+
+@pytest.mark.parametrize("flash", [True, False])
+def test_contractual_seal_rechecked_before_pending_entry_fills(flash: bool) -> None:
+    now = datetime(2026, 8, 7, 20, tzinfo=UTC)
+    for intact in (True, False):
+        engine = PaperTradingEngine(Settings(
+            execution_mode="paper", paper_require_contractual_seal=True,
+            paper_taker_simulation_latency_ms=250,
+            paper_monotonic_flash_entry=flash,
+            paper_first_mover_primary_confirmation_seconds=0,
+        ))
+        engine.cycle([_verified_contract(_candidate(now, ".94", ".95", ask_size="50"))], now)
+        assert engine.account(now).open_orders == 1
+        assert engine.account(now).open_positions == 0
+        later = now + timedelta(milliseconds=250)
+        assert next(iter(engine.orders.values())).aggressive_after == later
+        candidate = _verified_contract(_candidate(later, ".94", ".95", ask_size="50"))
+        if not intact:
+            candidate = replace(candidate, primary_extrema=None)
+        engine.cycle([candidate], later, evaluate_entries=False)
+        assert engine.account(later).open_positions == int(intact)
+        if not intact:
+            assert next(iter(engine.orders.values())).cancel_reason == "contractual_seal_required"
+            assert engine.account(later).reserved_for_orders == 0
 
 
 def test_paper_engine_liquidates_full_position_at_099() -> None:

@@ -538,9 +538,13 @@ class DiscoveryRuntime:
         self._code_revision = code.hexdigest()[:16]
         # Allowlist only configuration that explains entry and simulation behavior.
         self._paper_profile = {
+            "starting_bankroll": str(settings.paper_bankroll),
+            "base_deploy_limit": str(settings.paper_deploy_limit),
+            "daily_loss_fraction": str(settings.paper_daily_loss_fraction),
             "forecast_enabled": settings.paper_forecast_ensemble_enabled,
             "probabilistic_entry_enabled": settings.paper_probabilistic_entry_enabled,
             "monotonic_confirmation_required": settings.paper_require_monotonic_confirmation,
+            "contractual_seal_required": settings.paper_require_contractual_seal,
             "engine_entries_enabled": settings.paper_engine_entries_enabled,
             "distribution_enabled": settings.distribution_enabled,
             "forecast_base_order_notional": str(settings.paper_probabilistic_entry_max_order_notional),
@@ -743,6 +747,7 @@ class DiscoveryRuntime:
             RaceLog(
                 Path(settings.paper_race_log_path),
                 correction_buffer=settings.paper_monotonic_correction_buffer,
+                max_book_age_seconds=settings.paper_entry_book_max_age_seconds,
             )
             if settings.paper_race_log_path
             else None
@@ -2022,7 +2027,9 @@ class DiscoveryRuntime:
             for order in self._paper.orders.values()
             if order.status in {"OPEN", "PARTIAL"}
         )
-        reconcile_due = (
+        # A bootstrap cycle can run before the first weather data arrives.
+        # An empty request must not delay the first real books by a full interval.
+        reconcile_due = bool(token_ids) and (
             self._book_reconciled_at is None
             or now - self._book_reconciled_at
             >= timedelta(seconds=self._settings.paper_book_reconcile_seconds)
@@ -2087,6 +2094,11 @@ class DiscoveryRuntime:
             for token_id in set(token_ids)
             if token_id in self._book_cache
         }
+        if self._race_log is not None:
+            try:
+                self._race_log.observe_pending_books(datetime.now(UTC), books)
+            except OSError as exc:
+                logger.warning("Delayed race log unavailable: %s", type(exc).__name__)
         for _, _, _, _, no_token_id, yes_token_id in prepared:
             no_book = books.get(no_token_id)
             yes_book = books.get(yes_token_id)
@@ -3580,16 +3592,16 @@ class DiscoveryRuntime:
             assert spec.timezone and spec.local_date
             return self._extrema(item.station_id, spec.timezone, spec.local_date)
 
+        secondary_by_station: dict[str, tuple[StationExtrema, ...]] = {}
+
         def contract(item: RaceMarket) -> StationExtrema | None:
             spec = specs[item.market_id]
             assert spec.timezone and spec.local_date
-            return self._extrema(
-                item.station_id,
-                spec.timezone,
-                spec.local_date,
-                hourly_only=spec.hourly_data_only,
-                routine_metar=spec.routine_metar_only,
-            )
+            if item.station_id not in secondary_by_station:
+                secondary_by_station[item.station_id] = self._secondary_extrema_by_source(
+                    item.station_id, spec.timezone, spec.local_date
+                )
+            return self._contractual_extrema(spec, secondary_by_station[item.station_id])
 
         self._race_log.observe(
             now,
@@ -4034,7 +4046,7 @@ class DiscoveryRuntime:
         intl = self._intl_timeseries_extrema_cache.get((station_id, spec.local_date))
         if intl is not None:
             return intl
-        if spec.hourly_data_only:
+        if spec.hourly_data_only or self._settings.paper_require_contractual_seal:
             # This market settles on the resolution page's hourly view. The
             # shared METAR cache below is not filtered that way, so falling
             # back to it would hand the engine an extreme the contract does
@@ -4489,8 +4501,22 @@ class DiscoveryRuntime:
                 or not isinstance(raw_closed, list)
             ):
                 raise TypeError("Paper aggregate collections must be lists")
+            cash = Decimal(str(payload["cash"]))
+            previous = self._settings.paper_bankroll_top_up_from
+            contribution = Decimal(0)
+            if previous is not None:
+                account = payload.get("account")
+                if not isinstance(account, dict):
+                    raise ValueError("Missing paper account for capital adjustment")
+                starting = Decimal(str(account["starting_bankroll"]))
+                target = self._settings.paper_bankroll
+                if starting != target:
+                    if starting != previous or target <= starting:
+                        raise ValueError("Unexpected starting paper capital")
+                    contribution = target - starting
+            analytics = payload.get("analytics")
             self._paper.restore(
-                cash=Decimal(str(payload["cash"])),
+                cash=cash + contribution,
                 realized_pnl=Decimal(str(payload["realized_pnl"])),
                 metrics_realized_baseline=Decimal(
                     str(payload.get("metrics_realized_baseline", "0"))
@@ -4504,11 +4530,17 @@ class DiscoveryRuntime:
                 orders=[PaperOrder.model_validate(item) for item in raw_orders],
                 positions=[PaperPosition.model_validate(item) for item in raw_positions],
                 closed_trades=[PaperClosedTrade.model_validate(item) for item in raw_closed],
-                analytics=(
-                    payload.get("analytics") if isinstance(payload.get("analytics"), dict) else None
-                ),
+                analytics=analytics if isinstance(analytics, dict) else None,
             )
             self._forecast.restore_usage(payload.get("forecast_usage"))
+            if contribution:
+                # Save the new basis before accepting entries, even on a quiet
+                # day. Preserve the original orders, history and usage data.
+                await self._save_local_paper_checkpoint({
+                    **payload,
+                    "cash": str(self._paper.cash),
+                    "account": self._paper.account().model_dump(mode="json"),
+                })
         except (ArithmeticError, KeyError, TypeError, ValueError):
             self._paper_restore_error = "invalid_paper_state"
             logger.exception("Stored paper state is invalid")
@@ -6360,6 +6392,12 @@ class DiscoveryRuntime:
             "paper_forecast_full_refresh_cost": self._forecast_full_refresh_cost,
             "paper_race_log_recorded": (
                 self._race_log.recorded if self._race_log is not None else 0
+            ),
+            "paper_race_log_with_fresh_book": (
+                self._race_log.with_fresh_book if self._race_log is not None else 0
+            ),
+            "paper_race_log_delayed_books": (
+                self._race_log.delayed_books if self._race_log is not None else 0
             ),
             "paper_race_log_with_ask_le_097": (
                 self._race_log.with_ask_at_097 if self._race_log is not None else 0

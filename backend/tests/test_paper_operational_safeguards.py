@@ -1,7 +1,9 @@
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
+import pytest
 
 from weather_trader.analysis.decision_journal import PaperDecisionJournal
 from weather_trader.api.app import create_app
@@ -17,6 +19,76 @@ from weather_trader.paper.models import PaperOrder
 from weather_trader.risk.temperature_exposure import TemperatureExposure, worst_temperature_loss
 from weather_trader.runtime import DiscoveryRuntime
 from weather_trader.signals.temperature_market import QuestionTemperatureRange
+
+
+async def test_empty_bootstrap_does_not_start_book_reconciliation_clock(tmp_path) -> None:
+    runtime = DiscoveryRuntime(Settings(
+        execution_mode="paper", database_enabled=False,
+        paper_checkpoint_path=str(tmp_path / "paper-state.json"),
+    ), create_app().state.read_model)
+    try:
+        await runtime.paper_cycle()
+        assert runtime._book_reconciled_at is None
+    finally:
+        await runtime._close_clients()
+
+
+async def test_paper_contribution_preserves_losses_and_only_applies_once(tmp_path) -> None:
+    path = tmp_path / "paper-state.json"
+    settings = Settings(
+        execution_mode="paper", database_enabled=False, paper_checkpoint_path=str(path),
+        paper_bankroll=Decimal(1000), paper_bankroll_top_up_from=Decimal(300),
+        paper_deploy_limit=Decimal(1000), paper_reserve=Decimal(20),
+        paper_daily_loss_fraction=Decimal("0.015"), paper_station_day_loss_fraction=Decimal("0.03"),
+    )
+    runtime = DiscoveryRuntime(settings, create_app().state.read_model)
+    try:
+        await runtime._restore_paper()
+        assert runtime._paper.account().available_to_deploy == Decimal(980)
+        path.write_text(json.dumps({
+            "account": {"starting_bankroll": "300"},
+            "cash": "296.755828530855", "realized_pnl": "-3.244171469145",
+            "high_water_realized_profit": "9.529754635006", "wins": 15, "losses": 2,
+        }))
+        for _ in range(2):
+            await runtime._restore_paper()
+            assert runtime._paper_entry_block_reason() is None
+            account = runtime._paper.account()
+            assert account.starting_bankroll == Decimal(1000)
+            assert account.cash == Decimal("996.755828530855")
+            assert account.available_to_deploy == Decimal("976.755828530855")
+            assert account.realized_pnl == Decimal("-3.244171469145")
+            assert account.high_water_realized_profit == Decimal("9.529754635006")
+            assert (account.wins, account.losses) == (15, 2)
+            saved = json.loads(path.read_text())
+            assert saved["account"]["starting_bankroll"] == "1000"
+            assert saved["cash"] == "996.755828530855"
+        backup = json.loads(path.with_suffix(".json.previous").read_text())
+        assert backup["account"]["starting_bankroll"] == "300"
+        assert runtime.execution_readiness()["paper_profile"]["starting_bankroll"] == "1000"
+    finally:
+        await runtime._close_clients()
+
+
+@pytest.mark.parametrize("account", [None, {}, {"starting_bankroll": "500"}])
+async def test_ambiguous_paper_contribution_pauses_without_overwriting(tmp_path, account) -> None:
+    path = tmp_path / "paper-state.json"
+    original = json.dumps({
+        "account": account, "cash": "250", "realized_pnl": "-50",
+        "high_water_realized_profit": "0", "wins": 0, "losses": 1,
+    })
+    path.write_text(original)
+    runtime = DiscoveryRuntime(Settings(
+        execution_mode="paper", database_enabled=False, paper_checkpoint_path=str(path),
+        paper_bankroll=Decimal(1000), paper_bankroll_top_up_from=Decimal(300),
+    ), create_app().state.read_model)
+    try:
+        await runtime._restore_paper()
+        assert runtime._paper_entry_block_reason() == "paper_restore_unhealthy"
+        await runtime._save_local_paper_checkpoint(runtime._paper_checkpoint_payload())
+        assert path.read_text() == original
+    finally:
+        await runtime._close_clients()
 
 
 def test_maker_trade_through_the_limit_only_proves_its_printed_size() -> None:

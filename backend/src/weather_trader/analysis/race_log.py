@@ -23,6 +23,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from weather_trader.market_data.order_book import LocalOrderBook
 from weather_trader.signals.temperature_market import (
     yes_is_monotonically_certain,
     yes_is_monotonically_impossible,
@@ -45,11 +46,17 @@ class RaceMarket:
 
 
 class RaceLog:
-    def __init__(self, path: Path, *, correction_buffer: Decimal) -> None:
+    def __init__(
+        self, path: Path, *, correction_buffer: Decimal, max_book_age_seconds: float = 4
+    ) -> None:
         self.path = path
         self._buffer = correction_buffer
+        self._max_book_age_seconds = max_book_age_seconds
         self._seen: set[tuple[str, str]] = set()
+        self._pending: dict[str, tuple[datetime, dict[str, object]]] = {}
         self.recorded = 0
+        self.with_fresh_book = 0
+        self.delayed_books = 0
         self.with_ask_at_097 = 0
 
     def observe(
@@ -58,7 +65,7 @@ class RaceLog:
         markets: Iterable[RaceMarket],
         extrema_for: Callable[[RaceMarket], Any],
         contract_extrema_for: Callable[[RaceMarket], Any],
-        book_for: Callable[[str], Any],
+        book_for: Callable[[str], LocalOrderBook | None],
     ) -> int:
         lines: list[str] = []
         for market in markets:
@@ -86,7 +93,7 @@ class RaceLog:
             self._seen.add(key)
             observed_at = extrema.latest_observed_at
             age = (now - observed_at).total_seconds() if observed_at else None
-            if age is None or age > _MAX_REPORT_AGE_SECONDS:
+            if age is None or not 0 <= age <= _MAX_REPORT_AGE_SECONDS:
                 continue  # decided long before we could have raced it
             contract = contract_extrema_for(market)
             contract_decided = bool(
@@ -111,6 +118,7 @@ class RaceLog:
             book = book_for(token)
             row: dict[str, object] = {
                 "at": now.isoformat(),
+                "sample": "report",
                 "market_id": market.market_id,
                 "question": market.question,
                 "station_id": market.station_id,
@@ -120,32 +128,68 @@ class RaceLog:
                 "source": extrema.latest_source,
                 "routine_metar_only": market.routine_metar_only,
                 "contract_decided": contract_decided,
-                "best_bid": None,
-                "best_ask": None,
-                "book_age_s": None,
             }
-            if book is not None:
-                row["best_bid"] = str(book.best_bid) if book.best_bid is not None else None
-                row["best_ask"] = str(book.best_ask) if book.best_ask is not None else None
-                stamp = book.received_at_ms or book.timestamp_ms
-                if stamp:
-                    row["book_age_s"] = round(
-                        now.timestamp() - stamp / 1000, 1
-                    )
-                for level in _PRICE_LEVELS:
-                    offered = [
-                        (price, size) for price, size in book.asks.items() if price <= level
-                    ]
-                    row[f"ask_shares_le_{level}"] = str(sum(size for _, size in offered))
-                    row[f"ask_dollars_le_{level}"] = str(
-                        sum(price * size for price, size in offered).quantize(Decimal("0.01"))
-                    )
-                if any(price <= _PRICE_LEVELS[0] for price in book.asks):
+            quote = self._quote(book, now)
+            if quote["book_status"] == "fresh":
+                self.with_fresh_book += 1
+                if book is not None and any(price <= _PRICE_LEVELS[0] for price in book.asks):
                     self.with_ask_at_097 += 1
-            lines.append(json.dumps(row, ensure_ascii=False))
+            else:
+                self._pending[token] = (now, row)
+            lines.append(json.dumps({**row, **quote}, ensure_ascii=False))
+        self._append(lines)
+        self.recorded += len(lines)
+        return len(lines)
+
+    def _quote(self, book: LocalOrderBook | None, now: datetime) -> dict[str, object]:
+        quote: dict[str, object] = {
+            "book_status": "missing", "best_bid": None, "best_ask": None, "book_age_s": None,
+        }
+        if book is None:
+            return quote
+        if not book.synchronized:
+            quote["book_status"] = "desynchronized"
+            return quote
+        stamp = book.validated_at_ms or book.received_at_ms or book.timestamp_ms
+        age = now.timestamp() - stamp / 1000 if stamp is not None else None
+        quote["book_age_s"] = round(age, 3) if age is not None else None
+        if age is None or not 0 <= age <= self._max_book_age_seconds:
+            quote["book_status"] = "stale"
+            return quote
+        quote["book_status"] = "fresh"
+        quote["best_bid"] = str(book.best_bid) if book.best_bid is not None else None
+        quote["best_ask"] = str(book.best_ask) if book.best_ask is not None else None
+        for level in _PRICE_LEVELS:
+            offered = [(price, size) for price, size in book.asks.items() if price <= level]
+            quote[f"ask_shares_le_{level}"] = str(sum(size for _, size in offered))
+            dollars = sum((price * size for price, size in offered), Decimal(0))
+            quote[f"ask_dollars_le_{level}"] = str(dollars.quantize(Decimal("0.01")))
+        return quote
+
+    def observe_pending_books(self, now: datetime, books: dict[str, LocalOrderBook]) -> None:
+        """Record the first usable quote separately. Never backdate or count it as immediate."""
+        lines: list[str] = []
+        for token, (reported, row) in list(self._pending.items()):
+            delay = (now - reported).total_seconds()
+            if delay > _MAX_REPORT_AGE_SECONDS:
+                del self._pending[token]
+                continue
+            if delay < 0 or token not in books:
+                continue
+            quote = self._quote(books[token], now)
+            if quote["book_status"] != "fresh":
+                continue
+            sample = {
+                **row, **quote, "sample": "delayed_book", "at": now.isoformat(),
+                "report_at": reported.isoformat(), "book_delay_s": round(delay, 3),
+            }
+            lines.append(json.dumps(sample, ensure_ascii=False))
+            del self._pending[token]
+        self._append(lines)
+        self.delayed_books += len(lines)
+
+    def _append(self, lines: list[str]) -> None:
         if lines:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as handle:
                 handle.write("\n".join(lines) + "\n")
-            self.recorded += len(lines)
-        return len(lines)
