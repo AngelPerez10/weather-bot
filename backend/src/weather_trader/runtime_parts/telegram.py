@@ -276,19 +276,19 @@ class TelegramLayer(HealthLayer):
             (
                 "",
                 "<b>⚙️ MOTOR</b>",
-                f"⏱ Ciclo <code>{milliseconds('paper_cycle_ms')}</code>"
-                f"  ·  reacción <code>{milliseconds('paper_reaction_latency_ms')}</code>",
-                f"🎛 Mercados <code>{integer('paper_discovered_market_count')}</code>"
-                f"  ·  candidatos <code>{integer('paper_candidate_count')}</code>",
+                (f"⏱ Ciclo <code>{milliseconds('paper_cycle_ms')}</code>"
+                f"  ·  reacción <code>{milliseconds('paper_reaction_latency_ms')}</code>"),
+                (f"🎛 Mercados <code>{integer('paper_discovered_market_count')}</code>"
+                f"  ·  candidatos <code>{integer('paper_candidate_count')}</code>"),
                 "",
                 "<b>📡 MERCADO</b>",
-                f"🔌 WebSocket <code>{connected}/{expected}</code>"
-                f"  ·  reconexiones <code>{integer('paper_market_stream_reconnects')}</code>",
-                f"📚 Libros <code>{integer('paper_fresh_book_count')}</code> frescos"
-                f"  ·  <code>{integer('paper_stale_or_desynchronized_book_count')}</code> rancios",
+                (f"🔌 WebSocket <code>{connected}/{expected}</code>"
+                f"  ·  reconexiones <code>{integer('paper_market_stream_reconnects')}</code>"),
+                (f"📚 Libros <code>{integer('paper_fresh_book_count')}</code> frescos"
+                f"  ·  <code>{integer('paper_stale_or_desynchronized_book_count')}</code> rancios"),
                 f"🔧 Reparaciones desync <code>{integer('paper_market_stream_desync_repairs')}</code>",
-                f"🌐 CLOB p50 <code>{milliseconds('paper_clob_latency_p50_ms')}</code>"
-                f"  ·  p95 <code>{milliseconds('paper_clob_latency_p95_ms')}</code>",
+                (f"🌐 CLOB p50 <code>{milliseconds('paper_clob_latency_p50_ms')}</code>"
+                f"  ·  p95 <code>{milliseconds('paper_clob_latency_p95_ms')}</code>"),
                 (
                     f"✅ Sin throttling ({integer('paper_clob_request_count')} peticiones)"
                     if throttled == 0
@@ -296,12 +296,12 @@ class TelegramLayer(HealthLayer):
                 ),
                 "",
                 "<b>🌡 CLIMA</b>",
-                f"🔥 Carril caliente <code>{integer('paper_hot_weather_station_count')}</code>"
-                f"  ·  estaciones <code>{integer('paper_weather_station_count')}</code>",
-                f"⚡ Disparo contractual "
-                f"<code>{_diag_seconds(number('paper_primary_source_trigger_delay_seconds'))}</code>",
-                f"📄 Retraso mínimo de página "
-                f"<code>{_diag_seconds(number('paper_primary_source_page_lag_min_seconds'))}</code>",
+                (f"🔥 Carril caliente <code>{integer('paper_hot_weather_station_count')}</code>"
+                f"  ·  estaciones <code>{integer('paper_weather_station_count')}</code>"),
+                (f"⚡ Disparo contractual "
+                f"<code>{_diag_seconds(number('paper_primary_source_trigger_delay_seconds'))}</code>"),
+                (f"📄 Retraso mínimo de página "
+                f"<code>{_diag_seconds(number('paper_primary_source_page_lag_min_seconds'))}</code>"),
             )
         )
         blind = report.get("paper_blind_station_ids")
@@ -315,8 +315,8 @@ class TelegramLayer(HealthLayer):
             (
                 "",
                 "<b>🎯 POR QUÉ NO OPERA</b>",
-                f"🔔 Señales <code>{integer('paper_recent_signal_count')}</code>"
-                f"  ·  autorizadas <code>{integer('paper_recent_authorized_signal_count')}</code>",
+                (f"🔔 Señales <code>{integer('paper_recent_signal_count')}</code>"
+                f"  ·  autorizadas <code>{integer('paper_recent_authorized_signal_count')}</code>"),
             )
         )
         raw_reasons = report.get("paper_recent_top_rejection_reasons")
@@ -334,11 +334,11 @@ class TelegramLayer(HealthLayer):
             (
                 "",
                 "<b>💾 PERSISTENCIA</b>",
-                f"📥 Cola <code>{queue_depth}/{queue_capacity}</code>"
-                f"  ·  descartados <code>{integer('paper_persistence_dropped_batches')}</code>",
+                (f"📥 Cola <code>{queue_depth}/{queue_capacity}</code>"
+                f"  ·  descartados <code>{integer('paper_persistence_dropped_batches')}</code>"),
                 "",
-                f"🧾 <b>Historial</b>  {integer('paper_closed_trade_count')} cerradas"
-                f"  ·  ✅ {integer('paper_closed_trade_win_count')} ganadas",
+                (f"🧾 <b>Historial</b>  {integer('paper_closed_trade_count')} cerradas"
+                f"  ·  ✅ {integer('paper_closed_trade_win_count')} ganadas"),
                 "🔒 <i>El envío de órdenes reales continúa deshabilitado.</i>",
             )
         )
@@ -473,17 +473,17 @@ class TelegramLayer(HealthLayer):
                 "<b>📦 POSICIONES ABIERTAS · PAPER</b>",
                 "<code>🧪 SHADOW MODE · seguimiento en tiempo real</code>",
                 "━━━━━━━━━━━━━━━━━━",
-                f"📦 <b>{len(positions)}</b> abiertas"
-                f"  ·  🔥 <code>${deployed:.2f}</code> desplegado",
-                f"{'🟢' if open_pnl >= 0 else '🔴'} <b>P&amp;L abierto</b>"
-                f"  <code>{open_pnl:+.2f}</code>  (<code>{open_pct:+.1f}%</code>)",
+                (f"📦 <b>{len(positions)}</b> abiertas"
+                f"  ·  🔥 <code>${deployed:.2f}</code> desplegado"),
+                (f"{'🟢' if open_pnl >= 0 else '🔴'} <b>P&amp;L abierto</b>"
+                f"  <code>{open_pnl:+.2f}</code>  (<code>{open_pct:+.1f}%</code>)"),
                 f"🔒 <b>Selladas</b>  {sealed_count}/{len(positions)}"
                 + (f"  ·  ⚠️ <b>stop activo</b>  {stopping}" if stopping else ""),
                 *(
                     (
-                        f"🪜 <b>Escalera</b> nivel {self._paper.sizing_level}"
+                        (f"🪜 <b>Escalera</b> nivel {self._paper.sizing_level}"
                         f" (×{self._paper.sizing_ladder_multiplier():.2f})"
-                        f"  ·  racha {self._paper.sizing_consecutive_wins}/{self._settings.paper_sizing_ladder_step_wins}",
+                        f"  ·  racha {self._paper.sizing_consecutive_wins}/{self._settings.paper_sizing_ladder_step_wins}"),
                     )
                     if hasattr(self._paper, "sizing_ladder_multiplier")
                     else ()
@@ -541,9 +541,9 @@ class TelegramLayer(HealthLayer):
                         f"<b>{index}. {_telegram_text(position.city)}</b> · {position.outcome}",
                         title_line,
                         "",
-                        f"{pnl_icon} <b>{fair_pnl:+.2f}</b>"
+                        (f"{pnl_icon} <b>{fair_pnl:+.2f}</b>"
                         f" (<code>{pnl_pct:+.1f}%</code>) a valor de mercado"
-                        f"  ·  {position.shares:.2f} acciones @ {position.average_entry:.2f}",
+                        f"  ·  {position.shares:.2f} acciones @ {position.average_entry:.2f}"),
                         *((air_pocket_line,) if air_pocket_line else ()),
                         _position_market_probability_line(position),
                         _bot_win_probability_line(
@@ -551,11 +551,11 @@ class TelegramLayer(HealthLayer):
                         ),
                         _position_risk_line(position, now),
                         *self._cached_position_observation_text(position, now),
-                        f"📤 Vendiendo a {position.exit_order_price:.2f}"
+                        (f"📤 Vendiendo a {position.exit_order_price:.2f}"
                         f"  ·  comprador real ahora {best_bid} ({buyer_status})"
-                        f"  ·  cola delante {position.exit_queue_ahead_shares:.2f}",
-                        f"⏱ {_short_duration((now - position.opened_at).total_seconds())}"
-                        f"  ·  {_telegram_text(_position_exit_status(position.exit_status))}",
+                        f"  ·  cola delante {position.exit_queue_ahead_shares:.2f}"),
+                        (f"⏱ {_short_duration((now - position.opened_at).total_seconds())}"
+                        f"  ·  {_telegram_text(_position_exit_status(position.exit_status))}"),
                         "━━━━━━━━━━━━━━━━━━",
                     ]
                 )
@@ -573,8 +573,8 @@ class TelegramLayer(HealthLayer):
                 f"📊 Cerradas {m['dist_closed']} (✅ {m['dist_wins']} · 🔴 {m['dist_losses']})"
                 + (f"  ·  gana {m['dist_avg_win']:+.2f} / pierde {m['dist_avg_loss']:+.2f} de media" if m['dist_avg_win'] is not None and m['dist_avg_loss'] is not None else ""),
                 f"📦 Abiertas {m['dist_open_positions']} (${m['dist_open_cost']:.0f})  ·  eventos tomados {m['dist_events_entered']}",
-                f"⏭ Saltadas: caro {m['dist_skipped_price']} · poco retorno {m['dist_skipped_return']}"
-                f" · profundidad {m['dist_skipped_depth']} · presupuesto {m['dist_skipped_budget']}",
+                (f"⏭ Saltadas: caro {m['dist_skipped_price']} · poco retorno {m['dist_skipped_return']}"
+                f" · profundidad {m['dist_skipped_depth']} · presupuesto {m['dist_skipped_budget']}"),
                 "━━━━━━━━━━━━━━━━━━",
             ]
             for pos in sorted(ledger.positions.values(), key=lambda x: x.opened_at)[:20]:
@@ -627,8 +627,8 @@ class TelegramLayer(HealthLayer):
             ]
             blocks = [
                 [
-                    f"🔔 <b>{_telegram_text(order.city)}</b> · {order.side} {order.outcome}\n"
-                    f"  📦 {order.remaining_shares:.2f} acciones @ 🏷️ {order.limit_price:.2f}"
+                    (f"🔔 <b>{_telegram_text(order.city)}</b> · {order.side} {order.outcome}\n"
+                    f"  📦 {order.remaining_shares:.2f} acciones @ 🏷️ {order.limit_price:.2f}")
                 ]
                 for order in orders
             ]

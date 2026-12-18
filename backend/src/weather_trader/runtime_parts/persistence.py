@@ -123,7 +123,7 @@ class PersistenceLayer(RuntimeState):
                 return
             try:
                 payload = await self._paper_repository.load()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - an unavailable ledger must block entries
                 self._paper_persistence_error = type(exc).__name__
                 self._paper_restore_error = "paper_database_restore_unavailable"
                 logger.warning(
@@ -231,7 +231,7 @@ class PersistenceLayer(RuntimeState):
         ]
         entry_fills = self._changed_audit_records("fills", entry_fills)
         exit_fills = self._changed_audit_records("fills", exit_fills)
-        latest_signal_records = tuple(
+        latest_signal_records: tuple[dict[str, object], ...] = tuple(
             {
                 "id": f"paper-latest-{item.token_id}",
                 "payload": item.model_dump(mode="json"),
@@ -243,7 +243,7 @@ class PersistenceLayer(RuntimeState):
             self._settings.paper_ensemble_entry_floor,
             self._settings.paper_monotonic_entry_floor,
         )
-        actionable_signal_events = tuple(
+        actionable_signal_events: tuple[dict[str, object], ...] = tuple(
             {
                 "id": f"paper-event-{item.signal_id}",
                 "payload": {
@@ -255,6 +255,7 @@ class PersistenceLayer(RuntimeState):
             if self._settings.paper_store_actionable_signal_events
             and (
                 item.allowed
+                or item.entry_block is not None
                 or actionable_floor <= item.ask_price <= self._settings.paper_max_entry_price
             )
         )
@@ -413,9 +414,10 @@ class PersistenceLayer(RuntimeState):
                 except asyncio.QueueEmpty:
                     break
             batch = self._merge_persistence_batches(batches)
-            if getattr(self, "_paper_journal", None) is not None:
+            journal = getattr(self, "_paper_journal", None)
+            if journal is not None:
                 try:
-                    await self._paper_journal.append(
+                    await journal.append(
                         batch.signals, batch.fills,
                         f"{self._code_revision}/{self._paper_profile_revision}",
                     )
@@ -441,7 +443,7 @@ class PersistenceLayer(RuntimeState):
                     )
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - preserve the batch on any driver failure
                     self._paper_persistence_error = type(exc).__name__
                     consecutive_failures += 1
                     logger.warning(
@@ -460,7 +462,7 @@ class PersistenceLayer(RuntimeState):
                     if consecutive_failures % 3 == 0:
                         try:
                             await self._database.reset_pool()
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - a failed pool reset cannot discard a batch
                             logger.warning(
                                 "Connection pool reset failed; will keep retrying"
                             )
@@ -507,7 +509,7 @@ class PersistenceLayer(RuntimeState):
                                 item.trade_id for item in self._paper.closed_trades[-1000:]
                             },
                         )
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - retention cannot interrupt persistence
                         logger.warning(
                             "Paper signal event pruning unavailable: %s",
                             type(exc).__name__,
@@ -524,7 +526,7 @@ class PersistenceLayer(RuntimeState):
                                 before=persisted_at
                                 - timedelta(hours=self._settings.paper_audit_retention_hours)
                             )
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001 - retain audit data on driver failure
                             logger.warning(
                                 "Paper signal event pruning unavailable: %s",
                                 type(exc).__name__,

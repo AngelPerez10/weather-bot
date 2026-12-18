@@ -7,19 +7,15 @@ from datetime import UTC, datetime
 from typing import Any
 
 from weather_trader.config import ExecutionMode
-from weather_trader.runtime_parts.batches import _PaperPersistenceBatch as _PaperPersistenceBatch
+from weather_trader.runtime_parts.batches import _PaperPersistenceBatch
 from weather_trader.runtime_parts.distribution_lane import DistributionLaneRuntimeLayer
-from weather_trader.runtime_parts.formatting import _average as _average
 from weather_trader.runtime_parts.formatting import (
-    _bot_win_probability_line as _bot_win_probability_line,
+    _average,
+    _bot_win_probability_line,
+    _entry_order_funnel,
+    _paginate_telegram_blocks,
+    _position_fair_pnl,
 )
-from weather_trader.runtime_parts.formatting import _entry_order_funnel as _entry_order_funnel
-
-# Kept importable from here for callers and tests.
-from weather_trader.runtime_parts.formatting import (
-    _paginate_telegram_blocks as _paginate_telegram_blocks,
-)
-from weather_trader.runtime_parts.formatting import _position_fair_pnl as _position_fair_pnl
 from weather_trader.runtime_parts.limits import (
     _SHUTDOWN_CLIENT_TIMEOUT_SECONDS,
     _SHUTDOWN_PERSISTENCE_DRAIN_SECONDS,
@@ -28,6 +24,16 @@ from weather_trader.runtime_parts.limits import (
     _SHUTDOWN_TASK_TIMEOUT_SECONDS,
 )
 from weather_trader.runtime_parts.paper_loop import PaperLoopLayer
+
+__all__ = [
+    "DiscoveryRuntime",
+    "_PaperPersistenceBatch",
+    "_average",
+    "_bot_win_probability_line",
+    "_entry_order_funnel",
+    "_paginate_telegram_blocks",
+    "_position_fair_pnl",
+]
 
 logger = logging.getLogger("weather_trader.runtime")
 
@@ -41,6 +47,19 @@ class DiscoveryRuntime(PaperLoopLayer, DistributionLaneRuntimeLayer):
         if self._settings.execution_mode is ExecutionMode.PAPER:
             await self._restore_paper()
             await self._restore_weather_cache(datetime.now(UTC))
+            if self._study is not None:
+                await self._study.restore(datetime.now(UTC))
+                self._on_crossing = self._begin_study
+                self._tasks.append(asyncio.create_task(
+                    self._run_study_clock(), name="weather-confirmation-comparison"
+                ))
+                self._tasks.append(asyncio.create_task(
+                    self._run_study_settlement(), name="weather-confirmation-resolution"
+                ))
+            if self._race_log is not None:
+                self._tasks.append(asyncio.create_task(
+                    self._run_measurement_writes(), name="weather-measurement-writer"
+                ))
             self._telegram_notified_entry_ids = {
                 f"entry-{order.order_id}"
                 for order in self._paper.orders.values()
@@ -59,7 +78,17 @@ class DiscoveryRuntime(PaperLoopLayer, DistributionLaneRuntimeLayer):
                 name="weather-paper-persistence",
             )
         self._tasks.append(asyncio.create_task(self._run(), name="weather-market-discovery"))
+        self._tasks.append(asyncio.create_task(
+            self._run_source_retries(), name="weather-resolution-source-retries"
+        ))
         if self._settings.execution_mode is ExecutionMode.PAPER:
+            self._tasks.append(asyncio.create_task(
+                self._run_fast_discovery(), name="weather-recent-markets"
+            ))
+            if self._settings.paper_hot_weather_window_enabled:
+                self._tasks.append(asyncio.create_task(
+                    self._run_official_followup(), name="weather-official-followup"
+                ))
             self._tasks.append(
                 asyncio.create_task(self._run_paper_data(), name="weather-paper-data-preloader")
             )
@@ -76,12 +105,13 @@ class DiscoveryRuntime(PaperLoopLayer, DistributionLaneRuntimeLayer):
                         name="weather-twc-comparison",
                     )
                 )
-            self._tasks.append(
-                asyncio.create_task(
-                    self._run_recent_history(),
-                    name="weather-recent-history",
+            if self._settings.paper_probabilistic_entry_enabled or self._distribution is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._run_recent_history(),
+                        name="weather-recent-history",
+                    )
                 )
-            )
             if self._synoptic_weather is not None:
                 self._tasks.append(
                     asyncio.create_task(
@@ -144,6 +174,9 @@ class DiscoveryRuntime(PaperLoopLayer, DistributionLaneRuntimeLayer):
                     asyncio.create_task(self._run_distribution(), name="weather-distribution-lane")
                 )
             self._tasks.append(asyncio.create_task(self._run_paper(), name="weather-paper-shadow"))
+            self._tasks.append(asyncio.create_task(
+                self._run_book_refresh(), name="weather-book-reconciliation"
+            ))
             self._tasks.append(
                 asyncio.create_task(
                     self._run_paper_market_reactor(),
@@ -280,6 +313,7 @@ class DiscoveryRuntime(PaperLoopLayer, DistributionLaneRuntimeLayer):
         # restart that is about to happen.
         await self._save_weather_cache(force=True)
         await self._save_distribution()
+        await self._save_measurements()
 
         for stop_event in self._market_stream_stops:
             stop_event.set()
@@ -316,4 +350,5 @@ class DiscoveryRuntime(PaperLoopLayer, DistributionLaneRuntimeLayer):
             except Exception as exc:
                 self.last_error = type(exc).__name__
                 logger.exception("Discovery refresh failed")
-            await asyncio.sleep(self._settings.discovery_interval_seconds)
+            interval = self._settings.discovery_interval_seconds
+            await asyncio.sleep(min(interval, 15) if self.last_error else interval)

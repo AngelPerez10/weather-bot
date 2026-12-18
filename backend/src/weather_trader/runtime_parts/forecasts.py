@@ -239,7 +239,7 @@ class ForecastsLayer(ObservationsLayer):
                 self._station_metadata_cache.update(
                     await self._weather.station_metadata_for_stations(missing_metadata)
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - use cached metadata across provider outages
                 logger.warning(
                     "Station metadata batch unavailable for %d stations: %s",
                     len(missing_metadata),

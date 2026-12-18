@@ -407,7 +407,7 @@ class WeatherSourcesLayer(ObservationsLayer):
         if self._hko is None or not self._hko_market_live(now):
             return
         try:
-            observations = await self._hko.latest_observations(now)
+            observations = await self._hko.latest_observations()
         except WeatherProviderError as exc:
             self._paper_hko_refresh_error = type(exc).__name__
             logger.warning("Hong Kong Observatory refresh unavailable: %s", exc)

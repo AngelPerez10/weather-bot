@@ -6,14 +6,16 @@ import asyncio
 import hashlib
 import json
 from collections import deque
-from datetime import date, datetime, timedelta
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 import httpx
 
+from weather_trader.analysis.confirmation_study import ConfirmationStudy
 from weather_trader.analysis.decision_journal import PaperDecisionJournal
-from weather_trader.analysis.race_log import RaceLog
+from weather_trader.analysis.race_log import Crossing, RaceLog
 from weather_trader.api.store import ReadModel
 from weather_trader.config import Settings
 from weather_trader.database import (
@@ -24,7 +26,7 @@ from weather_trader.database import (
     PaperRepository,
 )
 from weather_trader.discovery.gamma import GammaClient
-from weather_trader.discovery.service import MarketDiscoveryService
+from weather_trader.discovery.service import TEMPERATURE_MARKET, MarketDiscoveryService
 from weather_trader.domain.models import Observation, StationMetadata
 from weather_trader.execution import (
     DryRunExecutionPolicy,
@@ -33,6 +35,7 @@ from weather_trader.execution import (
     LiveExecutionRouter,
 )
 from weather_trader.market_data import ClobMarketDataClient, LocalOrderBook, MarketWebSocketClient
+from weather_trader.market_data.projections import BookProjections
 from weather_trader.notifications import TelegramNotifier
 from weather_trader.paper import (
     PaperCandidate,
@@ -44,6 +47,7 @@ from weather_trader.paper import (
 from weather_trader.paper.distribution import DistributionLane
 from weather_trader.resolution_rules import ResolutionRulesParser
 from weather_trader.runtime_parts.batches import _PaperPersistenceBatch
+from weather_trader.runtime_parts.universe import MarketIndex
 from weather_trader.signals.temperature_market import TemperatureQuestionParser
 from weather_trader.weather import (
     AviationWeatherProvider,
@@ -72,14 +76,43 @@ class RuntimeState:
     _nbm: NbmHourlyProvider | None = None
     _tgftp_cycle: TgftpCycleProvider | None = None
     _race_log: RaceLog | None = None
+    _study: ConfirmationStudy | None = None
+    _on_crossing: Callable[[Crossing, LocalOrderBook | None], None] | None = None
+    _market_index: MarketIndex | None = None
     _paper_hko_refresh_error: str | None = None
     _paper_hko_last_refresh_at: datetime | None = None
     _publish_minutes_seeded = False
     _paper_hot_weather_window_station_count = 0
 
     @property
+    def _pending_official(self) -> dict[str, datetime]:
+        if not hasattr(self, "_pending_official_rows"):
+            self._pending_official_rows: dict[str, datetime] = {}
+        return self._pending_official_rows
+
+    @property
     def _publish_minutes(self) -> dict[str, deque[float]]:
-        return self.__dict__.setdefault("_publish_minutes_store", {})
+        if not hasattr(self, "_publish_minutes_store"):
+            self._publish_minutes_store: dict[str, deque[float]] = {}
+        return self._publish_minutes_store
+
+    def _contracts(self) -> MarketIndex:
+        index = self._market_index
+        if (index is None or index.markets is not self._read_model.markets
+                or index.specs is not self._read_model.specs):
+            index = self._market_index = MarketIndex(self._read_model, self._question_parser)
+        return index
+
+    def _source_valid_until(self, url: str | None) -> datetime:
+        verdict = self._verified_sources.get(url or "")
+        if verdict is None or not verdict[0]:
+            return datetime.min.replace(tzinfo=UTC)
+        return verdict[1] + timedelta(seconds=self._settings.resolution_source_verify_ttl_seconds)
+
+    def _on_new_market(self, market_id: str, question: str) -> None:
+        if market_id not in self._read_model.markets and TEMPERATURE_MARKET.search(question):
+            self._discovery_notice_count += 1
+            self._discovery_wakeup.set()
 
     def __init__(self, settings: Settings, read_model: ReadModel) -> None:
         package_root = Path(__file__).resolve().parent.parent
@@ -93,6 +126,10 @@ class RuntimeState:
             "starting_bankroll": str(settings.paper_bankroll),
             "base_deploy_limit": str(settings.paper_deploy_limit),
             "daily_loss_fraction": str(settings.paper_daily_loss_fraction),
+            "limit_open_daily_risk": settings.paper_limit_open_daily_risk,
+            "daily_risk_slots": settings.paper_daily_risk_slots,
+            "minimum_order_notional": str(settings.paper_min_order_notional),
+            "primary_confirmation_seconds": settings.paper_first_mover_primary_confirmation_seconds,
             "forecast_enabled": settings.paper_forecast_ensemble_enabled,
             "probabilistic_entry_enabled": settings.paper_probabilistic_entry_enabled,
             "monotonic_confirmation_required": settings.paper_require_monotonic_confirmation,
@@ -142,8 +179,23 @@ class RuntimeState:
         self._clob = ClobMarketDataClient(
             str(settings.clob_base_url), settings.http_timeout_seconds
         )
-        self._market_stream = MarketWebSocketClient()
+        self._discovery_wakeup = asyncio.Event()
+        self._discovery_notice_count = 0
+        self._discovery_recent_count = 0
+        self._discovery_recent_error: str | None = None
+        self._discovery_recent_at: datetime | None = None
+        self._discovery_added_count = 0
+        self._discovery_recovered_count = 0
+        self._discovery_retry_error: str | None = None
+        self._source_retry_at: dict[str, datetime] = {}
+        self._source_failures: dict[str, int] = {}
+        self._sources_waiting_for_date: set[str] = set()
+        self._market_stream = MarketWebSocketClient(
+            on_new_market=self._on_new_market, on_book_invalidated=self._invalidate_book,
+        )
+        self._projections = BookProjections()
         self._market_streams: list[MarketWebSocketClient] = [self._market_stream]
+        self._stream_by_token: dict[str, MarketWebSocketClient] = {}
         self._market_stream_stop: asyncio.Event | None = None
         self._market_stream_task: asyncio.Task[None] | None = None
         self._market_stream_stops: list[asyncio.Event] = []
@@ -231,9 +283,8 @@ class RuntimeState:
         )
         self._source_verifier = ResolutionSourceVerifier(
             settings.allowed_resolution_hosts,
-            httpx.AsyncClient(
-                timeout=settings.http_timeout_seconds, follow_redirects=False
-            ),
+            aviation_quota=self._weather.quota,
+            timeout_seconds=settings.http_timeout_seconds,
         )
         self._verified_sources: dict[str, tuple[bool, datetime]] = {}
         self._paper_verified_source_count = 0
@@ -300,9 +351,14 @@ class RuntimeState:
                 Path(settings.paper_race_log_path),
                 correction_buffer=settings.paper_monotonic_correction_buffer,
                 max_book_age_seconds=settings.paper_entry_book_max_age_seconds,
+                started_at=datetime.now(UTC), defer_writes=True,
             )
             if settings.paper_race_log_path
             else None
+        )
+        self._study = (
+            ConfirmationStudy(settings, Path(settings.paper_confirmation_study_path))
+            if self._race_log is not None and settings.paper_confirmation_study_path else None
         )
         self._paper_tgftp_cycle_rows = 0
         self._paper_tgftp_cycle_last_poll_at: datetime | None = None
@@ -382,6 +438,9 @@ class RuntimeState:
         self._dry_run_mirrored_trade_ids: set[str] = set()
         self._telegram_summary_dates: set[date] = set()
         self._weather_cache: dict[tuple[str, datetime], Observation] = {}
+        self._official_wakeup = asyncio.Event()
+        self._official_refreshes = 0
+        self._official_error: str | None = None
         # `_extrema` is called once per live market each cycle (~1k calls) but
         # only ever resolves ~50 distinct (station, timezone, date) triples, and
         # each call used to linearly scan the whole 54h observation cache with a
@@ -430,6 +489,14 @@ class RuntimeState:
         self._station_metadata_cache: dict[str, StationMetadata] = {}
         self._book_cache: dict[str, LocalOrderBook] = {}
         self._book_reconciled_at: datetime | None = None
+        self._book_targets: set[str] = set()
+        self._book_metadata: set[str] = set()
+        self._book_invalidations: dict[str, object] = {}
+        self._book_refresh_wakeup = asyncio.Event()
+        self._book_missing_retry_at: datetime | None = None
+        self._book_refresh_error: str | None = None
+        self._book_refresh_ms: float | None = None
+        self._book_universe_dirty = False
         self._refresh_lock = asyncio.Lock()
         self._paper_lock = asyncio.Lock()
         self._paper_data_lock = asyncio.Lock()
@@ -522,6 +589,7 @@ class RuntimeState:
         self._paper_signal_events_pruned_at: datetime | None = None
         self._paper_last_cycle_ms: float | None = None
         self._paper_last_reaction_latency_ms: float | None = None
+        self._paper_reactor_wait_ms: float | None = None
         self._paper_last_market_update_at: datetime | None = None
         self._paper_market_update_count = 0
         # Entry kill switch. No Telegram command sets this today (removed
@@ -584,6 +652,16 @@ class RuntimeState:
         self._tasks: list[asyncio.Task[None]] = []
         self.last_success_at: datetime | None = None
         self.last_error: str | None = None
+
+    def _invalidate_book(self, token: str) -> None:
+        if token not in self._book_targets:
+            return
+        self._book_invalidations[token] = object()
+        self._book_metadata.discard(token)
+        self._book_cache.pop(token, None)
+        self._paper_candidates.pop(token, None)
+        self._book_missing_retry_at = None
+        self._book_refresh_wakeup.set()
 
     _PUBLISH_FRESH_SECONDS = 20 * 60
     _PUBLISH_SAMPLES = 8

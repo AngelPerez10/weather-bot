@@ -24,8 +24,9 @@ from weather_trader.runtime import (
 
 
 class _StubReadModel:
-    specs: dict[str, ResolutionSpec] = {}
-    markets: dict[str, object] = {}
+    def __init__(self) -> None:
+        self.specs: dict[str, ResolutionSpec] = {}
+        self.markets: dict[str, object] = {}
 
 
 class _StubPaperEngine:
@@ -440,7 +441,7 @@ def test_bot_win_probability_line_reads_as_a_percentage_with_its_basis() -> None
     sealed = _bot_win_probability_line(Decimal("0.9995"), sealed=True)
     assert "99.9%" in sealed or "100.0%" in sealed
     assert "sellada" in sealed
-    assert "100.0%" not in _bot_win_probability_line(Decimal("1"), sealed=True)
+    assert "100.0%" not in _bot_win_probability_line(Decimal(1), sealed=True)
 
 
 
@@ -466,7 +467,7 @@ def test_position_fair_pnl_uses_the_midpoint_and_flags_air_pockets() -> None:
 
     fair, air = _position_fair_pnl(position(Decimal("0.93"), Decimal("0.97")))
     assert air is False
-    assert Decimal("-1") < fair < Decimal("0")
+    assert Decimal(-1) < fair < Decimal(0)
 
     fair, air = _position_fair_pnl(position(None, None))
     assert air is False and fair == Decimal("25.76") * Decimal("0.51") - Decimal("25.03")

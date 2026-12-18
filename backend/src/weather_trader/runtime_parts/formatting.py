@@ -346,7 +346,7 @@ def _paper_trade_reason(value: object) -> str:
     return reason.replace("_", " ").capitalize() + "."
 
 
-def _closed_trade_route_counts(trades: Sequence[PaperClosedTrade]) -> dict[str, object]:
+def _closed_trade_route_counts(trades: Sequence[PaperClosedTrade]) -> dict[str, str | int | float | None]:
     """Break the closed-trade record down by the path that authorized entry.
 
     A first-mover tier of ``none`` means the trade entered through the ordinary

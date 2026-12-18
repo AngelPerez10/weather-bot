@@ -6,20 +6,77 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from weather_trader.analysis.race_log import RaceMarket
-from weather_trader.domain.models import Observation, ResolutionSpec
-from weather_trader.paper import PaperCandidate, StationExtrema
+from weather_trader.domain.models import HKO_STATION_ID, Observation
+from weather_trader.paper import PaperCandidate
 from weather_trader.runtime_parts.extrema import ExtremaLayer
 from weather_trader.weather import AviationWeatherProvider, WeatherProviderError
+from weather_trader.weather.hko import HkoObservationProvider
 
 logger = logging.getLogger("weather_trader.runtime")
 
 
 class ObservationsLayer(ExtremaLayer):
     """Fast observation lanes, station priority and ingestion."""
+
+    def _prioritize_official_copy(self, row: Observation) -> None:
+        if row.source not in {"nws_tgftp_metar", "checkwx_metar"}:
+            return
+        station = row.station_id.upper()
+        if not self._is_icao_station(station):
+            return
+        if not 0 <= (row.received_at - row.observed_at).total_seconds() <= 600:
+            return
+        self._pending_official[station] = max(
+            self._pending_official.get(station, row.observed_at), row.observed_at
+        )
+        if hasattr(self, "_official_wakeup"):
+            self._official_wakeup.set()
+
+    async def _run_official_followup(self) -> None:
+        """Batch early indications and learned arrival windows into one AWC request."""
+        while True:
+            try:
+                await asyncio.wait_for(self._official_wakeup.wait(), timeout=5)
+            except TimeoutError:
+                pass
+            self._official_wakeup.clear()
+            try:
+                await self._follow_up_official(datetime.now(UTC))
+            except Exception as exc:  # noqa: BLE001 - keep the official poller running
+                self._official_error = type(exc).__name__
+            # Even a flood of hints cannot bypass this pacing.
+            await asyncio.sleep(4)
+
+    async def _follow_up_official(self, now: datetime) -> None:
+        for station, observed in list(self._pending_official.items()):
+            if (now - observed).total_seconds() > 900:
+                self._pending_official.pop(station)
+        if not self._read_model.markets or self._weather_refreshed_at is None:
+            return
+        windows = self._publish_window_station_ids(now)
+        targets = list(dict.fromkeys([*self._pending_official, *windows]))
+        due = [
+            station for station in targets
+            if any(
+                item.spec.routine_metar_only and self._is_market_local_today(item.spec, now)
+                for item in self._contracts().by_station.get(station, ())
+            )
+        ][:min(24, self._settings.paper_hot_weather_window_max_stations)]
+        if not due:
+            return
+        observations = await self._weather.observations_for_stations(due, hours=2)
+        self._official_refreshes += 1
+        self._official_error = None
+        changed, stations = self._ingest_weather_observations(observations, datetime.now(UTC))
+        if changed:
+            self._paper_entry_inputs_revision += 1
+            self._paper_pending_entry_station_ids.update(stations)
+            self._paper_cycle_wakeup.set()
 
     async def _run_hot_weather(self) -> None:
         """Keep the bounded first-mover METAR lane outside slower preload work."""
@@ -103,7 +160,9 @@ class ObservationsLayer(ExtremaLayer):
             self._paper_weather_refresh_error = None
         weather_changed, changed_station_ids = self._ingest_weather_observations(observations, now)
         self._weather_refreshed_at = now
-        self._paper.last_weather_at = now
+        # Keep scheduling attempts separate from the time of a successful update.
+        if observations or not failures:
+            self._paper.last_weather_at = now
         if weather_changed:
             self._paper_entry_inputs_revision += 1
             self._paper_pending_entry_station_ids.update(changed_station_ids)
@@ -458,6 +517,7 @@ class ObservationsLayer(ExtremaLayer):
     ) -> tuple[bool, set[str]]:
         weather_changed = False
         changed_station_ids: set[str] = set()
+        arrivals: dict[str, set[datetime]] = {}
         for observation in observations:
             key = (observation.station_id.upper(), observation.observed_at)
             # A repeat of the same report still proves the feed answered just
@@ -465,11 +525,22 @@ class ObservationsLayer(ExtremaLayer):
             # first-arrival timestamp intact for first-mover measurement.
             confirmation_key = (key[0], observation.source)
             self._weather_confirmed_at[confirmation_key] = max(
-                now, self._weather_confirmed_at.get(confirmation_key, now)
+                now, observation.received_at, self._weather_confirmed_at.get(confirmation_key, now)
             )
             previous = self._weather_cache.get(key)
             if previous is None:
-                self._learn_publish_minute(observation, now)
+                self._learn_publish_minute(observation, observation.received_at)
+                self._prioritize_official_copy(observation)
+            if observation.source == AviationWeatherProvider.name:
+                pending = self._pending_official.get(key[0])
+                if pending and key[1] >= pending:
+                    self._pending_official.pop(key[0], None)
+            official = observation.source == AviationWeatherProvider.name or (
+                observation.source == HkoObservationProvider.name
+                and observation.report_type == "HKO_1MIN"
+            )
+            if official and (previous is None or previous.source != observation.source):
+                arrivals.setdefault(key[0], set()).add(key[1])
             # Routine-METAR markets settle on AWC's copy, the only feed that
             # labels METAR vs SPECI. Never let a bare tgftp/CheckWX copy of the
             # same report replace it, and let AWC's copy replace theirs -- keeping
@@ -545,69 +616,56 @@ class ObservationsLayer(ExtremaLayer):
                 # long the original one waited for its confirmation.
                 if marked_at is not None:
                     marked_at.setdefault(station_id, now)
-        if changed_station_ids and self._race_log is not None:
+        if arrivals and self._race_log is not None:
             try:
-                self._observe_race(changed_station_ids, now)
+                self._observe_race(arrivals, datetime.now(UTC))
             except Exception as exc:  # noqa: BLE001 - measurement only
                 logger.warning("Race log unavailable: %s", type(exc).__name__)
         return weather_changed, changed_station_ids
 
-    def _observe_race(self, station_ids: set[str], now: datetime) -> None:
-        """Record the book at the instant a report decides a bin."""
-
-        assert self._race_log is not None
-        wanted = {station_id.upper() for station_id in station_ids}
-        markets: list[tuple[RaceMarket, ResolutionSpec]] = []
-        for market in self._read_model.markets.values():
-            spec = self._read_model.specs.get(market.market_id)
-            if (
-                spec is None
-                or (spec.station_id or "").upper() not in wanted
-                or not spec.timezone
-                or spec.local_date is None
-                or not self._is_market_local_today(spec, now)
-            ):
-                continue
-            represented = self._question_parser.parse(market.question)
-            tokens = {item.label.casefold(): item.token_id for item in market.outcomes}
-            if represented is None or "yes" not in tokens or "no" not in tokens:
-                continue
-            markets.append(
-                (
-                    RaceMarket(
-                        market_id=market.market_id,
-                        question=market.question,
-                        station_id=(spec.station_id or "").upper(),
-                        represented=represented,
-                        yes_token_id=tokens["yes"],
-                        no_token_id=tokens["no"],
-                        routine_metar_only=spec.routine_metar_only,
-                    ),
-                    spec,
+    def _observe_race(self, arrivals: dict[str, set[datetime]], now: datetime) -> None:
+        """Only original contract rows can start a measurement or a trial."""
+        log = self._race_log
+        if log is None:
+            return
+        views: dict[tuple[str, str, date, bool], list[Observation]] = {}
+        for station, arrived in arrivals.items():
+            for item in self._contracts().by_station.get(station, ()):
+                spec = item.spec
+                if not spec.timezone or not spec.local_date or not self._is_market_local_today(spec, now):
+                    continue
+                source = (spec.resolution_source or "").casefold()
+                if spec.routine_metar_only:
+                    if "aviationweather.gov" not in source:
+                        continue
+                elif station != HKO_STATION_ID or "weather.gov.hk" not in source:
+                    # Aggregate extrema alone cannot tell us the crossing time.
+                    continue
+                key = (station, spec.timezone, spec.local_date, spec.routine_metar_only)
+                if key not in views:
+                    zone = ZoneInfo(spec.timezone)
+                    daily = [
+                        row for row in self._weather_rows_for_station(station)
+                        if row.observed_at.astimezone(zone).date() == spec.local_date
+                    ]
+                    if spec.routine_metar_only:
+                        daily = self._routine_metar_rows(daily)
+                    else:
+                        # An old daily max/min disproves novelty, but its synthetic
+                        # one-second offset cannot timestamp a new trading chance.
+                        daily = [
+                            row for row in daily if row.source == HkoObservationProvider.name
+                            and (row.report_type == "HKO_1MIN"
+                                 or row.observed_at < min(arrived) - timedelta(seconds=2))
+                        ]
+                    views[key] = sorted(daily, key=lambda row: row.observed_at)
+                market = RaceMarket(
+                    item.market.market_id, item.market.question, station, item.represented,
+                    item.yes_token, item.no_token, spec.routine_metar_only,
                 )
-            )
-        specs = {item.market_id: spec for item, spec in markets}
-
-        def blended(item: RaceMarket) -> StationExtrema | None:
-            spec = specs[item.market_id]
-            assert spec.timezone and spec.local_date
-            return self._extrema(item.station_id, spec.timezone, spec.local_date)
-
-        secondary_by_station: dict[str, tuple[StationExtrema, ...]] = {}
-
-        def contract(item: RaceMarket) -> StationExtrema | None:
-            spec = specs[item.market_id]
-            assert spec.timezone and spec.local_date
-            if item.station_id not in secondary_by_station:
-                secondary_by_station[item.station_id] = self._secondary_extrema_by_source(
-                    item.station_id, spec.timezone, spec.local_date
-                )
-            return self._contractual_extrema(spec, secondary_by_station[item.station_id])
-
-        self._race_log.observe(
-            now,
-            (item for item, _ in markets),
-            blended,
-            contract,
-            self._book_cache.get,
-        )
+                crossing = log.first_crossing(market, views[key], arrived, now)
+                if crossing is None:
+                    continue
+                book = self._raw_book(crossing.token)
+                if log.record(crossing, book) and self._on_crossing is not None:
+                    self._on_crossing(crossing, book)

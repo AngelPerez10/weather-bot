@@ -4,24 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from time import perf_counter
 
 from weather_trader.discovery.gamma import MarketResolution
-from weather_trader.domain.models import DiscoveredMarket, ResolutionSpec
-from weather_trader.market_data import MarketWebSocketClient, merge_complementary_liquidity
-from weather_trader.paper import PaperCandidate, StationExtrema
+from weather_trader.market_data import MarketWebSocketClient
 from weather_trader.runtime_parts.batches import _PaperPersistenceBatch
 from weather_trader.runtime_parts.discovery import DiscoveryLayer
 from weather_trader.runtime_parts.persistence import PersistenceLayer
+from weather_trader.runtime_parts.study import StudyLayer
 from weather_trader.runtime_parts.telegram import TelegramLayer
 from weather_trader.runtime_parts.weather_sources import WeatherSourcesLayer
-from weather_trader.signals.temperature_market import QuestionTemperatureRange
 
 logger = logging.getLogger("weather_trader.runtime")
 
 
-class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, PersistenceLayer):
+class PaperLoopLayer(TelegramLayer, StudyLayer, WeatherSourcesLayer, DiscoveryLayer, PersistenceLayer):
     """The paper cycle, its scheduling and market resolutions."""
 
     async def _run_paper(self) -> None:
@@ -30,9 +28,9 @@ class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, Persist
             # cycle remains set and triggers another pass immediately after it.
             self._paper_cycle_wakeup.clear()
             try:
-                if not self._read_model.markets:
-                    await self.refresh()
-                await self.paper_cycle()
+                # Discovery owns the initial full scan and wakes us on publication.
+                if self._read_model.markets:
+                    await self.paper_cycle()
             except Exception as exc:
                 self._paper.last_error = type(exc).__name__
                 logger.exception("Paper/shadow cycle failed")
@@ -234,7 +232,7 @@ class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, Persist
             current_streams = tuple(self._market_streams)
             if current_streams != streams:
                 streams = current_streams
-                versions = {stream: stream.update_version for stream in streams}
+                versions = {stream: versions.get(stream, 0) for stream in streams}
             if not streams:
                 await asyncio.sleep(0.1)
                 continue
@@ -259,35 +257,33 @@ class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, Persist
             if update_detected and self._settings.paper_market_reactor_coalesce_ms > 0:
                 await asyncio.sleep(self._settings.paper_market_reactor_coalesce_ms / 1000)
             for stream in streams:
-                if stream.update_version == versions.get(stream, 0):
-                    # A completed timeout has no data; another shard may have
-                    # caused this wake-up.
-                    updated_token_ids = stream.drain_updated_token_ids()
-                else:
-                    versions[stream] = stream.update_version
-                    updated_token_ids = stream.drain_updated_token_ids()
+                versions[stream] = stream.update_version
+                received_at = stream.first_pending_at
+                updated_token_ids = stream.drain_updated_token_ids()
                 if not updated_token_ids:
-                    continue
-                candidates, books = self._stream_update_candidates(stream, updated_token_ids)
-                if not books:
                     continue
                 persistence_batch: _PaperPersistenceBatch | None = None
                 async with self._paper_lock:
+                    if not stream.connected or stream not in self._market_streams:
+                        continue
+                    candidates, books = self._stream_update_candidates(stream, updated_token_ids)
+                    if not books:
+                        continue
                     reaction_at = datetime.now(UTC)
+                    self._paper_reactor_wait_ms = (
+                        (perf_counter() - received_at) * 1000 if received_at is not None else None
+                    )
                     source_timestamp_ms = max(
                         (
-                            book.timestamp_ms
-                            for book in books.values()
-                            if book.timestamp_ms is not None
+                            book.timestamp_ms for token, book in books.items()
+                            if token in updated_token_ids and book.timestamp_ms is not None
                         ),
                         default=None,
                     )
+                    reaction_ms = reaction_at.timestamp() * 1000
                     self._paper_last_reaction_latency_ms = (
-                        max(
-                            0.0,
-                            reaction_at.timestamp() * 1000 - source_timestamp_ms,
-                        )
-                        if source_timestamp_ms is not None
+                        reaction_ms - source_timestamp_ms
+                        if source_timestamp_ms is not None and reaction_ms >= source_timestamp_ms
                         else None
                     )
                     self._paper_last_market_update_at = reaction_at
@@ -322,6 +318,14 @@ class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, Persist
                             len(self._paper.orders),
                             len(self._paper.closed_trades),
                         )
+                    elif signals:
+                        # A rejected order changes no cash or shares. Audit
+                        # the refusal without serializing the portfolio again.
+                        blocked = tuple(item for item in signals if item.entry_block)
+                        if blocked:
+                            persistence_batch = self._paper_persistence_batch(
+                                self._signal_audit.select(blocked), include_state=False
+                            )
                 if persistence_batch is not None:
                     await self._enqueue_persistence(persistence_batch)
 
@@ -329,218 +333,28 @@ class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, Persist
         cycle_started = perf_counter()
         now = datetime.now(UTC)
         cycle_input_revision = self._paper_entry_inputs_revision
+        universe = self._read_model.markets
         outcome_pairs = self._outcome_pairs()
-        prepared: list[
-            tuple[
-                DiscoveredMarket,
-                ResolutionSpec,
-                QuestionTemperatureRange,
-                StationExtrema,
-                str,
-                str,
-            ]
-        ] = []
-        token_ids: list[str] = []
-        self._paper_discovered_market_count = sum(
-            1 for spec in self._read_model.specs.values() if self._is_market_local_today(spec, now)
-        )
-        for market in self._read_model.markets.values():
-            spec = self._read_model.specs.get(market.market_id)
-            if (
-                spec is None
-                or not self._is_market_local_today(spec, now)
-                or not spec.station_id
-                or not spec.timezone
-            ):
-                continue
-            represented = self._question_parser.parse(market.question)
-            assert spec.local_date is not None
-            # Judge an hourly-view market from the same rows its contract
-            # reads (see `_compute_extrema`); every other market keeps the
-            # full blended history.
-            extrema = self._extrema(
-                spec.station_id,
-                spec.timezone,
-                spec.local_date,
-                hourly_only=spec.hourly_data_only,
-                routine_metar=spec.routine_metar_only,
-            )
-            no_outcome = next(
-                (item for item in market.outcomes if item.label.casefold() == "no"),
-                None,
-            )
-            yes_outcome = next(
-                (item for item in market.outcomes if item.label.casefold() == "yes"),
-                None,
-            )
-            if represented is None or extrema is None or no_outcome is None or yes_outcome is None:
-                continue
-            prepared.append(
-                (
-                    market,
-                    spec,
-                    represented,
-                    extrema,
-                    no_outcome.token_id,
-                    yes_outcome.token_id,
-                )
-            )
-            token_ids.extend((no_outcome.token_id, yes_outcome.token_id))
-        self._paper_prepared_market_count = len(prepared)
-        self._paper_station_count = len({item[1].station_id for item in prepared})
-        self._paper_weather_station_count = len({item[3].station_id for item in prepared})
-        retained_token_ids = [position.token_id for position in self._paper.positions.values()] + [
-            order.token_id
-            for order in self._paper.orders.values()
-            if order.status in {"OPEN", "PARTIAL"}
-        ]
-        retained_stream_token_ids = set(retained_token_ids)
-        for token_id in tuple(retained_token_ids):
-            pair = outcome_pairs.get(token_id)
-            retained_stream_token_ids.update(pair or ())
-        token_ids.extend(position.token_id for position in self._paper.positions.values())
-        token_ids.extend(
-            order.token_id
-            for order in self._paper.orders.values()
+        self._paper_discovered_market_count, active = self._contracts().today(now)
+        # Start watching before the first weather poll completes. No order can
+        # enter until its station evidence and actual CLOB lot metadata exist.
+        retained = {position.token_id for position in self._paper.positions.values()}
+        retained.update(
+            order.token_id for order in self._paper.orders.values()
             if order.status in {"OPEN", "PARTIAL"}
         )
-        # A bootstrap cycle can run before the first weather data arrives.
-        # An empty request must not delay the first real books by a full interval.
-        reconcile_due = bool(token_ids) and (
-            self._book_reconciled_at is None
-            or now - self._book_reconciled_at
-            >= timedelta(seconds=self._settings.paper_book_reconcile_seconds)
-        )
-        reconciled_now = False
-        if reconcile_due:
-            try:
-                reconciled = await self._clob.books(token_ids)
-            except Exception:
-                if not self._book_cache:
-                    raise
-                logger.warning("CLOB REST reconciliation failed; retaining fresh stream cache")
-            else:
-                self._book_cache.update(
-                    {token_id: book.clone() for token_id, book in reconciled.items()}
-                )
-                for stream in self._market_streams:
-                    for token_id, rest_book in reconciled.items():
-                        stream_book = stream.books.get(token_id)
-                        if stream_book is not None and not stream_book.synchronized:
-                            # Repair only the isolated token. Replacing an
-                            # entire shard would discard hundreds of valid,
-                            # newer WebSocket books.
-                            stream.books[token_id] = rest_book.clone()
-                self._book_reconciled_at = now
-                reconciled_now = True
-        wanted_tokens = set(token_ids)
-        for stream in self._market_streams:
-            stream_validation_ms: int | None = None
-            if (
-                stream.connected
-                and stream.last_message_at is not None
-                and now - stream.last_message_at <= timedelta(seconds=15)
-            ):
-                # PONGs prove that the subscription is alive. A synchronized
-                # token that remained silent is still current: Polymarket
-                # would have pushed any price mutation over this connection.
-                stream_validation_ms = int(now.timestamp() * 1000)
-            for token_id, stream_book in stream.books.items():
-                if token_id not in wanted_tokens or not stream_book.synchronized:
-                    continue
-                cached_book = self._book_cache.get(token_id)
-                live_book = stream_book.clone()
-                if stream_validation_ms is not None:
-                    live_book.validated_at_ms = stream_validation_ms
-                if cached_book is not None:
-                    live_book.tick_size = cached_book.tick_size
-                    live_book.min_order_size = cached_book.min_order_size
-                    if (
-                        cached_book.received_at_ms is not None
-                        and live_book.received_at_ms is not None
-                        and live_book.received_at_ms < cached_book.received_at_ms
-                    ):
-                        # A quiet WebSocket token can retain an old initial
-                        # snapshot. Never let it overwrite a REST snapshot that
-                        # was received more recently.
-                        if stream_validation_ms is not None:
-                            cached_book.validated_at_ms = stream_validation_ms
-                        continue
-                self._book_cache[token_id] = live_book
-        books = {
-            token_id: self._book_cache[token_id].clone()
-            for token_id in wanted_tokens
-            if token_id in self._book_cache
-        }
+        for token in tuple(retained):
+            retained.update(outcome_pairs.get(token, ()))
+        wanted = retained | {token for item in active for token in (item.no_token, item.yes_token)}
+        changed_targets = wanted != self._book_targets
+        self._request_books(wanted, now)
+        self._refresh_stream_snapshots(wanted, now)
         if self._race_log is not None:
             try:
-                self._race_log.observe_pending_books(datetime.now(UTC), books)
+                self._race_log.observe_pending_books(now, self._book_cache)
             except OSError as exc:
                 logger.warning("Delayed race log unavailable: %s", type(exc).__name__)
-        for _, _, _, _, no_token_id, yes_token_id in prepared:
-            no_book = books.get(no_token_id)
-            yes_book = books.get(yes_token_id)
-            if no_book is not None and yes_book is not None:
-                merge_complementary_liquidity(no_book, yes_book)
-        candidates: list[PaperCandidate] = []
-        # Grouping observations by source scans the whole weather cache, so do
-        # it once per market rather than once per outcome and contractual look-up.
-        secondary_by_station: dict[tuple[str, date], tuple[StationExtrema, ...]] = {}
-        for market, spec, represented, extrema, no_token_id, yes_token_id in prepared:
-            station_key = ((spec.station_id or "").upper(), spec.local_date)
-            if station_key not in secondary_by_station:
-                secondary_by_station[station_key] = self._secondary_extrema_by_source(
-                    station_key[0], spec.timezone or "UTC", spec.local_date
-                )
-            secondary = secondary_by_station[station_key]
-            contractual = self._contractual_extrema(spec, secondary)
-            if spec.routine_metar_only:
-                # No other feed can tell SPECI from routine, so none may act as
-                # an independent seal for this market (first-mover included).
-                secondary = (contractual,) if contractual is not None else ()
-            recent_history = tuple(
-                item
-                for item in self._recent_extremes_cache.get(station_key[0], ())
-                if item[0] < spec.local_date
-            )
-            if no_token_id in books:
-                no_book = books[no_token_id]
-                candidates.append(
-                    PaperCandidate(
-                        market=market,
-                        spec=spec,
-                        represented=represented,
-                        extrema=extrema,
-                        token_id=no_token_id,
-                        book=no_book,
-                        forecast=self._candidate_forecast(station_key),
-                        primary_extrema=contractual,
-                        secondary_extrema=secondary,
-                        outcome="No",
-                        tick_size=no_book.tick_size,
-                        min_order_size=no_book.min_order_size,
-                        recent_daily_extremes=recent_history,
-                    )
-                )
-            if yes_token_id in books:
-                yes_book = books[yes_token_id]
-                candidates.append(
-                    PaperCandidate(
-                        market=market,
-                        spec=spec,
-                        represented=represented,
-                        extrema=extrema,
-                        token_id=yes_token_id,
-                        book=yes_book,
-                        forecast=self._candidate_forecast(station_key),
-                        primary_extrema=contractual,
-                        secondary_extrema=secondary,
-                        outcome="Yes",
-                        tick_size=yes_book.tick_size,
-                        min_order_size=yes_book.min_order_size,
-                        recent_daily_extremes=recent_history,
-                    )
-                )
+        candidates = self._prepare_candidates(active)
         self._paper_candidate_count = len(candidates)
         self._paper_forecast_station_count = len(
             {
@@ -549,15 +363,21 @@ class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, Persist
                 if candidate.forecast is not None
             }
         )
-        if reconciled_now or not self._paper_hot_stream_tokens:
-            self._paper_hot_stream_tokens = self._select_hot_stream_tokens(
-                candidates,
-                outcome_pairs,
-                tuple(retained_stream_token_ids),
+        if changed_targets or self._book_universe_dirty or not self._paper_hot_stream_tokens:
+            capacity = (self._settings.paper_market_stream_max_connections
+                        * self._settings.paper_market_stream_max_tokens)
+            self._paper_hot_stream_tokens = (
+                tuple(sorted(wanted)) if len(wanted) <= capacity
+                else self._select_hot_stream_tokens(candidates, outcome_pairs, tuple(retained))
             )
+            self._book_universe_dirty = False
         await self._ensure_market_stream(list(self._paper_hot_stream_tokens))
         persistence_batch: _PaperPersistenceBatch | None = None
         async with self._paper_lock:
+            if universe is not self._read_model.markets:
+                self._paper_cycle_wakeup.set()
+                return
+            now = datetime.now(UTC)
             self._paper_candidates = {candidate.token_id: candidate for candidate in candidates}
             self._paper_outcome_pairs = outcome_pairs
             stream_entry_ready = self._market_stream_connected()

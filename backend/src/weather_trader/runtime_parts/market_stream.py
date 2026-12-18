@@ -9,40 +9,20 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from websockets.exceptions import ConnectionClosed, WebSocketException
-
-from weather_trader.market_data import (
-    LocalOrderBook,
-    MarketWebSocketClient,
-    OrderBookDesynchronizedError,
-    merge_complementary_liquidity,
-)
+from weather_trader.market_data import LocalOrderBook, MarketWebSocketClient
+from weather_trader.market_data.projections import current_snapshot
+from weather_trader.market_data.subscriptions import plan_shards
 from weather_trader.paper import PaperCandidate
-from weather_trader.runtime_parts.state import RuntimeState
+from weather_trader.runtime_parts.book_refresh import BookRefreshLayer
 
 logger = logging.getLogger("weather_trader.runtime")
 
 
-class MarketStreamLayer(RuntimeState):
+class MarketStreamLayer(BookRefreshLayer):
     """CLOB WebSocket subscriptions and hot-token selection."""
 
     def _outcome_pairs(self) -> dict[str, tuple[str, str]]:
-        pairs: dict[str, tuple[str, str]] = {}
-        for market in self._read_model.markets.values():
-            no_outcome = next(
-                (item for item in market.outcomes if item.label.casefold() == "no"),
-                None,
-            )
-            yes_outcome = next(
-                (item for item in market.outcomes if item.label.casefold() == "yes"),
-                None,
-            )
-            if no_outcome is None or yes_outcome is None:
-                continue
-            pair = (no_outcome.token_id, yes_outcome.token_id)
-            pairs[no_outcome.token_id] = pair
-            pairs[yes_outcome.token_id] = pair
-        return pairs
+        return self._contracts().pairs
 
     def _stream_update_candidates(
         self,
@@ -58,97 +38,109 @@ class MarketStreamLayer(RuntimeState):
                 continue
             pairs.add(pair)
             relevant_token_ids.update(pair)
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
         books: dict[str, LocalOrderBook] = {}
         for token_id in relevant_token_ids:
-            cached_book = self._book_cache.get(token_id)
-            stream_book = stream.books.get(token_id)
-            stream_is_current = bool(
-                stream_book is not None
-                and stream_book.synchronized
-                and not (
-                    cached_book is not None
-                    and cached_book.received_at_ms is not None
-                    and stream_book.received_at_ms is not None
-                    and stream_book.received_at_ms < cached_book.received_at_ms
-                )
-            )
-            if not stream_is_current:
-                if cached_book is not None and cached_book.synchronized:
-                    books[token_id] = cached_book.clone()
+            if token_id in self._book_invalidations or not self._stream_ready_for(token_id):
                 continue
-            assert stream_book is not None
-            raw_book = stream_book.clone()
-            if cached_book is not None:
-                raw_book.tick_size = cached_book.tick_size
-                raw_book.min_order_size = cached_book.min_order_size
-            self._book_cache[token_id] = raw_book
-            books[token_id] = raw_book.clone()
+            cached_book = self._book_cache.get(token_id)
+            owner = self._stream_by_token.get(token_id, stream)
+            stream_book = owner.books.get(token_id)
+            if stream_book is not None:
+                if not stream_book.synchronized:
+                    continue
+                last = owner.last_message_at
+                validated = int(last.timestamp() * 1000) if last else None
+                self._book_cache[token_id] = current_snapshot(stream_book, cached_book, validated)
+            if (
+                token_id not in self._paper_outcome_pairs
+                and (book := self._usable_book(token_id)) is not None
+            ):
+                books[token_id] = book.clone()
         for no_token_id, yes_token_id in pairs:
-            no_book = books.get(no_token_id)
-            yes_book = books.get(yes_token_id)
-            if no_book is not None and yes_book is not None:
-                merge_complementary_liquidity(no_book, yes_book)
+            no, yes = self._execution_pair(no_token_id, yes_token_id, now_ms)
+            if no is not None:
+                books[no_token_id] = no
+            if yes is not None:
+                books[yes_token_id] = yes
         candidates = [
-            replace(candidate, book=books[token_id])
-            for token_id, candidate in self._paper_candidates.items()
-            if token_id in books
+            replace(
+                candidate, book=book, tick_size=book.tick_size, min_order_size=book.min_order_size
+            )
+            for token_id in sorted(
+                books, key=lambda token: self._contracts().token_order.get(token, -1)
+            )
+            if (candidate := self._paper_candidates.get(token_id)) is not None
+            and token_id in self._book_metadata
+            and (book := books[token_id]).synchronized
         ]
         return candidates, books
 
     async def _ensure_market_stream(self, token_ids: list[str]) -> None:
         normalized = tuple(sorted(set(token_ids)))
-        if not normalized:
-            return
-        shard_size = self._settings.paper_market_stream_max_tokens
-        shards = tuple(
-            normalized[index : index + shard_size]
-            for index in range(0, len(normalized), shard_size)
-        )
         if (
-            shards == self._market_stream_token_shards
-            and self._market_stream_tasks
+            normalized == self._market_stream_tokens
+            and len(self._market_stream_tasks) == len(self._market_stream_token_shards)
             and all(not task.done() for task in self._market_stream_tasks)
         ):
             return
-        for stop in self._market_stream_stops:
-            stop.set()
-        for task in self._market_stream_tasks:
-            task.cancel()
-        for task in self._market_stream_tasks:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except (
-                ConnectionClosed,
-                OrderBookDesynchronizedError,
-                WebSocketException,
-            ) as exc:
-                logger.warning("Restarting failed market stream: %s", type(exc).__name__)
-            except Exception as exc:
-                # A completed stream task must never poison every future paper
-                # cycle. Rebuild the shard and keep exits alive from REST.
-                logger.exception(
-                    "Replacing unexpectedly failed market stream: %s",
-                    type(exc).__name__,
-                )
-        self._market_streams = [MarketWebSocketClient() for _ in shards]
-        self._market_stream_stops = [asyncio.Event() for _ in shards]
-        self._market_stream_tasks = [
-            asyncio.create_task(
+        previous = self._market_stream_token_shards
+        # Group new outcomes by local midnight, then keep their membership
+        # stable. One city's day change needn't touch every connection.
+        index_by_token = self._contracts()
+        ordered = tuple(sorted(normalized, key=index_by_token.subscription_order))
+        plan = plan_shards(ordered, previous, self._settings.paper_market_stream_max_tokens)
+        streams: list[MarketWebSocketClient] = []
+        stops: list[asyncio.Event] = []
+        tasks: list[asyncio.Task[None]] = []
+        retired: list[asyncio.Task[None]] = []
+        for index, shard in enumerate(plan):
+            if index < len(self._market_stream_tasks):
+                stream = self._market_streams[index]
+                stop = self._market_stream_stops[index]
+                task = self._market_stream_tasks[index]
+                if not shard or task.done():
+                    stop.set()
+                    task.cancel()
+                    retired.append(task)
+                else:
+                    if previous[index] != shard:
+                        stream.follow(shard)
+                    streams.append(stream)
+                    stops.append(stop)
+                    tasks.append(task)
+                    continue
+            if not shard:
+                continue
+            stream = MarketWebSocketClient(
+                on_new_market=self._on_new_market,
+                on_book_invalidated=self._invalidate_book,
+            )
+            stream.follow(shard)
+            stop = asyncio.Event()
+            task = asyncio.create_task(
                 stream.run(list(shard), stop),
-                name=f"weather-clob-market-stream-{index}",
+                name=f"weather-clob-market-stream-{index + 1}",
             )
-            for index, (stream, shard, stop) in enumerate(
-                zip(self._market_streams, shards, self._market_stream_stops),
-                start=1,
-            )
-        ]
-        self._market_stream = self._market_streams[0]
-        self._market_stream_stop = self._market_stream_stops[0]
-        self._market_stream_task = self._market_stream_tasks[0]
-        self._market_stream_token_shards = shards
+            streams.append(stream)
+            stops.append(stop)
+            tasks.append(task)
+
+        # Publish the whole routing table before yielding to the reactor.
+        self._market_streams = streams
+        self._stream_by_token = {token: owner for owner in streams for token in owner.books}
+        self._market_stream_stops = stops
+        self._market_stream_tasks = tasks
+        if streams:
+            self._market_stream = streams[0]
+        self._market_stream_stop = stops[0] if stops else None
+        self._market_stream_task = tasks[0] if tasks else None
+        self._market_stream_token_shards = tuple(shard for shard in plan if shard)
         self._market_stream_tokens = normalized
+        if retired:
+            for error in await asyncio.gather(*retired, return_exceptions=True):
+                if isinstance(error, Exception):
+                    logger.warning("Replaced failed market stream: %s", type(error).__name__)
 
     def _select_hot_stream_tokens(
         self,
@@ -204,12 +196,12 @@ class MarketStreamLayer(RuntimeState):
                 ranked_markets[candidate.market.market_id] = score
 
         selected = set(retained_token_ids)
-        for _, _, _, pair in sorted(
+        for _, _, _, tokens in sorted(
             ranked_markets.values(), key=lambda item: item[:3], reverse=True
         ):
-            if len(selected | set(pair)) > maximum_tokens:
+            if len(selected | set(tokens)) > maximum_tokens:
                 continue
-            selected.update(pair)
+            selected.update(tokens)
         return tuple(sorted(selected))
 
     @staticmethod

@@ -16,6 +16,8 @@ logger = logging.getLogger("weather_trader.runtime")
 class DistributionLaneRuntimeLayer(ForecastsLayer):
     """Optional distribution lane (disabled by default)."""
 
+    _distribution_bias_refreshed_at: datetime | None = None
+
     async def _restore_distribution(self) -> None:
         if self._distribution is None or self._distribution_store is None:
             return
@@ -111,8 +113,8 @@ class DistributionLaneRuntimeLayer(ForecastsLayer):
                 max_errors.append(observed_max - sorted(maxima)[len(maxima) // 2])
                 min_errors.append(observed_min - sorted(minima)[len(minima) // 2])
             if len(max_errors) >= 3:
-                bias_max = max(-cap, min(cap, sum(max_errors) / len(max_errors)))
-                bias_min = max(-cap, min(cap, sum(min_errors) / len(min_errors)))
+                bias_max = max(-cap, min(cap, sum(max_errors, Decimal(0)) / len(max_errors)))
+                bias_min = max(-cap, min(cap, sum(min_errors, Decimal(0)) / len(min_errors)))
                 self._distribution.station_bias[station_id] = (bias_max, bias_min)
                 learned += 1
             await asyncio.sleep(0.2)
@@ -122,7 +124,7 @@ class DistributionLaneRuntimeLayer(ForecastsLayer):
     async def _run_distribution(self) -> None:
         assert self._distribution is not None
         cycles = 0
-        self._distribution_bias_refreshed_at: datetime | None = None
+        self._distribution_bias_refreshed_at = None
         while True:
             try:
                 now = datetime.now(UTC)
@@ -146,7 +148,7 @@ class DistributionLaneRuntimeLayer(ForecastsLayer):
                 self._distribution.last_error = None
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - keep the lane alive
+            except Exception as exc:
                 self._distribution.last_error = type(exc).__name__
                 logger.exception("Distribution lane cycle failed")
             await asyncio.sleep(float(self._settings.distribution_poll_seconds))

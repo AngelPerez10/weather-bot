@@ -1417,8 +1417,9 @@ def test_paginate_telegram_blocks_stays_single_message_when_short() -> None:
 
 
 class _StubReadModel:
-    specs: dict[str, ResolutionSpec] = {}
-    markets: dict[str, object] = {}
+    def __init__(self) -> None:
+        self.specs: dict[str, ResolutionSpec] = {}
+        self.markets: dict[str, object] = {}
 
 
 class _StubPaperEngine:
@@ -1649,7 +1650,7 @@ async def test_recent_history_groups_completed_local_days_and_drops_today() -> N
 
     assert runtime._weather.calls == [(("MPMG",), 8 * 24)]
     assert runtime._recent_extremes_cache["MPMG"] == (
-        (date(2026, 9, 11), Decimal("32"), Decimal("27")),
-        (date(2026, 9, 8), Decimal("34"), Decimal("26")),
+        (date(2026, 9, 11), Decimal(32), Decimal(27)),
+        (date(2026, 9, 8), Decimal(34), Decimal(26)),
     )
     assert runtime._recent_history_refreshed_at == now

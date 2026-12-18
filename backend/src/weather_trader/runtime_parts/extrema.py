@@ -9,16 +9,16 @@ from zoneinfo import ZoneInfo
 
 from weather_trader.domain.models import Observation, ResolutionSpec
 from weather_trader.paper import PaperPosition, StationExtrema
+from weather_trader.runtime_parts.book_refresh import BookRefreshLayer
 from weather_trader.runtime_parts.formatting import _short_duration, _telegram_text
 from weather_trader.runtime_parts.limits import _MISSING
-from weather_trader.runtime_parts.state import RuntimeState
 from weather_trader.signals.temperature_market import celsius_to_unit
 from weather_trader.weather import AviationWeatherProvider
 from weather_trader.weather.hko import HKO_STATION_ID, HkoObservationProvider
 from weather_trader.weather.metar_settlement import routine_metar_temperature
 
 
-class ExtremaLayer(RuntimeState):
+class ExtremaLayer(BookRefreshLayer):
     """Daily extremes per station, contract view and secondary view."""
 
     def _active_primary_source_specs(self, now: datetime) -> dict[tuple[str, date], ResolutionSpec]:
@@ -79,10 +79,10 @@ class ExtremaLayer(RuntimeState):
         if getattr(self, "_weather_cache_index_revision", None) != revision:
             index: dict[str, list[Observation]] = {}
             for (cached_station, _), item in self._weather_cache.items():
-                index.setdefault(cached_station, []).append(item)
+                index.setdefault(cached_station.upper(), []).append(item)
             self._weather_cache_by_station = index
             self._weather_cache_index_revision = revision
-        return self._weather_cache_by_station.get(station_id, [])
+        return self._weather_cache_by_station.get(station_id.upper(), [])
 
     def _extrema(
         self,
@@ -349,11 +349,8 @@ class ExtremaLayer(RuntimeState):
         timezone_info = ZoneInfo(timezone)
         normalized_station = station_id.upper()
         grouped: dict[str, list[Observation]] = {}
-        for (cached_station, _), observation in self._weather_cache.items():
-            if (
-                cached_station.upper() != normalized_station
-                or observation.observed_at.astimezone(timezone_info).date() != target_date
-            ):
+        for observation in self._weather_rows_for_station(normalized_station):
+            if observation.observed_at.astimezone(timezone_info).date() != target_date:
                 continue
             grouped.setdefault(observation.source, []).append(observation)
 
@@ -442,7 +439,7 @@ class ExtremaLayer(RuntimeState):
             reading = maximum
             peak_note = ""
         return (
-            f"🌡 <code>{reading:.1f}°{_telegram_text(unit)}</code> ahora"
+            (f"🌡 <code>{reading:.1f}°{_telegram_text(unit)}</code> ahora"
             f" · hace <code>{_short_duration(age)}</code>"
-            f" ({_telegram_text(extrema.station_id)}){peak_note}",
+            f" ({_telegram_text(extrema.station_id)}){peak_note}"),
         )

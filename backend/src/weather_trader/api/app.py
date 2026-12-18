@@ -8,6 +8,7 @@ from typing import cast
 from fastapi import FastAPI, HTTPException
 from prometheus_client import make_asgi_app
 
+from weather_trader.api.diagnostics import PaperDiagnostics, paper_diagnostics
 from weather_trader.api.store import ReadModel
 from weather_trader.config import get_settings
 from weather_trader.runtime import DiscoveryRuntime
@@ -104,6 +105,12 @@ def create_app() -> FastAPI:
         """Report dry-run validation and explicit blockers for real execution."""
 
         return cast(dict[str, object], app.state.runtime.execution_readiness())
+
+    @app.get("/v1/paper/diagnostics")
+    async def diagnostics() -> PaperDiagnostics:
+        if not hasattr(app.state, "runtime"):
+            raise HTTPException(status_code=503, detail="Paper engine is starting")
+        return paper_diagnostics(app.state.runtime)
 
     @app.get("/v1/paper/account")
     async def paper_account() -> dict[str, object]:

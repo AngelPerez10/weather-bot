@@ -34,11 +34,16 @@ class HealthLayer(ForecastsLayer, ShadowExecutionLayer):
                 or paper_cycle_stale
                 or self._paper_restore_error is not None
                 or self._paper_checkpoint_error is not None
+                or self._weather.quota.blocked_seconds > 0
                 or bool(self._settings.paper_forecast_ensemble_enabled and self._paper_forecast_refresh_error)
                 or not self._market_stream_connected()
             ):
                 state = "degraded"
         recent_signals = self._paper.signals[-500:]
+        last_stream_message = max(
+            (s.last_message_at for s in self._market_streams if s.last_message_at is not None),
+            default=None,
+        )
         rejection_reasons = Counter(
             reason for signal in recent_signals if not signal.allowed for reason in signal.reasons
         )
@@ -120,6 +125,7 @@ class HealthLayer(ForecastsLayer, ShadowExecutionLayer):
             1
             for book in self._book_cache.values()
             if book.synchronized
+            and self._stream_ready_for(book.token_id)
             and (book.validated_at_ms or book.received_at_ms or book.timestamp_ms) is not None
             and 0
             <= now_ms - int(book.validated_at_ms or book.received_at_ms or book.timestamp_ms or 0)
@@ -172,6 +178,8 @@ class HealthLayer(ForecastsLayer, ShadowExecutionLayer):
             "paper_cycle_stale": int(paper_cycle_stale),
             "paper_cycle_ms": self._paper_last_cycle_ms,
             "paper_reaction_latency_ms": self._paper_last_reaction_latency_ms,
+            "paper_reactor_wait_ms": self._paper_reactor_wait_ms,
+            "paper_reactor_coalesce_ms": self._settings.paper_market_reactor_coalesce_ms,
             "paper_last_market_update_at": (
                 self._paper_last_market_update_at.isoformat()
                 if self._paper_last_market_update_at
@@ -337,8 +345,28 @@ class HealthLayer(ForecastsLayer, ShadowExecutionLayer):
             "paper_market_stream_reconnects": sum(
                 stream.reconnect_count for stream in self._market_streams
             ),
+            "paper_stream_last_disconnect": ",".join(
+                f"{index}={stream.last_disconnect}@{stream.last_disconnect_at.isoformat()}"
+                for index, stream in enumerate(self._market_streams, 1)
+                if stream.last_disconnect and stream.last_disconnect_at
+            ) or None,
+            "paper_stream_snapshot_retries": sum(
+                stream.subscriptions.snapshot_retries for stream in self._market_streams
+            ),
             "paper_market_stream_desync_repairs": sum(
                 stream.desync_count for stream in self._market_streams
+            ),
+            "paper_stream_added_tokens": sum(
+                stream.subscriptions.added for stream in self._market_streams
+            ),
+            "paper_stream_removed_tokens": sum(
+                stream.subscriptions.removed for stream in self._market_streams
+            ),
+            "paper_stream_resubscriptions": sum(
+                stream.subscriptions.rebuilt for stream in self._market_streams
+            ),
+            "paper_stream_awaiting_snapshot": sum(
+                len(stream.subscriptions.waiting) for stream in self._market_streams
             ),
             "paper_market_stream_token_count": len(self._market_stream_tokens),
             "paper_market_stream_shard_sizes": ",".join(
@@ -349,18 +377,14 @@ class HealthLayer(ForecastsLayer, ShadowExecutionLayer):
             )
             or None,
             "paper_market_stream_last_message_at": (
-                max(
-                    (
-                        stream.last_message_at
-                        for stream in self._market_streams
-                        if stream.last_message_at is not None
-                    ),
-                    default=None,
-                ).isoformat()
-                if any(stream.last_message_at is not None for stream in self._market_streams)
-                else None
+                last_stream_message.isoformat() if last_stream_message is not None else None
             ),
             "paper_book_cache_count": len(self._book_cache),
+            "paper_ambiguous_token_count": len(self._market_index.duplicate_tokens)
+            if self._market_index is not None else 0,
+            "paper_book_refresh_error": self._book_refresh_error,
+            "paper_book_refresh_ms": self._book_refresh_ms,
+            "paper_book_metadata_count": len(self._book_metadata),
             "paper_fresh_book_count": fresh_book_count,
             "paper_stale_or_desynchronized_book_count": (len(self._book_cache) - fresh_book_count),
             "paper_exit_queue_ahead_shares": float(
@@ -531,6 +555,19 @@ class HealthLayer(ForecastsLayer, ShadowExecutionLayer):
                 else None
             ),
             "paper_verified_source_count": self._paper_verified_source_count,
+            "paper_sources_waiting_for_date": len(self._sources_waiting_for_date),
+            "discovery_recent_interval_seconds": self._settings.discovery_recent_interval_seconds,
+            "discovery_recent_scans": self._discovery_recent_count,
+            "discovery_recent_at": (
+                self._discovery_recent_at.isoformat() if self._discovery_recent_at else None
+            ),
+            "discovery_recent_error": self._discovery_recent_error,
+            "discovery_new_market_notices": self._discovery_notice_count,
+            "discovery_markets_added_early": self._discovery_added_count,
+            "discovery_source_recoveries": self._discovery_recovered_count,
+            "discovery_retry_error": self._discovery_retry_error,
+            "paper_projection_hits": self._projections.hits,
+            "paper_projection_misses": self._projections.misses,
             "paper_unverified_source_count": self._paper_unverified_source_count,
             "paper_blind_station_ids": ",".join(blind_stations),
             "paper_blind_station_count": len(blind_stations),
@@ -666,6 +703,21 @@ class HealthLayer(ForecastsLayer, ShadowExecutionLayer):
                 self._settings.open_meteo_daily_weighted_call_budget
             ),
             "paper_forecast_full_refresh_cost": self._forecast_full_refresh_cost,
+            "paper_official_followups": self._official_refreshes,
+            "paper_awc_requests_last_minute": self._weather.quota.last_minute,
+            "paper_awc_blocked_seconds": self._weather.quota.blocked_seconds,
+            "paper_awc_retry_seconds": self._weather.quota.weather_retry_seconds,
+            "paper_awc_http_429_count": self._weather.quota.rate_limits,
+            "paper_awc_deferred_weather": self._weather.quota.deferred_weather,
+            "paper_awc_deferred_verifications": self._weather.quota.deferred,
+            "paper_official_followup_error": self._official_error,
+            "paper_official_pending": len(self._pending_official),
+            "paper_race_log_historical": self._race_log.historical if self._race_log else 0,
+            "paper_race_log_write_error": self._race_log.write_error if self._race_log else None,
+            "paper_confirmation_study_ready": int(self._study is not None and self._study.ready),
+            "paper_confirmation_study_trials": len(self._study.rows) if self._study else 0,
+            "paper_confirmation_study_error": self._study.error if self._study else None,
+            "paper_confirmation_resolution_error": self._study.resolution_error if self._study else None,
             "paper_race_log_recorded": (
                 self._race_log.recorded if self._race_log is not None else 0
             ),

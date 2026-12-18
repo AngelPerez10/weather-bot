@@ -1,145 +1,210 @@
-"""Race log: how much was still for sale when a report decided a bin.
-
-The reference wallet's 248 November round trips (0 losses) all share one shape:
-a METAR shows the day's extreme already past a bin, so that bin's "No" is
-decided, and it buys whatever is still offered below ~0.97 and sells at 0.99
-seconds later. Whether that edge exists FOR US depends only on what the book
-looks like the instant our first copy of the deciding report arrives.
-
-``RaceLog.observe`` is called after every weather ingest. For each market of a
-station whose outcome just became decided by the station's own extreme, it
-writes one JSON line with the winning token's book at that instant: best bid,
-best ask, and the shares/dollars offered at or below 0.97 and 0.985. Nothing
-here trades; it only measures (2026-11-24, user's "point 1").
-"""
+"""Direct quotes when the first contractual observation crosses a temperature boundary."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable
+from collections import Counter, deque
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from weather_trader.domain.models import Observation
 from weather_trader.market_data.order_book import LocalOrderBook
 from weather_trader.signals.temperature_market import (
+    QuestionTemperatureRange,
     yes_is_monotonically_certain,
     yes_is_monotonically_impossible,
 )
 
 _PRICE_LEVELS = (Decimal("0.97"), Decimal("0.985"))
-# A report this old when first seen is a restart backfill, not a race.
 _MAX_REPORT_AGE_SECONDS = 900
+type Side = Literal["No", "Yes"]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RaceMarket:
     market_id: str
     question: str
     station_id: str
-    represented: Any
+    represented: QuestionTemperatureRange
     yes_token_id: str
     no_token_id: str
     routine_metar_only: bool
 
 
+@dataclass(frozen=True, slots=True)
+class Crossing:
+    market: RaceMarket
+    side: Side
+    observed_at: datetime
+    received_at: datetime
+    sampled_at: datetime
+    source: str
+    provider_received_at: datetime | None = None
+
+    @property
+    def token(self) -> str:
+        return self.market.no_token_id if self.side == "No" else self.market.yes_token_id
+
+
 class RaceLog:
     def __init__(
-        self, path: Path, *, correction_buffer: Decimal, max_book_age_seconds: float = 4
+        self, path: Path, *, correction_buffer: Decimal, max_book_age_seconds: float = 4,
+        started_at: datetime | None = None, defer_writes: bool = False,
     ) -> None:
         self.path = path
         self._buffer = correction_buffer
         self._max_book_age_seconds = max_book_age_seconds
+        self._started_at = started_at
+        self._defer_writes = defer_writes
+        self._outbox: deque[str] = deque()
         self._seen: set[tuple[str, str]] = set()
+        self._preliminary: set[tuple[str, str]] = set()
+        self._historical: set[str] = set()
         self._pending: dict[str, tuple[datetime, dict[str, object]]] = {}
+        self.recent: deque[dict[str, object]] = deque(maxlen=50)
+        self.reasons: Counter[str] = Counter()
         self.recorded = 0
         self.with_fresh_book = 0
         self.delayed_books = 0
         self.with_ask_at_097 = 0
+        self.historical = 0
+        self.write_error: str | None = None
+
+    def retain_markets(self, active: set[str]) -> None:
+        self._historical.intersection_update(active)
+        self._seen = {key for key in self._seen if key[0] in active}
+        self._preliminary = {key for key in self._preliminary if key[0] in active}
+
+    def _side(self, market: RaceMarket, maximum: Decimal, minimum: Decimal) -> Side | None:
+        if yes_is_monotonically_impossible(
+            market.represented, observed_maximum_celsius=maximum,
+            observed_minimum_celsius=minimum, correction_buffer=self._buffer,
+        ):
+            return "No"
+        if yes_is_monotonically_certain(
+            market.represented, observed_maximum_celsius=maximum,
+            observed_minimum_celsius=minimum, correction_buffer=self._buffer,
+        ):
+            return "Yes"
+        return None
+
+    def first_crossing(
+        self, market: RaceMarket, rows: Sequence[Observation],
+        arrivals: set[datetime], now: datetime,
+    ) -> Crossing | None:
+        """Rows are contractual, local-day filtered and oldest observation first.
+
+        A monotonic boundary is crossed by one row. A newer row on the same
+        side is not a new opportunity, even after a restart or late listing.
+        """
+        mid = market.market_id
+        if mid in self._historical or (mid, "No") in self._seen or (mid, "Yes") in self._seen:
+            return None
+        for report in rows:
+            if report.station_id.upper() != market.station_id.upper():
+                continue
+            value = report.temperature_celsius
+            side = self._side(market, value, value)
+            if side is None:
+                continue
+            observed = report.observed_at
+            received = report.source_first_received_at or report.received_at
+            if observed > now or received > now:
+                continue
+            if (observed not in arrivals or (now - observed).total_seconds() > _MAX_REPORT_AGE_SECONDS
+                    or (self._started_at is not None and
+                        (observed < self._started_at or received < self._started_at))):
+                self._historical.add(mid)
+                self.historical += 1
+                return None
+            return Crossing(
+                market, side, observed, received, now, report.source, report.provider_received_at
+            )
+        return None
 
     def observe(
-        self,
-        now: datetime,
-        markets: Iterable[RaceMarket],
+        self, now: datetime, markets: Iterable[RaceMarket],
         extrema_for: Callable[[RaceMarket], Any],
         contract_extrema_for: Callable[[RaceMarket], Any],
         book_for: Callable[[str], LocalOrderBook | None],
     ) -> int:
-        lines: list[str] = []
+        """Replay legacy aggregate samples. A preliminary never consumes a confirmation."""
+        recorded = 0
         for market in markets:
             extrema = extrema_for(market)
-            if extrema is None:
+            if extrema is None or not extrema.latest_observed_at:
                 continue
-            impossible = yes_is_monotonically_impossible(
-                market.represented,
-                observed_maximum_celsius=extrema.maximum_celsius,
-                observed_minimum_celsius=extrema.minimum_celsius,
-                correction_buffer=self._buffer,
-            )
-            certain = yes_is_monotonically_certain(
-                market.represented,
-                observed_maximum_celsius=extrema.maximum_celsius,
-                observed_minimum_celsius=extrema.minimum_celsius,
-                correction_buffer=self._buffer,
-            )
-            if not (impossible or certain):
+            side = self._side(market, extrema.maximum_celsius, extrema.minimum_celsius)
+            if side is None:
                 continue
-            side = "No" if impossible else "Yes"
-            key = (market.market_id, side)
-            if key in self._seen:
-                continue
-            self._seen.add(key)
-            observed_at = extrema.latest_observed_at
-            age = (now - observed_at).total_seconds() if observed_at else None
-            if age is None or not 0 <= age <= _MAX_REPORT_AGE_SECONDS:
-                continue  # decided long before we could have raced it
             contract = contract_extrema_for(market)
-            contract_decided = bool(
-                contract is not None
-                and (
-                    yes_is_monotonically_impossible(
-                        market.represented,
-                        observed_maximum_celsius=contract.maximum_celsius,
-                        observed_minimum_celsius=contract.minimum_celsius,
-                        correction_buffer=self._buffer,
-                    )
-                    if impossible
-                    else yes_is_monotonically_certain(
-                        market.represented,
-                        observed_maximum_celsius=contract.maximum_celsius,
-                        observed_minimum_celsius=contract.minimum_celsius,
-                        correction_buffer=self._buffer,
-                    )
-                )
+            confirmed = contract is not None and self._side(
+                market, contract.maximum_celsius, contract.minimum_celsius
+            ) == side
+            row = contract if confirmed else extrema
+            cross = Crossing(
+                market, side, row.latest_observed_at, getattr(row, "latest_received_at", now),
+                now, row.latest_source,
             )
-            token = market.no_token_id if impossible else market.yes_token_id
-            book = book_for(token)
-            row: dict[str, object] = {
-                "at": now.isoformat(),
-                "sample": "report",
-                "market_id": market.market_id,
-                "question": market.question,
-                "station_id": market.station_id,
-                "side": side,
-                "observed_at": observed_at.isoformat() if observed_at else None,
-                "seen_after_observation_s": round(age, 1),
-                "source": extrema.latest_source,
-                "routine_metar_only": market.routine_metar_only,
-                "contract_decided": contract_decided,
-            }
-            quote = self._quote(book, now)
-            if quote["book_status"] == "fresh":
-                self.with_fresh_book += 1
-                if book is not None and any(price <= _PRICE_LEVELS[0] for price in book.asks):
-                    self.with_ask_at_097 += 1
+            recorded += int(self.record(cross, book_for(cross.token), confirmed=confirmed))
+        return recorded
+
+    def record(
+        self, cross: Crossing, book: LocalOrderBook | None, *, confirmed: bool = True
+    ) -> bool:
+        market, now = cross.market, cross.sampled_at
+        key = (market.market_id, cross.side)
+        if key in self._seen or (not confirmed and key in self._preliminary):
+            return False
+        age = (now - cross.observed_at).total_seconds()
+        if not 0 <= age <= _MAX_REPORT_AGE_SECONDS or cross.received_at > now:
+            return False
+        if book is not None and book.token_id != cross.token:
+            book = None
+        quote = self._quote(book, now)
+        row: dict[str, object] = {
+            "version": 2, "at": now.isoformat(), "sample": "report",
+            "market_id": market.market_id, "question": market.question,
+            "station_id": market.station_id, "side": cross.side,
+            "observed_at": cross.observed_at.isoformat(),
+            "provider_received_at": (
+                cross.provider_received_at.isoformat() if cross.provider_received_at else None
+            ),
+            "received_at": cross.received_at.isoformat(),
+            "seen_after_observation_s": round(age, 3),
+            "capture_delay_ms": round((now - cross.received_at).total_seconds() * 1000, 2),
+            "source": cross.source, "routine_metar_only": market.routine_metar_only,
+            "contract_decided": confirmed,
+        }
+        reason = str(quote["book_status"])
+        if reason == "fresh" and book is not None:
+            ask = book.best_ask
+            if ask is None:
+                reason = "no_ask"
+            elif ask > _PRICE_LEVELS[1]:
+                reason = "ask_above_0985"
+            elif book.ask_depth_at_or_below(_PRICE_LEVELS[1]) < book.min_order_size:
+                reason = "below_lot"
             else:
-                self._pending[token] = (now, row)
-            lines.append(json.dumps({**row, **quote}, ensure_ascii=False))
-        self._append(lines)
-        self.recorded += len(lines)
-        return len(lines)
+                reason = "visible_depth"
+        sample = {**row, **quote, "liquidity": reason}
+        self._append([json.dumps(sample, ensure_ascii=False)])
+        (self._seen if confirmed else self._preliminary).add(key)
+        self._pending.pop(cross.token, None)
+        if quote["book_status"] == "fresh" and book is not None:
+            self.with_fresh_book += 1
+            if any(price <= _PRICE_LEVELS[0] for price in book.asks):
+                self.with_ask_at_097 += 1
+        else:
+            self._pending[cross.token] = (now, row)
+        self.recorded += 1
+        self.reasons[reason] += 1
+        self.recent.appendleft(sample)
+        return True
 
     def _quote(self, book: LocalOrderBook | None, now: datetime) -> dict[str, object]:
         quote: dict[str, object] = {
@@ -189,6 +254,31 @@ class RaceLog:
         self.delayed_books += len(lines)
 
     def _append(self, lines: list[str]) -> None:
+        if not lines:
+            return
+        if self._defer_writes:
+            if len(self._outbox) + len(lines) > 8192:
+                self.write_error = "race_log_backlog"
+                raise OSError("Race log writer backlog")
+            self._outbox.extend(lines)
+        else:
+            self._write(lines)
+
+    async def flush(self) -> None:
+        if self._outbox:
+            import asyncio
+
+            lines = list(self._outbox)
+            try:
+                await asyncio.to_thread(self._write, lines)
+            except OSError as exc:
+                self.write_error = type(exc).__name__
+                return
+            for _ in lines:
+                self._outbox.popleft()
+            self.write_error = None
+
+    def _write(self, lines: list[str]) -> None:
         if lines:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as handle:
