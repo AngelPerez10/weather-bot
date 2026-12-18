@@ -1,41 +1,33 @@
 # Weather Trader Dashboard
 
-Panel Vite + React para consultar el servicio `weather-trader` del VPS. Es un
-panel paper/shadow: muestra la banca simulada, órdenes, posiciones y cierres sin
-contener credenciales ni controles de dinero real.
+Panel de simulación en React y Vite para la API local de Weather Bot.
+La pestaña **Análisis** muestra primeras lecturas, tiempos de espera,
+riesgo disponible y resultados por ciudad. La tabla de pérdidas explica
+los motivos registrados por el motor.
 
-## Desarrollo conectado al VPS
+## Inicio local
 
-Terminal 1 — deja abierto el túnel SSH:
-
-```powershell
-$sshKey = "$env:USERPROFILE\.ssh\quantvps_polymarket"
-ssh -i $sshKey -N -L 8080:127.0.0.1:8080 root@85.137.171.163
-```
-
-Terminal 2 — instala y ejecuta el panel:
+Arranca el [backend](../backend/docs/local.md) en el puerto 8080.
+Desde `frontend/`, usa la versión de pnpm que figura en `package.json`.
 
 ```powershell
-cd C:\Users\angee\Documents\GitHub\Weather-bot\frontend
-corepack pnpm install
-corepack pnpm exec vite --host 127.0.0.1
+pnpm install --frozen-lockfile
+pnpm exec vite --host 127.0.0.1
 ```
 
-Abra [http://127.0.0.1:5174](http://127.0.0.1:5174). Vite envía
-`/healthz`, `/v1` y `/metrics` a `http://127.0.0.1:8080`, que corresponde
-al túnel del VPS.
+En Windows también puedes ejecutar `..\backend\scripts\run-panel.ps1`.
+El [panel local](http://127.0.0.1:5174/#section-diagnostics) reenvía
+`/healthz`, `/v1` y `/metrics` a la API de la misma PC.
 
-Para usar otro puerto local para el túnel:
-
-```powershell
-ssh -i $sshKey -N -L 18080:127.0.0.1:8080 root@85.137.171.163
-$env:WEATHER_API_PROXY = "http://127.0.0.1:18080"
-corepack pnpm exec vite --host 127.0.0.1
-```
+Control muestra las pausas de AWC y el tiempo necesario para reintentar.
+Análisis incluye el margen diario, el máximo por compra y los últimos rechazos
+con el mínimo de orden cuando se descartaron por presupuesto. La comparación
+de esperas tiene una cuenta de prueba independiente.
 
 ## Validación
 
 ```powershell
-corepack pnpm typecheck
-corepack pnpm build
+pnpm typecheck
+pnpm test
+pnpm build
 ```

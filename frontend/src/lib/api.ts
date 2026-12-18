@@ -1,3 +1,4 @@
+import type { PaperDiagnostics } from "./diagnostics";
 import type {
   DiscoveredMarket,
   HealthResponse,
@@ -35,7 +36,7 @@ async function request<T>(path: string, signal?: AbortSignal): Promise<T> {
     return response.json() as Promise<T>;
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") {
-      throw new Error("La API no respondió a tiempo. Revisa el túnel SSH.");
+      throw new Error("La API local no respondió a tiempo.");
     }
     throw error;
   } finally {
@@ -64,6 +65,9 @@ export const getShadowProposals = (signal?: AbortSignal) =>
 
 export const getPaperAccount = (signal?: AbortSignal) =>
   request<PaperAccount>("/v1/paper/account", signal);
+
+export const getDiagnostics = (signal?: AbortSignal) =>
+  request<PaperDiagnostics>("/v1/paper/diagnostics", signal);
 
 export const getPaperPositions = (signal?: AbortSignal) =>
   request<PaperPosition[]>("/v1/paper/positions", signal);

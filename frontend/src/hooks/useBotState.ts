@@ -41,6 +41,7 @@ export function useBotState() {
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const refreshInFlight = useRef(false);
   const portfolioRefreshInFlight = useRef(false);
+  const catalogAdditions = useRef(0);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -50,7 +51,7 @@ export function useBotState() {
       setError(
         requestError instanceof Error
           ? requestError.message
-          : "No se puede consultar la API del VPS.",
+          : "No se puede consultar la API local.",
       );
     }
   }, []);
@@ -80,6 +81,7 @@ export function useBotState() {
         }
       }
       setHealth(nextHealth);
+      catalogAdditions.current = nextHealth.discovery.discovery_markets_added_early ?? 0;
       setMarkets(Array.from(mergedMarkets.values()));
       setAccount(nextAccount);
       // The trading engine evaluates "today" in each market's local timezone.
@@ -96,7 +98,7 @@ export function useBotState() {
       setError(
         requestError instanceof Error
           ? requestError.message
-          : "No se puede consultar la API del VPS.",
+          : "No se puede consultar la API local.",
       );
     } finally {
       refreshInFlight.current = false;
@@ -104,6 +106,11 @@ export function useBotState() {
       setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    const additions = health?.discovery.discovery_markets_added_early ?? 0;
+    if (additions > catalogAdditions.current) void refresh();
+  }, [health, refresh]);
 
   const refreshPortfolio = useCallback(async () => {
     if (portfolioRefreshInFlight.current) return;

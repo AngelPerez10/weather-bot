@@ -1,0 +1,102 @@
+.diagnostics {
+  --inset: 22px;
+  font-size: .92rem;
+}
+.diagnostic-measures {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding-block: 20px;
+}
+.diagnostic-measures div {
+  padding-inline: var(--inset);
+  border-inline-start: 1px solid var(--color-rule-soft);
+}
+.diagnostic-measures div:first-child { border: 0; }
+.diagnostic-measures dt, .diagnostic-measures dd:last-child,
+.diagnostic-note, .diagnostic-explainer p, .diagnostics small { color: var(--color-muted); }
+.diagnostic-measures dd:first-of-type {
+  margin: 4px 0;
+  font: 700 clamp(1.25rem, 2vw, 1.65rem)/1.3 var(--font-mono);
+  letter-spacing: -.05em;
+  overflow-wrap: anywhere;
+}
+.diagnostic-measures dd:last-child, .diagnostic-note { font-size: .84rem; }
+.diagnostic-nav {
+  display: flex;
+  gap: clamp(14px, 3vw, 36px);
+  padding-inline: var(--inset);
+  background: var(--color-t0);
+  border-block: 1px solid var(--color-rule-soft);
+}
+.diagnostic-nav button {
+  min-height: 44px;
+  border-block-end: 3px solid transparent;
+  color: var(--color-muted);
+  font-weight: 650;
+  cursor: pointer;
+}
+.diagnostic-nav button[aria-pressed="true"] {
+  border-color: var(--color-win);
+  color: var(--color-t7);
+}
+.diagnostic-nav button:hover { color: var(--color-ink); }
+.diagnostics :focus-visible { outline: 2px solid var(--color-win); outline-offset: -2px; }
+.diagnostic-explainer { padding: 18px var(--inset) 14px; }
+.diagnostic-explainer h3 { font-size: 1.05rem; font-weight: 700; margin-bottom: 3px; }
+.diagnostic-explainer p { max-width: 96ch; }
+.diagnostic-scroll { overflow: auto; max-height: 360px; scrollbar-width: thin; }
+.diagnostics table {
+  text-align: right;
+  width: 100%;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  border-spacing: 0;
+  border-collapse: separate;
+}
+.diagnostics tbody th, .diagnostics td, .diagnostics thead th {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--color-rule-soft);
+}
+.diagnostics th:first-child { padding-left: var(--inset); text-align: left; }
+.diagnostics tr > :last-child { padding-right: var(--inset); }
+.diagnostics thead th {
+  background: var(--color-t1);
+  color: var(--color-muted);
+  font-size: .82rem;
+  font-weight: 600;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.diagnostics tbody th {
+  position: sticky;
+  left: 0;
+  background: var(--color-panel);
+  font-weight: 600;
+}
+.diagnostics thead th:first-child { left: 0; z-index: 3; }
+.diagnostics tbody tr:hover > * { background: var(--color-t0); }
+.diagnostic-note, .diagnostic-warning { padding: 12px var(--inset, 16px); }
+.diagnostic-risk { padding-block: 0 16px; }
+.diagnostic-risk p { max-width: 96ch; }
+.diagnostic-note summary { cursor: pointer; color: var(--color-win); font-weight: 600; }
+.diagnostic-note p { padding-block-start: 6px; }
+.diagnostic-warning { color: var(--color-loss); background: var(--color-rose); }
+.diagnostic-empty {
+  padding: 16px var(--inset);
+  margin: 0 var(--inset) 6px;
+  color: var(--color-t7);
+  background: var(--color-t0);
+  border-left: 3px solid var(--color-t4);
+}
+@media (max-width: 840px) {
+  .diagnostics { --inset: 16px; }
+  .diagnostic-measures { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 0; }
+  .diagnostic-measures div:nth-child(odd) { border: 0; }
+}
+@media (max-width: 540px) {
+  .diagnostic-nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+  .diagnostics th[scope="row"] { max-width: 38vw; overflow-wrap: anywhere; white-space: normal; }
+  .diagnostic-measures dd:first-of-type { font-size: 1.12rem; }
+  .diagnostic-measures dt, .diagnostic-measures dd:last-child { font-size: .81rem; }
+}

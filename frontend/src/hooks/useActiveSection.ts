@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-const SECTION_IDS = ["section-control", "section-markets", "section-history"];
+const SECTION_IDS = ["section-control", "section-markets", "section-diagnostics", "section-history"];
 
 export function useActiveSection() {
   const [activeSection, setActiveSection] = useState("#section-control");

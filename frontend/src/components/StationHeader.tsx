@@ -23,6 +23,7 @@ function formatTimestamp(value: string | null | undefined) {
 const NAV_LINKS = [
   { href: "#section-control", label: "Control" },
   { href: "#section-markets", label: "Mercados" },
+  { href: "#section-diagnostics", label: "Análisis" },
   { href: "#section-history", label: "Historial" },
 ];
 

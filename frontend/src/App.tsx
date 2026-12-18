@@ -1,4 +1,5 @@
 import { ClosedTradesTable } from "@/components/ClosedTradesTable";
+import { AviationWarning, DiagnosticsPanel } from "@/components/DiagnosticsPanel";
 import { PerformanceCalendar } from "@/components/PerformanceCalendar";
 import { PnlChart } from "@/components/PnlChart";
 import { PnlStrip } from "@/components/PnlStrip";
@@ -39,6 +40,10 @@ export default function App() {
       <main className="boleto-shell">
         <div id="section-control" className="boleto-anchor">
           <PnlStrip account={bot.account} positions={bot.positions} health={bot.health} />
+          {!bot.error && <AviationWarning
+            blocked={bot.health?.discovery.paper_awc_blocked_seconds}
+            retry={bot.health?.discovery.paper_awc_retry_seconds}
+          />}
         </div>
 
         {bot.error && (
@@ -71,6 +76,7 @@ export default function App() {
             <PerformanceCalendar history={pnl.daily} />
           </div>
         </div>
+        <DiagnosticsPanel refreshing={bot.refreshing} />
         <div id="section-history" className="boleto-anchor">
           <ClosedTradesTable trades={bot.trades} />
         </div>

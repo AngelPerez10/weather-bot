@@ -6,6 +6,10 @@ export interface DiscoveryHealth {
   last_error: string | null;
   paper_last_cycle_at?: string | null;
   paper_last_error?: string | null;
+  discovery_markets_added_early?: number;
+  paper_awc_blocked_seconds?: number;
+  paper_awc_retry_seconds?: number;
+  paper_awc_http_429_count?: number;
 }
 
 export interface HealthResponse {
@@ -84,6 +88,9 @@ export interface PaperSignal {
   station_id: string;
   allowed: boolean;
   reasons: string[];
+  entry_block?: string | null;
+  entry_budget?: string | number | null;
+  entry_minimum_cost?: string | number | null;
   first_mover_observation: boolean;
   rapid_exit_tier: "not_ready" | "bootstrap" | "confirmed" | "first_mover";
 }
