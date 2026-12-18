@@ -81,37 +81,45 @@ class GammaClient:
             base_url=base_url, timeout=timeout_seconds, transport=transport
         )
 
+    async def _page(
+        self, limit: int, **options: str
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        params: dict[str, str | int] = {
+            "active": "true",
+            "closed": "false",
+            "limit": limit,
+            "tag_slug": self._tag_slug,
+            **options,
+        }
+        response = await self._client.get("/events/keyset", params=params)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+            raise TypeError("Gamma keyset response does not contain an events list")
+        items = payload["events"]
+        if not all(isinstance(item, dict) for item in items):
+            raise TypeError("Gamma keyset response contains a non-object event")
+        cursor = payload.get("next_cursor")
+        return items, cursor if isinstance(cursor, str) and cursor else None
+
+    async def recent_events(self, limit: int) -> list[dict[str, Any]]:
+        """One bounded, newest-first page. Never use it to remove a market."""
+        items, _ = await self._page(limit, order="id", ascending="false")
+        return items
+
     async def iter_active_events(
         self, page_size: int = 500
     ) -> AsyncIterator[dict[str, Any]]:
         cursor: str | None = None
         seen_cursors: set[str] = set()
         while True:
-            params: dict[str, str | int] = {
-                "active": "true",
-                "closed": "false",
-                "limit": page_size,
-                "tag_slug": self._tag_slug,
-            }
-            if cursor is not None:
-                params["after_cursor"] = cursor
-            response = await self._client.get(
-                "/events/keyset",
-                params=params,
-            )
-            response.raise_for_status()
-            payload: dict[str, Any] = response.json()
-            items = payload.get("events")
-            if not isinstance(items, list):
-                raise TypeError("Gamma keyset response does not contain an events list")
+            options = {"after_cursor": cursor} if cursor is not None else {}
+            items, next_cursor = await self._page(page_size, **options)
             if not items:
                 return
             for item in items:
-                if not isinstance(item, dict):
-                    raise TypeError("Gamma keyset response contains a non-object event")
                 yield item
-            next_cursor = payload.get("next_cursor")
-            if not isinstance(next_cursor, str) or not next_cursor:
+            if not next_cursor:
                 return
             if next_cursor in seen_cursors:
                 raise ValueError("Gamma keyset pagination repeated a cursor")

@@ -66,10 +66,10 @@ class HkoObservationProvider:
             await self._client.aclose()
 
     async def latest_observations(self, now: datetime | None = None) -> list[Observation]:
-        received_at = now or datetime.now(UTC)
         current, extremes = await self._fetch_rows(self._CURRENT), await self._fetch_rows(
             self._EXTREMES
         )
+        received_at = now or datetime.now(UTC)
         return self.build_observations(
             current,
             extremes,

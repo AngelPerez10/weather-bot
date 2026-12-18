@@ -6,7 +6,6 @@ import httpx
 from weather_trader.config import Settings
 from weather_trader.weather import TgftpObservationProvider
 
-
 BODY = (
     "2026/08/28 15:30\n"
     "RCSS 281530Z 11004KT 9999 FEW020 SCT200 28/25 Q1002 RMK A2959 T02830251\n"

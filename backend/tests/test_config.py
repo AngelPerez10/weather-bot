@@ -28,9 +28,9 @@ def test_paper_cycle_and_weather_tolerance_match_operational_feeds() -> None:
     assert settings.paper_reference_entry_floor == Decimal("0.001")
     assert settings.paper_ensemble_entry_floor == Decimal("0.001")
     assert settings.paper_monotonic_entry_floor == Decimal("0.001")
-    assert settings.paper_max_city_notional == Decimal("45")
+    assert settings.paper_max_city_notional == Decimal(45)
     assert settings.paper_max_open_markets == 0
-    assert settings.paper_deploy_limit == Decimal("150")
+    assert settings.paper_deploy_limit == Decimal(150)
     assert settings.paper_reserve == 0
     assert settings.paper_shadow_live_enabled is True
     assert settings.paper_market_stream_max_tokens == 400

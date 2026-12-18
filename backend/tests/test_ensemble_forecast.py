@@ -317,7 +317,7 @@ def test_batch_keeps_today_and_tomorrow_for_the_same_station() -> None:
         return [{"hourly": hourly} for _ in params["latitude"].split(",")]
 
     provider._request_payload = fake_payload  # type: ignore[method-assign]
-    station = StationMetadata(station_id="LTBA", name="x", latitude=Decimal("41"), longitude=Decimal("28"))
+    station = StationMetadata(station_id="LTBA", name="x", latitude=Decimal(41), longitude=Decimal(28))
     now = datetime(2026, 8, 8, 7, 20, tzinfo=UTC)
     requests = [
         EnsembleForecastRequest(station=station, timezone="Europe/Istanbul", target_date=date(2026, 8, 8), now=now,

@@ -2,8 +2,9 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
+import pytest
 
-from weather_trader.weather import SynopticObservationProvider
+from weather_trader.weather import SynopticObservationProvider, WeatherProviderError
 
 
 async def test_synoptic_exchanges_key_for_token_and_parses_batched_stations() -> None:
@@ -115,9 +116,5 @@ async def test_synoptic_omits_stations_the_free_tier_does_not_cover() -> None:
         transport=httpx.MockTransport(handler), base_url="https://test"
     ) as client:
         provider = SynopticObservationProvider("secret-key", client=client)
-        try:
+        with pytest.raises(WeatherProviderError):
             await provider.latest_observations_for_stations(["RCSS"])
-        except Exception as error:
-            assert type(error).__name__ == "WeatherProviderError"
-        else:
-            raise AssertionError("expected a WeatherProviderError for zero coverage")

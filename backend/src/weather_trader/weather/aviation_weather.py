@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -9,14 +9,37 @@ from typing import Any
 import httpx
 
 from weather_trader.domain.models import Observation, StationMetadata
+from weather_trader.weather.aviation_quota import AviationQuota, retry_after_seconds
 
 
 class WeatherProviderError(RuntimeError):
     """Raised when an official provider cannot provide an auditable observation."""
 
 
+class AviationRateLimited(WeatherProviderError):
+    """No per-station retry or splitting can fix a host-wide limit."""
+
+    def __init__(self, quota: AviationQuota) -> None:
+        self.retry_after_seconds = max(1, quota.weather_retry_seconds)
+        self.reason = "http_429" if quota.blocked_seconds else "request_budget"
+        super().__init__(f"AWC {self.reason}, retry in {self.retry_after_seconds}s")
+
+
 class _MetarResponseAtLimit(WeatherProviderError):
     pass
+
+
+async def _run_batches[T](*batches: Coroutine[Any, Any, T]) -> list[T]:
+    """Do not leave recursive requests running after the first host-wide failure."""
+    tasks = [asyncio.create_task(batch) for batch in batches]
+    try:
+        return list(await asyncio.gather(*tasks))
+    finally:
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 class AviationWeatherProvider:
@@ -40,12 +63,11 @@ class AviationWeatherProvider:
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
         self._client = client or httpx.AsyncClient(
             base_url=self._base_url,
-            headers={
-                "User-Agent": "weather-trader/0.1 contact=operations@example.invalid"
-            },
+            headers={"User-Agent": "weather-trader/0.1"},
             timeout=10,
         )
         self._owns_client = client is None
+        self.quota = AviationQuota()
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -122,7 +144,7 @@ class AviationWeatherProvider:
                 if window_hours < 2:
                     raise
             recent = window_hours // 2
-            halves = await asyncio.gather(
+            halves = await _run_batches(
                 fetch_station_window(station, recent, ending),
                 fetch_station_window(
                     station, window_hours - recent, ending - timedelta(hours=recent)
@@ -144,6 +166,8 @@ class AviationWeatherProvider:
                     if len(chunk) == 1:
                         return await fetch_station_window(chunk[0], hours, window_end)
                     break
+                except AviationRateLimited:
+                    raise
                 except (WeatherProviderError, httpx.RequestError):
                     if attempt + 1 < self._max_chunk_attempts:
                         await asyncio.sleep(0.5 * (2**attempt))
@@ -152,13 +176,13 @@ class AviationWeatherProvider:
             # Isolate a persistently failing station instead of losing every
             # valid observation that happened to share its original request.
             midpoint = len(chunk) // 2
-            recovered = await asyncio.gather(
+            recovered = await _run_batches(
                 fetch_chunk(chunk[:midpoint]),
                 fetch_chunk(chunk[midpoint:]),
             )
             return [observation for result in recovered for observation in result]
 
-        results = await asyncio.gather(*(fetch_chunk(chunk) for chunk in chunks))
+        results = await _run_batches(*(fetch_chunk(chunk) for chunk in chunks))
         return [observation for result in results for observation in result]
 
     async def station_metadata(self, station_id: str) -> StationMetadata:
@@ -201,13 +225,15 @@ class AviationWeatherProvider:
             for attempt in range(self._max_chunk_attempts):
                 try:
                     return await request_chunk(chunk)
+                except AviationRateLimited:
+                    raise
                 except (WeatherProviderError, httpx.RequestError):
                     if attempt + 1 < self._max_chunk_attempts:
                         await asyncio.sleep(0.5 * (2**attempt))
             if len(chunk) == 1:
                 return {}
             midpoint = len(chunk) // 2
-            recovered = await asyncio.gather(
+            recovered = await _run_batches(
                 fetch_chunk(chunk[:midpoint]),
                 fetch_chunk(chunk[midpoint:]),
             )
@@ -217,7 +243,7 @@ class AviationWeatherProvider:
                 for station_id, station in result.items()
             }
 
-        results = await asyncio.gather(*(fetch_chunk(chunk) for chunk in chunks))
+        results = await _run_batches(*(fetch_chunk(chunk) for chunk in chunks))
         return {
             station_id: station
             for result in results
@@ -267,7 +293,13 @@ class AviationWeatherProvider:
         return observations
 
     async def _get_json(self, path: str, params: Mapping[str, str]) -> Any:
+        if not await self.quota.reserve():
+            raise AviationRateLimited(self.quota)
         response = await self._client.get(path, params=params)
+        if response.status_code == 429:
+            delay = retry_after_seconds(response.headers.get("Retry-After"), datetime.now(UTC))
+            self.quota.back_off(delay or 60)
+            raise AviationRateLimited(self.quota)
         if response.status_code == 204:
             return []
         try:

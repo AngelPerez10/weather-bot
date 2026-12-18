@@ -154,6 +154,9 @@ class WeatherGovTimeseriesProvider:
         except ValueError as error:
             self.failure_count += 1
             raise WeatherProviderError(f"{self.name} returned invalid JSON") from error
+        if not isinstance(payload, dict):
+            self.failure_count += 1
+            raise WeatherProviderError(f"{self.name} returned a non-object response")
         return payload
 
     async def daily_extrema(
@@ -168,7 +171,7 @@ class WeatherGovTimeseriesProvider:
         icao = self._icao(station_id)
         try:
             zone = ZoneInfo(timezone)
-        except Exception as error:  # noqa: BLE001 - normalize to the shared error type
+        except Exception as error:
             raise WeatherProviderError(
                 f"{self.name} received an unknown timezone: {timezone!r}"
             ) from error

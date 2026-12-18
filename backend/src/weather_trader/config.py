@@ -157,6 +157,7 @@ class Settings(BaseSettings):
     # URL has been proven reachable. Discovery stays offline, so this health
     # check runs beside it and its verdict is cached for this long.
     resolution_source_verify_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
+    resolution_source_retry_seconds: int = Field(default=60, ge=30, le=1800)
     resolution_source_verify_concurrency: int = Field(default=8, ge=1, le=32)
     open_meteo_ensemble_base_url: str = "https://ensemble-api.open-meteo.com"
     open_meteo_api_key: SecretStr | None = None
@@ -180,6 +181,8 @@ class Settings(BaseSettings):
     )
     redis_url: str = "redis://localhost:6379/0"
     discovery_interval_seconds: int = Field(default=300, ge=60)
+    discovery_recent_interval_seconds: int = Field(default=15, ge=5, le=300)
+    discovery_recent_limit: int = Field(default=24, ge=1, le=100)
     # A refresh that never returns freezes the whole market universe without
     # raising, so the loop cannot rely on the per-request HTTP timeout alone:
     # one stuck await inside the cycle stalls discovery indefinitely and the
@@ -200,8 +203,8 @@ class Settings(BaseSettings):
     live_api_passphrase: SecretStr | None = None
     live_funder_address: str | None = None
     live_signature_type: int = Field(default=2, ge=0, le=3)
-    live_max_total_notional: Decimal = Field(default=Decimal("10"), gt=0)
-    live_max_order_notional: Decimal = Field(default=Decimal("1"), gt=0)
+    live_max_total_notional: Decimal = Field(default=Decimal(10), gt=0)
+    live_max_order_notional: Decimal = Field(default=Decimal(1), gt=0)
     # Telegram is an optional, non-blocking notification sink. Secrets stay in
     # the deployment environment and are never included in logs or API output.
     telegram_enabled: bool = False
@@ -253,6 +256,7 @@ class Settings(BaseSettings):
     # JSONL race log (analysis/race_log.py): book state of each bin's
     # winning token the instant a report first decides it. Off when unset.
     paper_race_log_path: str | None = None
+    paper_confirmation_study_path: str | None = None
     # Rejected hourly samples older than this are pruned from the local audit
     # journal (it grew ~65 MB per running day); authorized samples and closed
     # trades are kept.
@@ -326,7 +330,7 @@ class Settings(BaseSettings):
     # median over the last N complete local days) applied to tomorrow's
     # members before pricing bins. Refreshed daily from the ensemble archive.
     distribution_station_bias_days: int = Field(default=7, ge=0, le=14)
-    distribution_station_bias_max_celsius: Decimal = Field(default=Decimal("3"), ge=0, le=10)
+    distribution_station_bias_max_celsius: Decimal = Field(default=Decimal(3), ge=0, le=10)
     distribution_checkpoint_path: str = "/var/lib/weather-trader/distribution-state.json"
     # Master switch for every legacy entry lane in the paper engine
     # (probabilistic, sealed maker, first mover, anomaly, hold-to-resolution).
@@ -408,7 +412,7 @@ class Settings(BaseSettings):
     paper_primary_source_priority_refresh_seconds: int = Field(default=10, ge=5, le=120)
     paper_primary_source_retry_seconds: int = Field(default=90, ge=10, le=600)
     paper_primary_source_max_fetch_age_seconds: int = Field(default=360, ge=30, le=3600)
-    paper_primary_source_max_disagreement_celsius: Decimal = Field(default=Decimal("0"), ge=0, le=5)
+    paper_primary_source_max_disagreement_celsius: Decimal = Field(default=Decimal(0), ge=0, le=5)
     # ZGSZ demonstrated a contractual-feed mismatch on 2026-08-20. Keep it
     # fail-closed until station-specific calibration explicitly removes it.
     paper_quarantined_station_ids: str = "ZGSZ"
@@ -450,6 +454,10 @@ class Settings(BaseSettings):
     # one-time contribution up to paper_bankroll. Never infer it from P&L.
     paper_bankroll_top_up_from: Decimal | None = Field(default=None, gt=0)
     paper_daily_loss_fraction: Decimal = Field(default=Decimal("0.05"), gt=0, le=1)
+    # In the local profile, include all entry commitments in the daily limit.
+    paper_limit_open_daily_risk: bool = False
+    # Maximum ticket = daily risk / slots. The overall budget is still shared.
+    paper_daily_risk_slots: int = Field(default=1, ge=1, le=1000)
     paper_deploy_limit: Decimal = Field(default=Decimal(150), gt=0)
     paper_reserve: Decimal = Field(default=Decimal(0), ge=0)
     paper_profit_deploy_share: Decimal = Field(default=Decimal("1.00"), ge=0, le=1)
@@ -535,7 +543,7 @@ class Settings(BaseSettings):
     # past the band before "No" counts as monotonically sealed (Seattle
     # 2026-09-02: the five-minute stream hit 69.8F on a 68-69 band while the
     # official hourly report never left 69).
-    paper_bounded_monotonic_buffer: Decimal = Field(default=Decimal("1"), ge=0, le=5)
+    paper_bounded_monotonic_buffer: Decimal = Field(default=Decimal(1), ge=0, le=5)
     # Below this executable price, the side we would buy is telling us the
     # market is ~90%+ sure our seal is wrong. A genuine contractual,
     # hourly-filtered seal may still enter that cheap (we are simply first);
@@ -568,7 +576,7 @@ class Settings(BaseSettings):
     # hourly-settled markets, the contractual source -- the risk is a data
     # error, not a wrong call, so it sizes with the corroborated-seal lanes.
     paper_hold_to_resolution_max_order_notional: Decimal = Field(
-        default=Decimal("45"), gt=0
+        default=Decimal(45), gt=0
     )
     # Safety cap for a sealed position that never found a 99c buyer. A held
     # sealed outcome is a physical fact and normally rides to settlement at
@@ -729,7 +737,7 @@ class Settings(BaseSettings):
     # miss. Yes bets (which need the centre INSIDE the bin) are not judged.
     # Zero disables.
     paper_probabilistic_min_forecast_center_distance_degrees: Decimal = Field(
-        default=Decimal("2"), ge=0, le=10
+        default=Decimal(2), ge=0, le=10
     )
     # Seattle 2026-09-13 10:09 local: the overnight plateau (55F until dawn,
     # 54F after) satisfied the reversal test hours before the afternoon peak
@@ -745,7 +753,7 @@ class Settings(BaseSettings):
         default=5, ge=0, le=23
     )
     paper_probabilistic_extreme_reversal_degrees: Decimal = Field(
-        default=Decimal("1"), ge=0, le=5
+        default=Decimal(1), ge=0, le=5
     )
     paper_probabilistic_extreme_reversal_seconds: int = Field(
         default=1800, ge=0, le=21600
@@ -828,10 +836,10 @@ class Settings(BaseSettings):
         default=Decimal("0.01"), ge=0, le=1
     )
     paper_passive_burst_min_buy_acceleration: Decimal = Field(
-        default=Decimal("5"), ge=0
+        default=Decimal(5), ge=0
     )
     paper_passive_burst_min_queue_reduction: Decimal = Field(
-        default=Decimal("5"), ge=0
+        default=Decimal(5), ge=0
     )
     paper_passive_burst_min_sibling_moves: int = Field(default=1, ge=0, le=100)
     # Start passive trials only after several independent microstructure
@@ -1078,7 +1086,7 @@ class Settings(BaseSettings):
         default=Decimal("0.99"), ge=0, le=1
     )
     paper_probabilistic_high_confidence_multiplier: Decimal = Field(
-        default=Decimal("2"), ge=1, le=10
+        default=Decimal(2), ge=1, le=10
     )
     # Automatic sizing ladder (2026-09-15, user's request): every
     # `step_wins` consecutive winning closes lift the forecast lane's caps
@@ -1151,7 +1159,7 @@ class Settings(BaseSettings):
     # restore the old lottery-ticket behaviour.
     paper_maker_bid_skip_when_behind_best_bid: bool = True
     paper_maker_bid_max_gap_below_best_bid: Decimal = Field(
-        default=Decimal("0"), ge=0, le=1
+        default=Decimal(0), ge=0, le=1
     )
     # 2026-09-10: 25 -> 45 (user's explicit "bet more" call, "moderado" tier).
     # Only ever opens on a monotonic seal, so the same reasoning (and the same
