@@ -433,6 +433,7 @@ class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, Persist
                             stream.books[token_id] = rest_book.clone()
                 self._book_reconciled_at = now
                 reconciled_now = True
+        wanted_tokens = set(token_ids)
         for stream in self._market_streams:
             stream_validation_ms: int | None = None
             if (
@@ -445,7 +446,7 @@ class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, Persist
                 # would have pushed any price mutation over this connection.
                 stream_validation_ms = int(now.timestamp() * 1000)
             for token_id, stream_book in stream.books.items():
-                if token_id not in token_ids or not stream_book.synchronized:
+                if token_id not in wanted_tokens or not stream_book.synchronized:
                     continue
                 cached_book = self._book_cache.get(token_id)
                 live_book = stream_book.clone()
@@ -468,7 +469,7 @@ class PaperLoopLayer(TelegramLayer, WeatherSourcesLayer, DiscoveryLayer, Persist
                 self._book_cache[token_id] = live_book
         books = {
             token_id: self._book_cache[token_id].clone()
-            for token_id in set(token_ids)
+            for token_id in wanted_tokens
             if token_id in self._book_cache
         }
         if self._race_log is not None:

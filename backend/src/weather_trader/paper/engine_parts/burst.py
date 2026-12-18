@@ -114,25 +114,26 @@ class BurstLayer(ForecastGatesLayer):
         flow_seconds = self._settings.paper_passive_burst_flow_seconds
         cutoff = now - timedelta(seconds=history_seconds)
         recent_start = now - timedelta(seconds=flow_seconds)
-        # This runs on every book update and walks every tracked token, so a
-        # linear rescan here cost more than the rest of the reactor combined.
-        # The history is appended in time order, which makes expiry a prefix
-        # drop: locate the boundary and reslice only when something actually
-        # falls out. The retained items are identical either way.
+        # This runs on every book update over every tracked token (~2,600), so
+        # the common path must stay O(1) per token: search for the expiry
+        # boundary only when the oldest entry really expired, and compare
+        # movements only for siblings (same event) of the updated tokens, the
+        # only ones the features below can see. Doing both for every token was
+        # 38% of the process's CPU (2026-12-18). Histories are appended in
+        # time order, so expiry is a prefix drop.
+        events = {candidate.market.event_id for candidate in candidates}
+        moving_tokens_by_event: dict[str, set[str]] = {}
         for token_id, history in list(self._burst_book_history.items()):
-            expired = bisect_left(history, cutoff, key=lambda item: item.observed_at)
-            if expired >= len(history):
+            if not history or history[-1].observed_at < cutoff:
                 self._burst_book_history.pop(token_id, None)
                 continue
-            start = max(expired, len(history) - 200)
-            if start:
-                self._burst_book_history[token_id] = history[start:]
-
-        moving_tokens_by_event: dict[str, set[str]] = {}
-        for token_id, history in self._burst_book_history.items():
-            if not history:
-                continue
+            if history[0].observed_at < cutoff or len(history) > 200:
+                expired = bisect_left(history, cutoff, key=lambda item: item.observed_at)
+                history = history[max(expired, len(history) - 200) :]
+                self._burst_book_history[token_id] = history
             latest = history[-1]
+            if latest.event_id not in events:
+                continue
             earlier = self._observation_at_or_before(history, recent_start)
             if earlier is None:
                 continue
@@ -203,14 +204,7 @@ class BurstLayer(ForecastGatesLayer):
             buy_acceleration = max(Decimal(0), recent_flow - previous_flow)
 
             current_queue = book.ask_depth_at_price(self._settings.paper_exit_final)
-            queue_reference = next(
-                (
-                    item
-                    for item in reversed(history)
-                    if item.observed_at <= recent_start
-                ),
-                None,
-            )
+            queue_reference = self._observation_at_or_before(history, recent_start)
             queue_reduction = max(
                 Decimal(0),
                 (
