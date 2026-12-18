@@ -35,6 +35,7 @@ from weather_trader.weather.metar_settlement import (
     to_market_value,
 )
 
+
 @dataclass(frozen=True)
 class MarketBin:
     lower: int | None

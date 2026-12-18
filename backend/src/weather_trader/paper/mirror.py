@@ -19,7 +19,6 @@ the go/no-go for real money is measured, not argued.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
@@ -219,7 +218,7 @@ class MirrorLane:
                 try:
                     if await self._mirror(wallet, row, now, lag=age):
                         mirrored += 1
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     self.last_error = type(exc).__name__
                     logger.exception("Mirror lane: failed to mirror a fill")
         self.last_poll_at = now
@@ -248,7 +247,11 @@ class MirrorLane:
             return self._mirror_buy(wallet, row, key, asset, leader_price, leader_size, leader_usd, book, now, lag)
         return self._mirror_sell(key, asset, leader_price, leader_size, before, book, now, lag, row)
 
-    def _mirror_buy(self, wallet, row, key, asset, leader_price, leader_size, leader_usd, book, now, lag) -> bool:
+    def _mirror_buy(
+        self, wallet: str, row: dict[str, Any], key: str, asset: str, leader_price: Decimal,
+        leader_size: Decimal, leader_usd: Decimal, book: LocalOrderBook | None, now: datetime,
+        lag: float,
+    ) -> bool:
         target_usd = min(self.max_notional, max(self.min_notional, leader_usd * self.scale))
         if book is None or book.best_ask is None:
             self.ledger.skipped_depth += 1
@@ -295,7 +298,11 @@ class MirrorLane:
         )
         return True
 
-    def _mirror_sell(self, key, asset, leader_price, leader_size, leader_before, book, now, lag, row) -> bool:
+    def _mirror_sell(
+        self, key: str, asset: str, leader_price: Decimal, leader_size: Decimal,
+        leader_before: Decimal, book: LocalOrderBook | None, now: datetime, lag: float,
+        row: dict[str, Any],
+    ) -> bool:
         pos = self.ledger.positions.get(key)
         if pos is None or pos.shares <= 0:
             return False
@@ -356,7 +363,8 @@ class MirrorLane:
                 tokens = json.loads(market["clobTokenIds"])
                 idx = tokens.index(pos.asset)
                 px = prices[idx]
-            except Exception:  # noqa: BLE001
+            except (httpx.HTTPError, ArithmeticError, IndexError, KeyError, TypeError, ValueError) as exc:
+                logger.debug("Unusable resolution data: %s", type(exc).__name__)
                 continue
             if px >= Decimal("0.99") or px <= Decimal("0.01"):
                 value = pos.shares * (Decimal(1) if px >= Decimal("0.99") else Decimal(0))

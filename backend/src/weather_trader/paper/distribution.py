@@ -34,10 +34,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from html import escape
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -329,7 +330,9 @@ class DistributionLane:
                 per_event.setdefault(market.event_key, []).append((market, p))
             # Best-priced events first (highest expected return on the top bin),
             # a few per cycle, and only while open cost stays under the cap.
-            def _score(item):
+            def _score(
+                item: tuple[tuple[str, date, str], list[tuple[BinMarket, Decimal]]],
+            ) -> Decimal:
                 bins = item[1]
                 best = Decimal(0)
                 for market, p in bins:
@@ -353,7 +356,10 @@ class DistributionLane:
         self.last_cycle_at = now
         return stats
 
-    def _enter_event(self, now, key, bins, books) -> int:
+    def _enter_event(
+        self, now: datetime, key: tuple[str, date, str], bins: list[tuple[BinMarket, Decimal]],
+        books: dict[str, LocalOrderBook],
+    ) -> int:
         total_p = sum(p for _, p in bins)
         entered = 0
         for market, p in bins:
@@ -416,8 +422,7 @@ class DistributionLane:
             p = probabilities.get(token_id, pos.last_probability)
             pos.last_probability = p
             book = books.get(token_id)
-            bid = book.best_bid if book is not None else None
-            if bid is None:
+            if book is None or (bid := book.best_bid) is None:
                 continue
             reason = None
             if bid >= self.take_profit_bid:
@@ -490,8 +495,8 @@ class DistributionLane:
     # -------------------------------------------------------------- reporting
     def metrics(self) -> dict[str, Any]:
         closed = [t for t in self.ledger.trades if t.pnl is not None]
-        wins = [t for t in closed if t.pnl and t.pnl > 0]
-        losses = [t for t in closed if t.pnl and t.pnl < 0]
+        wins = [t.pnl for t in closed if t.pnl is not None and t.pnl > 0]
+        losses = [t.pnl for t in closed if t.pnl is not None and t.pnl < 0]
         return {
             "dist_cash": float(self.ledger.cash),
             "dist_budget": float(self.ledger.budget),
@@ -501,8 +506,8 @@ class DistributionLane:
             "dist_closed": len(closed),
             "dist_wins": len(wins),
             "dist_losses": len(losses),
-            "dist_avg_win": float(sum(t.pnl for t in wins) / len(wins)) if wins else None,  # type: ignore[arg-type]
-            "dist_avg_loss": float(sum(t.pnl for t in losses) / len(losses)) if losses else None,  # type: ignore[arg-type]
+            "dist_avg_win": float(sum(wins, Decimal(0)) / len(wins)) if wins else None,
+            "dist_avg_loss": float(sum(losses, Decimal(0)) / len(losses)) if losses else None,
             "dist_events_entered": len(self.ledger.entered_events),
             "dist_last_events": self.last_events,
             "dist_last_candidates": self.last_candidates,
@@ -528,21 +533,14 @@ def _reason_label(reason: str) -> str:
     }.get(reason, reason)
 
 
-_ZONES: dict[str, Any] = {}
-
-
-def _zone(name: str):
-    from zoneinfo import ZoneInfo
-
-    if name not in _ZONES:
-        _ZONES[name] = ZoneInfo(name or "UTC")
-    return _ZONES[name]
+def _zone(name: str) -> ZoneInfo:
+    return ZoneInfo(name or "UTC")
 
 
 _POS_ZONES: dict[str, str] = {}
 
 
-def _zone_for(pos: DistPosition):
+def _zone_for(pos: DistPosition) -> ZoneInfo:
     return _zone(_POS_ZONES.get(pos.station_id, "UTC"))
 
 

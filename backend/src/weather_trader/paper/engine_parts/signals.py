@@ -31,6 +31,8 @@ class SignalsLayer(OrdersLayer, BurstLayer):
         candidate: PaperCandidate,
         now: datetime,
         forced_reasons: tuple[str, ...] = (),
+        *,
+        preview_entry: bool = True,
     ) -> PaperSignal:
         fee_rate = candidate.market.taker_fee_rate
         if fee_rate is None:
@@ -328,13 +330,13 @@ class SignalsLayer(OrdersLayer, BurstLayer):
         ) = self.analytics.passive_exit_estimate(
             city=candidate.spec.city or "Unknown",
             station_id=station_id,
-            entry_price=(candidate.book.best_ask or Decimal("1")),
+            entry_price=(candidate.book.best_ask or Decimal(1)),
             context_key=burst_features.context_key,
         )
         quick_exit_horizons = self.analytics.passive_exit_horizon_estimates(
             city=candidate.spec.city or "Unknown",
             station_id=station_id,
-            entry_price=(candidate.book.best_ask or Decimal("1")),
+            entry_price=(candidate.book.best_ask or Decimal(1)),
             context_key=burst_features.context_key,
         )
         bid = candidate.book.best_bid
@@ -348,10 +350,14 @@ class SignalsLayer(OrdersLayer, BurstLayer):
             self._settings.paper_exit_final,
             now,
         )
+        risk = self.risk_snapshot(now) if self._settings.paper_limit_open_daily_risk else None
+        ticket = self._max_order_notional()
+        if risk is not None:
+            ticket = min(ticket, risk.remaining, risk.per_order_limit or risk.daily_limit)
         estimated_entry_shares = max(
             candidate.min_order_size,
             (
-                self._max_order_notional() / ask
+                ticket / ask
                 if ask is not None and ask > 0
                 else candidate.min_order_size
             ),
@@ -595,6 +601,7 @@ class SignalsLayer(OrdersLayer, BurstLayer):
             if probabilistic_spread_candidate
             else self._settings.paper_max_entry_spread
         )
+        realized_today = risk.realized_today if risk is not None else self._daily_realized_pnl(now)
         signal_input = SignalInput(
             model_probability=probability,
             # Entry selection is evaluated at executable liquidity.
@@ -622,7 +629,7 @@ class SignalsLayer(OrdersLayer, BurstLayer):
             or anomaly_maker_quote
             or sealed_maker_quote
             or (ask is None and bid is not None),
-            daily_loss_limit_reached=self._daily_realized_pnl(now)
+            daily_loss_limit_reached=realized_today
             <= -(self._settings.paper_bankroll * self._settings.paper_daily_loss_fraction),
             market_loss_limit_reached=False,
             station_disagreement=source_disagreement and not secondary_first_mover,
@@ -636,6 +643,10 @@ class SignalsLayer(OrdersLayer, BurstLayer):
         # `signal_input`) avoids duplicating the net-edge/expected-value math.
         probabilistic_decision = self._probabilistic_gate.evaluate(signal_input)
         forced_reasons = (*forced_reasons, *source_reasons)
+        if candidate.source_unverified(now):
+            forced_reasons = (*forced_reasons, "primary_source_unverified")
+        if risk is not None and risk.remaining <= 0:
+            forced_reasons = (*forced_reasons, "daily_risk_committed")
         reasons = [*forced_reasons, *decision.reasons]
         if not station_matches:
             reasons.append("market_station_mismatch")
@@ -1279,7 +1290,7 @@ class SignalsLayer(OrdersLayer, BurstLayer):
                 probability,
                 self.model_version if monotonic_confirmation else self._intraday_model.version,
             )
-        return PaperSignal(
+        signal = PaperSignal(
             signal_id=signal_id,
             market_id=candidate.market.market_id,
             token_id=candidate.token_id,
@@ -1355,3 +1366,11 @@ class SignalsLayer(OrdersLayer, BurstLayer):
             hold_to_resolution_entry=hold_to_resolution_entry,
             sealed_maker_entry=sealed_maker_quote,
         )
+        # A direct preview must respect the same lot, price, fee and risk
+        # constraints as execution. Batches plan once, in score order, after
+        # reserving capital for higher-ranked candidates.
+        if preview_entry and signal.allowed and risk is not None:
+            plan = self._entry_plan(candidate, signal, now)
+            if isinstance(plan, PaperSignal):
+                return plan
+        return signal

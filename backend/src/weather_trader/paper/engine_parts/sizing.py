@@ -13,7 +13,13 @@ from weather_trader.market_data.fees import (
     weather_taker_rate_at,
 )
 from weather_trader.paper.engine_parts.state import EngineState
-from weather_trader.paper.models import PaperAccount, PaperOrder, PaperPosition, PaperSignal
+from weather_trader.paper.models import (
+    PaperAccount,
+    PaperOrder,
+    PaperPosition,
+    PaperRiskSnapshot,
+    PaperSignal,
+)
 from weather_trader.risk.temperature_exposure import TemperatureExposure, worst_temperature_loss
 from weather_trader.signals.temperature_market import TemperatureQuestionParser
 
@@ -62,6 +68,30 @@ class SizingLayer(EngineState):
             last_weather_at=self.last_weather_at,
             last_error=self.last_error,
         )
+
+    def risk_snapshot(self, now: datetime) -> PaperRiskSnapshot:
+        """Charge remaining cost and fee-inclusive buys even across local midnight."""
+        pnl = self._daily_realized_pnl(now)
+        limit = self._settings.paper_bankroll * self._settings.paper_daily_loss_fraction
+        opened = sum((p.cost_basis for p in self.positions.values()), Decimal(0))
+        pending = self._reserved_for_orders()
+        return PaperRiskSnapshot(
+            enabled=self._settings.paper_limit_open_daily_risk, daily_limit=limit,
+            per_order_limit=(
+                limit / self._settings.paper_daily_risk_slots
+                if self._settings.paper_limit_open_daily_risk else None
+            ),
+            minimum_notional=self._settings.paper_min_order_notional,
+            realized_today=pnl, open_cost=opened, reserved_buys=pending,
+            remaining=max(Decimal(0), limit + min(pnl, Decimal(0)) - opened - pending),
+        )
+
+    def _entry_headroom(self, now: datetime) -> Decimal:
+        available = self._available_to_deploy()
+        if self._settings.paper_limit_open_daily_risk:
+            risk = self.risk_snapshot(now)
+            return min(available, risk.remaining, risk.per_order_limit or risk.daily_limit)
+        return available
 
     def _available_to_deploy(self) -> Decimal:
         deployed = sum((position.cost_basis for position in self.positions.values()), Decimal(0))
@@ -160,7 +190,13 @@ class SizingLayer(EngineState):
     def _daily_realized_pnl(self, now: datetime) -> Decimal:
         timezone = ZoneInfo(self._settings.paper_trading_timezone)
         target_date = now.astimezone(timezone).date()
-        return sum(
+        # Trades are frozen. Comparing references in a tuple avoids converting
+        # the entire history to local time for each side of each market. A
+        # replacement or a same-length history restoration also busts the cache.
+        key = (target_date, self._settings.paper_trading_timezone, tuple(self.closed_trades))
+        if self._daily_pnl_cache is not None and self._daily_pnl_cache[0] == key:
+            return self._daily_pnl_cache[1]
+        total = sum(
             (
                 trade.pnl
                 for trade in self.closed_trades
@@ -168,6 +204,8 @@ class SizingLayer(EngineState):
             ),
             Decimal(0),
         )
+        self._daily_pnl_cache = key, total
+        return total
 
     def _entered_markets_today(self, now: datetime) -> set[str]:
         # One `astimezone()` per order over the whole book: the profiler put
@@ -436,9 +474,9 @@ class SizingLayer(EngineState):
         b = 1 + fee_rate
         discriminant = b * b - 4 * a * target
         if discriminant <= 0:
-            return Decimal("0")
+            return Decimal(0)
         price = (b - discriminant.sqrt()) / (2 * a)
-        return min(max(price, Decimal("0")), Decimal("0.999"))
+        return min(max(price, Decimal(0)), Decimal("0.999"))
 
     def _sealed_maker_ceiling(
         self, probability: Decimal, min_edge: Decimal, fee_rate: Decimal = LEGACY_WEATHER_TAKER_RATE

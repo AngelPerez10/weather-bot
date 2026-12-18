@@ -7,12 +7,15 @@ from zoneinfo import ZoneInfo
 from weather_trader.market_data import LocalOrderBook, MarketTrade
 from weather_trader.paper.engine_parts.exits import ExitsLayer
 from weather_trader.paper.engine_parts.signals import SignalsLayer
-from weather_trader.paper.engine_parts.types import PaperCandidate, _VersionedOrders
-
-# Kept importable from here for callers and tests.
-from weather_trader.paper.engine_parts.types import StationExtrema as StationExtrema
-from weather_trader.paper.engine_parts.types import _BurstBookObservation as _BurstBookObservation
+from weather_trader.paper.engine_parts.types import (
+    PaperCandidate,
+    StationExtrema,
+    _BurstBookObservation,
+    _VersionedOrders,
+)
 from weather_trader.paper.models import PaperClosedTrade, PaperOrder, PaperPosition, PaperSignal
+
+__all__ = ["PaperCandidate", "PaperTradingEngine", "StationExtrema", "_BurstBookObservation"]
 
 
 class PaperTradingEngine(SignalsLayer, ExitsLayer):
@@ -59,6 +62,7 @@ class PaperTradingEngine(SignalsLayer, ExitsLayer):
         # close normally after a service restart.
         self.positions = {item.market_id: item for item in positions}
         self.closed_trades = closed_trades
+        self._daily_pnl_cache = None
         self.analytics.restore(analytics)
         analytics_has_history = bool(
             isinstance(analytics, dict) and (analytics.get("calibration") or analytics.get("exits"))
@@ -245,7 +249,7 @@ class PaperTradingEngine(SignalsLayer, ExitsLayer):
             if order.status in {"OPEN", "PARTIAL"}
             and anomaly_ceiling <= order.limit_price < self._settings.paper_fast_entry_floor
         )
-        ranked: list[tuple[Decimal, str, PaperCandidate, PaperSignal]] = []
+        ranked: list[tuple[Decimal, str, PaperCandidate, int]] = []
         for candidate in candidates:
             if self._settings.paper_current_date_only:
                 market_timezone = ZoneInfo(
@@ -262,9 +266,11 @@ class PaperTradingEngine(SignalsLayer, ExitsLayer):
                         )
                     )
                     continue
-            signal = self._signal(candidate, decision_time)
+            signal = self._signal(candidate, decision_time, preview_entry=False)
+            if signal.allowed and candidate.market.market_id in existing_markets:
+                signal = signal.reject_entry("market_already_entered")
             self.signals.append(signal)
-            if signal.allowed and candidate.market.market_id not in existing_markets:
+            if signal.allowed:
                 # The reference wallet's median buy is near 0.96. Ranking only
                 # by edge systematically preferred cheap contracts, so favor
                 # executable prices near that observed center while preserving
@@ -325,67 +331,64 @@ class PaperTradingEngine(SignalsLayer, ExitsLayer):
                     + signal.net_edge * Decimal("0.05")
                     + rapid_horizon_score
                     + live_burst_score
-                    - min(signal.quick_exit_expected_seconds, Decimal("900")) / Decimal("9000")
+                    - min(signal.quick_exit_expected_seconds, Decimal(900)) / Decimal(9000)
                     + signal.local_time_priority
                     + lane_bonus
                     + volume_score
                     + (Decimal("0.20") if signal.first_mover_observation else Decimal(0))
                 )
-                ranked.append((reference_score, lane, candidate, signal))
-        for reference_score, lane, candidate, signal in sorted(
+                ranked.append((reference_score, lane, candidate, len(self.signals) - 1))
+
+        def portfolio_block(market_id: str, lane: str) -> str | None:
+            # Re-test after each reservation, including the opposite side
+            # of a market that just won a slot in this same batch.
+            settings = self._settings
+            if market_id in existing_markets:
+                return "market_already_entered"
+            if 0 < settings.paper_max_open_markets <= len(active_markets):
+                return "open_market_limit"
+            if 0 < settings.paper_daily_entry_limit <= daily_entries:
+                return "daily_entry_limit"
+            if lane == "value":
+                if 0 < settings.paper_max_value_open_markets <= value_open_markets:
+                    return "value_open_market_limit"
+                if 0 < settings.paper_daily_value_entry_limit <= daily_value_entries:
+                    return "daily_value_entry_limit"
+            if lane == "anomaly" and 0 < settings.paper_max_anomaly_open_markets <= anomaly_open_markets:
+                return "anomaly_open_market_limit"
+            return None
+
+        for reference_score, lane, candidate, index in sorted(
             ranked, key=lambda item: item[0], reverse=True
         ):
-            max_open_markets = self._settings.paper_max_open_markets
-            if max_open_markets > 0 and len(active_markets) >= max_open_markets:
-                break
-            if (
-                self._settings.paper_daily_entry_limit > 0
-                and daily_entries >= self._settings.paper_daily_entry_limit
-            ):
-                break
-            if self._available_to_deploy() < Decimal(1):
-                # Out of cash for this one -- before giving up on it, check
-                # whether a weaker resting order deserves to lose its spot to
-                # this demonstrably better signal instead. See
-                # `_preempt_for_better_signal` for what "weaker" and
-                # "demonstrably" mean; it does nothing (and this still
-                # breaks) unless a real, safe candidate exists to cancel.
-                if self._settings.paper_capital_preemption_enabled:
-                    self._preempt_for_better_signal(reference_score, decision_time)
-                if self._available_to_deploy() < Decimal(1):
-                    break
-            if (
-                lane == "value"
-                and self._settings.paper_max_value_open_markets > 0
-                and value_open_markets >= self._settings.paper_max_value_open_markets
-            ):
+            signal = self.signals[index]
+            reason = portfolio_block(candidate.market.market_id, lane)
+            if reason:
+                self.signals[index] = signal.reject_entry(reason)
                 continue
-            if (
-                lane == "value"
-                and self._settings.paper_daily_value_entry_limit > 0
-                and daily_value_entries >= self._settings.paper_daily_value_entry_limit
-            ):
+            available = self._entry_headroom(decision_time)
+            if available < Decimal(1) and self._settings.paper_capital_preemption_enabled:
+                self._preempt_for_better_signal(reference_score, decision_time)
+                available = self._entry_headroom(decision_time)
+            plan = self._entry_plan(candidate, signal, decision_time, reference_score=reference_score)
+            if isinstance(plan, PaperSignal):
+                self.signals[index] = plan
                 continue
-            if (
-                lane == "anomaly"
-                and self._settings.paper_max_anomaly_open_markets > 0
-                and anomaly_open_markets >= self._settings.paper_max_anomaly_open_markets
-            ):
+            if available < Decimal(1):
+                self.signals[index] = self._below_minimum(
+                    signal, decision_time, available, Decimal(1)
+                )
                 continue
-            order = self._entry_order(
-                candidate, signal, decision_time, reference_score=reference_score
-            )
-            if order is not None:
-                self.orders[order.order_id] = order
-                new_order_ids.add(order.order_id)
-                existing_markets.add(order.market_id)
-                active_markets.add(order.market_id)
-                daily_entries += 1
-                daily_value_entries += int(lane == "value")
-                value_open_markets += int(lane == "value")
-                anomaly_open_markets += int(lane == "anomaly")
-                if signal.probabilistic_entry:
-                    self._last_probabilistic_entry_at = decision_time
+            self.orders[plan.order_id] = plan
+            new_order_ids.add(plan.order_id)
+            existing_markets.add(plan.market_id)
+            active_markets.add(plan.market_id)
+            daily_entries += 1
+            daily_value_entries += int(lane == "value")
+            value_open_markets += int(lane == "value")
+            anomaly_open_markets += int(lane == "anomaly")
+            if signal.probabilistic_entry:
+                self._last_probabilistic_entry_at = decision_time
         return new_order_ids
 
     def _process_new_orders_and_exit(

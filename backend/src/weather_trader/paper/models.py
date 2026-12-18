@@ -31,11 +31,14 @@ class PaperSignal(BaseModel):
     taker_fee_rate: Decimal | None = Field(default=None, ge=0, le=1)
     allowed: bool
     reasons: tuple[str, ...]
+    entry_budget: Decimal | None = None
+    entry_minimum_cost: Decimal | None = None
+    entry_block: str | None = None
     station_id: str = ""
     raw_model_probability: Decimal | None = None
     calibration_samples: int = 0
     quick_exit_probability: Decimal = Decimal("0.5")
-    quick_exit_expected_seconds: Decimal = Decimal("300")
+    quick_exit_expected_seconds: Decimal = Decimal(300)
     quick_exit_sample_count: int = 0
     quick_exit_probability_5s: Decimal = Decimal("0.05")
     quick_exit_probability_15s: Decimal = Decimal("0.10")
@@ -53,7 +56,7 @@ class PaperSignal(BaseModel):
     burst_sibling_moves: int = 0
     recent_buy_flow_shares: Decimal = Decimal(0)
     visible_exit_queue_shares: Decimal = Decimal(0)
-    projected_exit_seconds: Decimal = Decimal("900")
+    projected_exit_seconds: Decimal = Decimal(900)
     provider_delay_seconds: int | None = None
     detection_delay_seconds: int | None = None
     weather_observed_at: datetime | None = None
@@ -89,6 +92,22 @@ class PaperSignal(BaseModel):
     # at 0.99. Sizing caps it small so a thin book can absorb the fill.
     hold_to_resolution_entry: bool = False
 
+    def reject_entry(
+        self,
+        reason: str,
+        *,
+        budget: Decimal | None = None,
+        minimum: Decimal | None = None,
+    ) -> PaperSignal:
+        """Keep the market evidence but report the final execution decision."""
+        return self.model_copy(update={
+            "allowed": False,
+            "reasons": tuple(dict.fromkeys((*self.reasons, reason))),
+            "entry_block": reason,
+            "entry_budget": budget,
+            "entry_minimum_cost": minimum,
+        })
+
 
 class PaperOrder(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -119,12 +138,13 @@ class PaperOrder(BaseModel):
         "maker_ttl_expired"
     )
     book_hash_at_submit: str | None = None
+    contract_fingerprint: str | None = None
     last_level_size: Decimal = Decimal(0)
     status: Literal["OPEN", "PARTIAL", "FILLED", "CANCELLED", "EXPIRED"] = "OPEN"
     cancel_reason: str | None = None
     station_id: str = ""
     quick_exit_probability: Decimal = Decimal("0.5")
-    quick_exit_expected_seconds: Decimal = Decimal("300")
+    quick_exit_expected_seconds: Decimal = Decimal(300)
     first_mover_tier: Literal["none", "contractual", "two_source", "single_source"] = (
         "none"
     )
@@ -141,7 +161,7 @@ class PaperOrder(BaseModel):
     # against it -- see `_preempt_for_better_signal`. Defaults to the lowest
     # possible score so an older checkpoint reloads with orders that are
     # eligible to be preempted rather than accidentally protected.
-    reference_score: Decimal = Decimal("-999")
+    reference_score: Decimal = Decimal(-999)
     # True for a sealed-settlement-taker fill: bought an ask up to ~0.995 on
     # an already-sealed outcome specifically to hold for the 1.00 settlement
     # (see paper_sealed_settlement_*), not to flip back to a market buyer for
@@ -192,7 +212,7 @@ class PaperPosition(BaseModel):
     station_id: str = ""
     model_probability: Decimal = Decimal("0.999")
     quick_exit_probability: Decimal = Decimal("0.5")
-    quick_exit_expected_seconds: Decimal = Decimal("300")
+    quick_exit_expected_seconds: Decimal = Decimal(300)
     first_mover_tier: Literal["none", "contractual", "two_source", "single_source"] = (
         "none"
     )
@@ -236,6 +256,18 @@ class PaperClosedTrade(BaseModel):
         "none"
     )
     confirming_sources: tuple[str, ...] = ()
+
+
+class PaperRiskSnapshot(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    enabled: bool
+    daily_limit: Decimal
+    per_order_limit: Decimal | None = None
+    minimum_notional: Decimal
+    realized_today: Decimal
+    open_cost: Decimal
+    reserved_buys: Decimal
+    remaining: Decimal
 
 
 class PaperAccount(BaseModel):

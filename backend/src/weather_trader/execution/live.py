@@ -25,8 +25,8 @@ class LiveExecutionConfig:
     api_passphrase: str | None = None
     funder: str | None = None
     signature_type: int = 2
-    max_total_notional: Decimal = Decimal("10")
-    max_order_notional: Decimal = Decimal("1")
+    max_total_notional: Decimal = Decimal(10)
+    max_order_notional: Decimal = Decimal(1)
     final_exit_price: Decimal = Decimal("0.99")
     max_book_age_seconds: float = 4.0
     # Polymarket rejects orders placed from restricted regions, and its API
@@ -213,7 +213,7 @@ class LiveExecutionRouter:
             return result
         try:
             response = await asyncio.to_thread(self._submit_sync, intent)
-        except Exception as error:  # SDK exceptions must never crash the trader.
+        except Exception as error:  # noqa: BLE001 - fail closed for all third-party SDK failures
             self._last_error = self._describe_error(error)
             result = LiveOrderResult(
                 intent.client_order_id,
@@ -249,7 +249,7 @@ class LiveExecutionRouter:
             return {"ok": False, "blockers": sorted(set(configuration_blockers))}
         try:
             orders, trades = await asyncio.to_thread(self._reconcile_sync)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - isolate vendor errors at the SDK boundary
             self._last_error = self._describe_error(error)
             return {"ok": False, "error": "clob_reconciliation_failed"}
         self._reconciliation_count += 1
@@ -292,7 +292,7 @@ class LiveExecutionRouter:
     def _client_or_create(self) -> Any:
         if self._client is not None:
             return self._client
-        from py_clob_client_v2 import ApiCreds, ClobClient
+        from py_clob_client_v2 import ApiCreds, ClobClient  # type: ignore[import-untyped]
 
         self._client = ClobClient(
             host=self.config.host,
@@ -349,7 +349,10 @@ class LiveExecutionRouter:
         """
 
         try:
-            from py_clob_client_v2.exceptions import PolyApiException, PolyException
+            from py_clob_client_v2.exceptions import (  # type: ignore[import-untyped]
+                PolyApiException,
+                PolyException,
+            )
         except ImportError:
             return type(error).__name__
         if isinstance(error, PolyApiException):

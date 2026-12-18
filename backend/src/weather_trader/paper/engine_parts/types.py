@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -67,6 +69,29 @@ class PaperCandidate:
     # Advisory for the probabilistic lane only -- see
     # `_recent_history_contradicts_no`.
     recent_daily_extremes: tuple[tuple[date, Decimal, Decimal], ...] = ()
+    source_verified_until: datetime | None = None
+
+    def contract_fingerprint(self) -> str:
+        """Bind a pending order to its exact rules, question, outcome and source."""
+        fields = (
+            self.market.market_id,
+            self.market.condition_id,
+            self.market.question,
+            self.spec.rules_hash,
+            self.spec.resolution_source,
+            self.spec.station_id,
+            self.spec.timezone,
+            str(self.spec.local_date),
+            self.spec.unit,
+            self.outcome,
+            self.token_id,
+        )
+        return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+    def source_unverified(self, now: datetime) -> bool:
+        # The online runtime attaches a deadline (already expired on failure).
+        # Offline replays with no verifier continue to use the spec's own rules.
+        return self.source_verified_until is not None and now >= self.source_verified_until
 
 
 @dataclass(frozen=True)
@@ -105,7 +130,7 @@ class _VersionedOrders(dict[str, "PaperOrder"]):
         super().__init__(*args, **kwargs)
         self.version = 0
 
-    def __setitem__(self, key: str, value: "PaperOrder") -> None:
+    def __setitem__(self, key: str, value: PaperOrder) -> None:
         self.version += 1
         super().__setitem__(key, value)
 

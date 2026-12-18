@@ -34,7 +34,7 @@ def test_quick_exit_model_prefers_observed_short_closes() -> None:
         station_id="EDDM",
         entry_price=Decimal("0.97"),
         exit_price=Decimal("0.99"),
-        hold_seconds=Decimal("3"),
+        hold_seconds=Decimal(3),
     )
     probability, expected_seconds, samples = analytics.quick_exit_estimate(
         city="Munich", station_id="EDDM", entry_price=Decimal("0.97")
@@ -42,7 +42,7 @@ def test_quick_exit_model_prefers_observed_short_closes() -> None:
 
     assert samples == 1
     assert probability > Decimal("0.25")
-    assert expected_seconds < Decimal("300")
+    assert expected_seconds < Decimal(300)
 
 
 def test_quick_exit_model_counts_open_timeout_once_and_persists_it() -> None:
@@ -53,14 +53,14 @@ def test_quick_exit_model_counts_open_timeout_once_and_persists_it() -> None:
         city="Denver",
         station_id="KBKF",
         entry_price=Decimal("0.87"),
-        elapsed_seconds=Decimal("31"),
+        elapsed_seconds=Decimal(31),
     )
     assert not analytics.observe_quick_timeout(
         trial_id="position-slow",
         city="Denver",
         station_id="KBKF",
         entry_price=Decimal("0.87"),
-        elapsed_seconds=Decimal("60"),
+        elapsed_seconds=Decimal(60),
     )
 
     restored = PaperAnalytics()
@@ -71,7 +71,7 @@ def test_quick_exit_model_counts_open_timeout_once_and_persists_it() -> None:
 
     assert samples == 1
     assert probability < Decimal("0.25")
-    assert expected_seconds == Decimal("900")
+    assert expected_seconds == Decimal(900)
     assert restored.metrics()["quick_exit_failures"] == 1
 
 
@@ -83,7 +83,7 @@ def test_quick_exit_model_tracks_multiple_horizons_without_double_counting() -> 
         city="Paris",
         station_id="LFPB",
         entry_price=Decimal("0.96"),
-        elapsed_seconds=Decimal("16"),
+        elapsed_seconds=Decimal(16),
     )
     analytics.observe_exit(
         trial_id="position-horizons",
@@ -91,7 +91,7 @@ def test_quick_exit_model_tracks_multiple_horizons_without_double_counting() -> 
         station_id="LFPB",
         entry_price=Decimal("0.96"),
         exit_price=Decimal("0.99"),
-        hold_seconds=Decimal("45"),
+        hold_seconds=Decimal(45),
     )
 
     restored = PaperAnalytics()

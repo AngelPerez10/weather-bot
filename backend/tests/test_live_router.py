@@ -12,7 +12,6 @@ from weather_trader.execution import (
     TimeInForce,
 )
 
-
 NOW = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
 
 
@@ -24,8 +23,8 @@ def config(**changes: object) -> LiveExecutionConfig:
         "api_key": "test-api-key",
         "api_secret": "test-secret",
         "api_passphrase": "test-passphrase",
-        "max_total_notional": Decimal("10"),
-        "max_order_notional": Decimal("1"),
+        "max_total_notional": Decimal(10),
+        "max_order_notional": Decimal(1),
     }
     values.update(changes)
     return LiveExecutionConfig(**values)
@@ -50,10 +49,10 @@ def intent(**changes: object) -> DryRunOrderIntent:
         "side": OrderSide.BUY,
         "time_in_force": TimeInForce.GTC,
         "price": Decimal("0.80"),
-        "shares": Decimal("1"),
+        "shares": Decimal(1),
         "created_at": NOW,
         "book_received_at": NOW,
-        "available_depth": Decimal("10"),
+        "available_depth": Decimal(10),
     }
     values.update(changes)
     return DryRunOrderIntent(**values)
@@ -127,7 +126,7 @@ async def test_live_router_rejects_stale_books_and_large_buy() -> None:
         intent(
             book_received_at=NOW - timedelta(seconds=5),
             price=Decimal("0.90"),
-            shares=Decimal("2"),
+            shares=Decimal(2),
         ),
         market_stream_connected=True,
         now=NOW,

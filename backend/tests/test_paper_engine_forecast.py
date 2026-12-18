@@ -723,15 +723,15 @@ def test_probabilistic_lane_waives_book_speed_gates_like_the_reference_trader() 
     """
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    base = dict(
-        execution_mode="paper",
-        paper_first_mover_primary_confirmation_seconds=0,
-        paper_require_monotonic_confirmation=True,
-        paper_require_rapid_exit_book=True,
-        paper_require_fast_exit_path=True,
-        paper_probabilistic_entry_enabled=True,
-        paper_probabilistic_entry_max_order_notional=Decimal(10),
-    )
+    base = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_require_monotonic_confirmation": True,
+        "paper_require_rapid_exit_book": True,
+        "paper_require_fast_exit_path": True,
+        "paper_probabilistic_entry_enabled": True,
+        "paper_probabilistic_entry_max_order_notional": Decimal(10),
+    }
 
     waived = PaperTradingEngine(Settings(**base))
     waived.cycle([_wide_book_probabilistic_candidate(now)], now)
@@ -756,13 +756,13 @@ def test_probabilistic_lane_tolerates_a_wider_spread_than_a_fast_flip_entry() ->
     """
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    base = dict(
-        execution_mode="paper",
-        paper_first_mover_primary_confirmation_seconds=0,
-        paper_require_monotonic_confirmation=True,
-        paper_probabilistic_entry_enabled=True,
-        paper_probabilistic_entry_max_order_notional=Decimal(10),
-    )
+    base = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_require_monotonic_confirmation": True,
+        "paper_probabilistic_entry_enabled": True,
+        "paper_probabilistic_entry_max_order_notional": Decimal(10),
+    }
 
     wide = PaperTradingEngine(Settings(**base))
     wide.cycle([_wide_book_probabilistic_candidate(now, ".925", ".965")], now)
@@ -785,14 +785,14 @@ def test_probabilistic_entry_takes_the_ask_instead_of_resting_a_maker_bid() -> N
     """
 
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
-    base = dict(
-        execution_mode="paper",
-        paper_first_mover_primary_confirmation_seconds=0,
-        paper_require_monotonic_confirmation=True,
-        paper_probabilistic_entry_enabled=True,
-        paper_probabilistic_entry_max_order_notional=Decimal(10),
-        paper_fast_exit_min_probability=Decimal("0.999"),
-    )
+    base = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_require_monotonic_confirmation": True,
+        "paper_probabilistic_entry_enabled": True,
+        "paper_probabilistic_entry_max_order_notional": Decimal(10),
+        "paper_fast_exit_min_probability": Decimal("0.999"),
+    }
     # No 0.99 bid wall (bid at .95) so fast_exit_ready is false.
     cand = _wide_book_probabilistic_candidate(now, ".95", ".965")
 

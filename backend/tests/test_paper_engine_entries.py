@@ -2,7 +2,12 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
-from paper_engine_helpers import _candidate, _open_entry_order, _threshold_no_candidate
+from paper_engine_helpers import (
+    _candidate,
+    _open_entry_order,
+    _other_contract,
+    _threshold_no_candidate,
+)
 
 from weather_trader.config import Settings
 from weather_trader.market_data import LocalOrderBook, MarketTrade
@@ -285,13 +290,7 @@ def test_value_lane_crosses_low_ask_only_after_monotonic_breach() -> None:
 def test_monotonic_value_entries_are_not_blocked_by_speculative_value_quota() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     first = _candidate(now, ".76", ".78", bid_size="20", ask_size="20")
-    second = replace(
-        first,
-        market=first.market.model_copy(
-            update={"market_id": "market-value-2", "slug": "paris-value-2"}
-        ),
-        spec=first.spec.model_copy(update={"market_id": "market-value-2"}),
-    )
+    second = _other_contract(first, "market-value-2", "paris-value-2")
     engine = PaperTradingEngine(
         Settings(
             execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,

@@ -12,22 +12,22 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+from paper_engine_helpers import _candidate
+
 from weather_trader.config import Settings
 from weather_trader.paper import PaperPosition, PaperTradingEngine
 
-from paper_engine_helpers import _candidate
-
 
 def _engine(**overrides) -> PaperTradingEngine:
-    base = dict(
-        execution_mode="paper",
-        paper_first_mover_primary_confirmation_seconds=0,
-        paper_stop_loss_enabled=True,
-        paper_stop_loss_price=Decimal("0.05"),
-        paper_stop_loss_confirmation_seconds=10,
-        paper_exit_confirmation_seconds=3,
-        paper_probabilistic_entry_max_drawdown=Decimal("0.12"),
-    )
+    base = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_stop_loss_enabled": True,
+        "paper_stop_loss_price": Decimal("0.05"),
+        "paper_stop_loss_confirmation_seconds": 10,
+        "paper_exit_confirmation_seconds": 3,
+        "paper_probabilistic_entry_max_drawdown": Decimal("0.12"),
+    }
     base.update(overrides)
     return PaperTradingEngine(Settings(**base))
 

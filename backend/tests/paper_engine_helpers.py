@@ -143,19 +143,19 @@ def _strict_price_signal(now, prob_members, *, strict_floor):
 
 
 def _hold_to_resolution_settings(**overrides: object) -> Settings:
-    base: dict[str, object] = dict(
-        execution_mode="paper",
-        paper_first_mover_primary_confirmation_seconds=0,
-        paper_require_monotonic_confirmation=True,
-        paper_monotonic_correction_buffer=Decimal(0),
-        paper_require_rapid_exit_book=True,
-        paper_require_fast_exit_path=True,
+    base: dict[str, object] = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_require_monotonic_confirmation": True,
+        "paper_monotonic_correction_buffer": Decimal(0),
+        "paper_require_rapid_exit_book": True,
+        "paper_require_fast_exit_path": True,
         # Widen the general entry-spread gate so the thin book reaches the
         # book-speed gates the hold lane is meant to waive.
-        paper_max_entry_spread=Decimal("0.50"),
-        paper_fast_exit_max_spread=Decimal("0.02"),
-        paper_quarantined_station_ids="",
-    )
+        "paper_max_entry_spread": Decimal("0.50"),
+        "paper_fast_exit_max_spread": Decimal("0.02"),
+        "paper_quarantined_station_ids": "",
+    }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]
 
@@ -245,21 +245,21 @@ def _forecast_yes_candidate(
 
 
 def _forecast_exit_settings(**overrides: object) -> Settings:
-    base: dict[str, object] = dict(
-        execution_mode="paper",
-        paper_first_mover_primary_confirmation_seconds=0,
-        paper_require_monotonic_confirmation=True,
-        paper_probabilistic_entry_enabled=True,
-        paper_probabilistic_entry_max_order_notional=Decimal(10),
-        paper_exit_confirmation_seconds=3,
-        paper_stop_loss_enabled=True,
-        paper_stop_loss_price=Decimal("0.50"),
-        paper_stop_loss_confirmation_seconds=10,
+    base: dict[str, object] = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_require_monotonic_confirmation": True,
+        "paper_probabilistic_entry_enabled": True,
+        "paper_probabilistic_entry_max_order_notional": Decimal(10),
+        "paper_exit_confirmation_seconds": 3,
+        "paper_stop_loss_enabled": True,
+        "paper_stop_loss_price": Decimal("0.50"),
+        "paper_stop_loss_confirmation_seconds": 10,
         # The 2026-09-06 "exit on the weather, not the price" mode these
         # tests document; production runs the 0.08 drawdown cap since
         # 2026-09-14 (see the test right below).
-        paper_probabilistic_entry_max_drawdown=Decimal(0),
-    )
+        "paper_probabilistic_entry_max_drawdown": Decimal(0),
+    }
     base.update(overrides)
     return Settings(**base)
 
@@ -307,20 +307,20 @@ def _first_mover_single_source_candidate(
 
 
 def _first_mover_single_source_settings(**overrides: object) -> Settings:
-    base: dict[str, object] = dict(
-        execution_mode="paper",
-        paper_first_mover_primary_confirmation_seconds=0,
-        paper_require_primary_source_confirmation=True,
-        paper_require_monotonic_confirmation=True,
-        paper_monotonic_flash_entry=True,
-        paper_require_rapid_exit_book=True,
-        paper_first_mover_secondary_enabled=True,
-        paper_first_mover_single_source_enabled=True,
-        paper_first_mover_max_observation_lag_seconds=900,
-        paper_first_mover_single_source_max_order_notional=Decimal(5),
-        paper_first_mover_single_source_confirmation_seconds=0,
-        paper_quarantined_station_ids="",
-    )
+    base: dict[str, object] = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_require_primary_source_confirmation": True,
+        "paper_require_monotonic_confirmation": True,
+        "paper_monotonic_flash_entry": True,
+        "paper_require_rapid_exit_book": True,
+        "paper_first_mover_secondary_enabled": True,
+        "paper_first_mover_single_source_enabled": True,
+        "paper_first_mover_max_observation_lag_seconds": 900,
+        "paper_first_mover_single_source_max_order_notional": Decimal(5),
+        "paper_first_mover_single_source_confirmation_seconds": 0,
+        "paper_quarantined_station_ids": "",
+    }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]
 
@@ -328,12 +328,31 @@ def _first_mover_single_source_settings(**overrides: object) -> Settings:
 _VETO_REASON = "ensemble_sanity_veto_uncorroborated_reading"
 
 
+def _other_contract(base: PaperCandidate, market_id: str, slug: str) -> PaperCandidate:
+    """Different markets must never share one book or a pair of outcome IDs."""
+    tokens = {row.token_id: f"{market_id}-{row.token_id}" for row in base.market.outcomes}
+    outcomes = tuple(
+        row.model_copy(update={"token_id": tokens[row.token_id]}) for row in base.market.outcomes
+    )
+    book = base.book.clone()
+    book.token_id = tokens[base.token_id]
+    return replace(
+        base, token_id=book.token_id, book=book,
+        market=base.market.model_copy(update={
+            "market_id": market_id, "slug": slug, "condition_id": f"condition-{market_id}",
+            "outcomes": outcomes,
+        }),
+        spec=base.spec.model_copy(update={"market_id": market_id}),
+    )
+
+
 def _forecast_candidate(now: datetime, market_id: str, station: str) -> PaperCandidate:
-    base = _candidate(now, ".95", ".97", bid_size="20", ask_size="20")
+    base = _other_contract(
+        _candidate(now, ".95", ".97", bid_size="20", ask_size="20"), market_id, market_id
+    )
     return replace(
         base,
-        market=base.market.model_copy(update={"market_id": market_id}),
-        spec=base.spec.model_copy(update={"market_id": market_id, "station_id": station}),
+        spec=base.spec.model_copy(update={"station_id": station}),
         represented=QuestionTemperatureRange(
             lower=Decimal(26), upper=Decimal(26), unit="C", kind="maximum"
         ),

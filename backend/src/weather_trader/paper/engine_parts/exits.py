@@ -616,7 +616,7 @@ class ExitsLayer(EvidenceLayer, SizingLayer):
                 probability=trade.model_probability,
                 city=trade.city,
                 station_id=trade.station_id,
-                success=price >= Decimal("1"),
+                success=price >= Decimal(1),
             )
         remaining = position.shares - shares
         if remaining <= 0:

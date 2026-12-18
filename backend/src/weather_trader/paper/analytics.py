@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-
 QUICK_EXIT_HORIZONS_SECONDS = (5, 15, 60, 300)
 
 
@@ -228,7 +227,7 @@ class PaperAnalytics:
     the weather prediction was correct.
     """
 
-    quick_threshold_seconds = Decimal("30")
+    quick_threshold_seconds = Decimal(30)
     minimum_calibration_samples = 8
     minimum_quick_samples = 20
     # Version 2 conditions passive trials on high-confidence actionable book
@@ -379,7 +378,7 @@ class PaperAnalytics:
         )
         usable = [stats_store[key] for key in keys if stats_store.get(key)]
         if not usable:
-            return Decimal("0.25"), Decimal("900"), 0
+            return Decimal("0.25"), Decimal(900), 0
         weighted_probability = Decimal(0)
         total_weight = Decimal(0)
         samples = 0
@@ -407,19 +406,19 @@ class PaperAnalytics:
             failures = max(0, stats.quick_trials - stats.quick_reached_99)
             weighted_seconds += weight * (
                 min(
-                    Decimal("900"),
+                    Decimal(900),
                     (
                         stats.quick_seconds_sum
-                        + Decimal(failures) * Decimal("900")
+                        + Decimal(failures) * Decimal(900)
                     )
                     / Decimal(stats.quick_trials),
                 )
                 if stats.quick_trials
-                else Decimal("900")
+                else Decimal(900)
             )
             total_weight += weight
         if not total_weight:
-            return Decimal("0.25"), Decimal("900"), samples
+            return Decimal("0.25"), Decimal(900), samples
         return (
             min(Decimal("0.999"), weighted_probability / total_weight),
             weighted_seconds / total_weight,

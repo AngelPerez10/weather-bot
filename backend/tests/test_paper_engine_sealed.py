@@ -160,7 +160,7 @@ def test_hold_to_resolution_lets_a_sealed_cheap_entry_through_a_thin_book() -> N
     assert "fast_exit_path_not_ready" not in signal.reasons
     # Small size a thin book can absorb.
     assert engine.account(now).open_orders == 1
-    assert engine.account(now).reserved_for_orders <= Decimal("25")
+    assert engine.account(now).reserved_for_orders <= Decimal(25)
 
 
 def test_hold_to_resolution_still_needs_a_real_margin() -> None:

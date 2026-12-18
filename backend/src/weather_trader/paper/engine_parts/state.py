@@ -70,6 +70,9 @@ class EngineState:
         self._orders_pruned_at: datetime | None = None
         self.positions: dict[str, PaperPosition] = {}
         self.closed_trades: list[PaperClosedTrade] = []
+        self._daily_pnl_cache: tuple[
+            tuple[date, str, tuple[PaperClosedTrade, ...]], Decimal
+        ] | None = None
         self.signals: list[PaperSignal] = []
         self.analytics = PaperAnalytics()
         self._recent_buy_trades: dict[str, list[MarketTrade]] = {}

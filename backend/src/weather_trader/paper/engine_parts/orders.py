@@ -36,8 +36,37 @@ class OrdersLayer(EvidenceLayer, SizingLayer):
         signal: PaperSignal,
         now: datetime,
         *,
-        reference_score: Decimal = Decimal("-999"),
+        reference_score: Decimal = Decimal(-999),
     ) -> PaperOrder | None:
+        """Compatibility wrapper for simulations that only consume created orders."""
+        result = self._entry_plan(candidate, signal, now, reference_score=reference_score)
+        return result if isinstance(result, PaperOrder) else None
+
+    def _below_minimum(
+        self, signal: PaperSignal, now: datetime, budget: Decimal, minimum: Decimal
+    ) -> PaperSignal:
+        reason = "entry_budget_below_minimum"
+        if self._settings.paper_limit_open_daily_risk:
+            risk = self.risk_snapshot(now)
+            if risk.remaining <= 0:
+                reason = "daily_risk_committed"
+            elif risk.remaining < minimum:
+                reason = "daily_risk_below_minimum"
+            elif risk.per_order_limit is not None and risk.per_order_limit < minimum:
+                reason = "order_risk_below_minimum"
+        return signal.reject_entry(reason, budget=budget, minimum=minimum)
+
+    def _entry_plan(
+        self,
+        candidate: PaperCandidate,
+        signal: PaperSignal,
+        now: datetime,
+        *,
+        reference_score: Decimal = Decimal(-999),
+    ) -> PaperOrder | PaperSignal:
+        """Size and price once, returning an order or an explicit refusal."""
+        if not signal.allowed:
+            return signal
         # The ensemble forecast refreshes for every station in one batch, so
         # every candidate it newly qualifies becomes eligible in the same
         # instant -- the 7-city, same-second entry that established this. The
@@ -49,7 +78,7 @@ class OrdersLayer(EvidenceLayer, SizingLayer):
         if signal.probabilistic_entry and self._last_probabilistic_entry_at is not None:
             elapsed = (now - self._last_probabilistic_entry_at).total_seconds()
             if elapsed < self._settings.paper_probabilistic_entry_min_interval_seconds:
-                return None
+                return signal.reject_entry("forecast_entry_cooldown")
         ask = candidate.book.best_ask
         fee_rate = signal.taker_fee_rate
         if fee_rate is None:
@@ -65,7 +94,7 @@ class OrdersLayer(EvidenceLayer, SizingLayer):
             ),
         )
         if limit is None or limit <= 0 or (ask is not None and limit >= ask):
-            return None
+            return signal.reject_entry("entry_limit_unavailable")
         style_floor = (
             min(
                 self._settings.paper_monotonic_entry_floor,
@@ -164,7 +193,7 @@ class OrdersLayer(EvidenceLayer, SizingLayer):
                 if signal.hold_to_resolution_entry
                 else self._max_order_notional()
             ),
-            self._available_to_deploy(),
+            self._entry_headroom(now),
             self._station_day_headroom(signal),
             max(
                 Decimal(0),
@@ -352,22 +381,21 @@ class OrdersLayer(EvidenceLayer, SizingLayer):
             shares = min(budget / entry_all_in_price, executable_capacity).quantize(
                 Decimal("0.0001"), rounding=ROUND_DOWN
             )
-            minimum_notional = (
-                Decimal(0)
-                if signal.first_mover_tier == "single_source" or signal.probabilistic_entry
-                else self._settings.paper_min_order_notional
-            )
             if (
                 shares < candidate.min_order_size
-                or shares * entry_all_in_price + Decimal("0.01")
-                < minimum_notional
+                or shares * entry_all_in_price + Decimal("0.01") < applicable_min_notional
             ):
-                return None
+                minimum = max(applicable_min_notional, candidate.min_order_size * entry_all_in_price)
+                if budget < minimum:
+                    return self._below_minimum(signal, now, budget, minimum)
+                return signal.reject_entry(
+                    "entry_depth_below_minimum", budget=budget, minimum=minimum
+                )
             # A verified 0.99 exit turns this into a short-lived taker entry.
             limit = ask
         else:
             if self._settings.paper_require_fast_exit_liquidity:
-                return None
+                return signal.reject_entry("fast_exit_liquidity_required")
             sizing_price = limit if anomaly_entry else self._settings.paper_max_entry_price
             maximum_all_in_price = sizing_price + taker_fee_per_share(sizing_price, fee_rate)
             shares = (budget / maximum_all_in_price).quantize(
@@ -383,11 +411,12 @@ class OrdersLayer(EvidenceLayer, SizingLayer):
                 or shares * maximum_all_in_price + Decimal("0.01")
                 < minimum_notional
             ):
-                return None
+                minimum = max(minimum_notional, candidate.min_order_size * maximum_all_in_price)
+                return self._below_minimum(signal, now, budget, minimum)
         if limit < style_floor:
-            return None
+            return signal.reject_entry("entry_limit_below_floor")
         if not immediate_entry and ask is not None and limit >= ask:
-            return None
+            return signal.reject_entry("entry_limit_crosses_ask")
         queue = Decimal(0) if immediate_entry else candidate.book.bids.get(limit, Decimal(0))
         order_id = self._id(signal.signal_id, "ENTRY", str(limit), str(shares))
         # 2026-09-11, explicit user request after measuring it: sealed_maker /
@@ -469,6 +498,7 @@ class OrdersLayer(EvidenceLayer, SizingLayer):
             ),
             expiry_reason=expiry_reason,
             book_hash_at_submit=candidate.book.snapshot_hash,
+            contract_fingerprint=candidate.contract_fingerprint(),
             last_level_size=candidate.book.bids.get(limit, Decimal(0)),
             station_id=signal.station_id,
             quick_exit_probability=signal.quick_exit_probability,
@@ -553,12 +583,45 @@ class OrdersLayer(EvidenceLayer, SizingLayer):
                 })
                 continue
             current_candidate = (candidates_by_token or {}).get(order.token_id)
+            if (
+                current_candidate is not None
+                and order.contract_fingerprint is not None
+                and current_candidate.contract_fingerprint() != order.contract_fingerprint
+            ):
+                self.orders[order_id] = order.model_copy(update={
+                    "status": "CANCELLED", "cancel_reason": "contract_changed",
+                })
+                continue
+            if current_candidate is not None and current_candidate.source_unverified(now):
+                self.orders[order_id] = order.model_copy(update={
+                    "status": "CANCELLED", "cancel_reason": "primary_source_unverified",
+                })
+                continue
             if current_candidate is not None:
                 rate = current_candidate.market.taker_fee_rate
                 if rate is None:
                     rate = weather_taker_rate_at(now)
                 if order.taker_fee_rate != rate:
                     order = order.model_copy(update={"taker_fee_rate": rate})
+            if self._settings.paper_limit_open_daily_risk:
+                # The pending order is already reserved. Only charge a change
+                # in its fee and never double-count an actual partial fill.
+                risk = self.risk_snapshot(now)
+                reserved = self._reserved_cost(order)
+                position = self.positions.get(order.market_id)
+                spent = position.cost_basis if position else Decimal(0)
+                if risk.per_order_limit is not None and spent + reserved > risk.per_order_limit:
+                    self.orders[order_id] = order.model_copy(update={
+                        "status": "CANCELLED", "cancel_reason": "order_risk_limit",
+                    })
+                    continue
+                delta = reserved - self._reserved_cost(self.orders[order_id])
+                if (risk.open_cost + risk.reserved_buys + delta
+                        > risk.daily_limit + min(Decimal(0), risk.realized_today)):
+                    self.orders[order_id] = order.model_copy(update={
+                        "status": "CANCELLED", "cancel_reason": "daily_risk_committed",
+                    })
+                    continue
             expired = now >= order.expires_at
             book = books.get(order.token_id)
             if expired and (book is None or not book.synchronized):

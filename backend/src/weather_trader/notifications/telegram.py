@@ -136,7 +136,7 @@ class TelegramNotifier:
                 payload = response.json()
                 updates = payload.get("result", []) if isinstance(payload, dict) else []
                 if not isinstance(updates, list):
-                    raise RuntimeError("Telegram updates response is invalid")
+                    raise TypeError("Telegram updates response is invalid")
                 for update in updates:
                     if not isinstance(update, dict):
                         continue

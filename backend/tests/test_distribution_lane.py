@@ -51,12 +51,12 @@ def _lane(books: dict[str, LocalOrderBook], **overrides) -> DistributionLane:
     async def get_books(ids):
         return {i: books[i] for i in ids if i in books}
 
-    params = dict(
-        budget=Decimal(300), event_budget=Decimal(30), max_position_notional=Decimal(20), min_notional=Decimal(2),
-        max_bins_per_event=3, min_probability=Decimal("0.20"), max_entry_price=Decimal("0.70"),
-        min_expected_return=Decimal("0.30"), take_profit_bid=Decimal("0.90"), overpriced_margin=Decimal("0.15"),
-        cut_probability=Decimal("0.10"), books=get_books,
-    )
+    params = {
+        "budget": Decimal(300), "event_budget": Decimal(30), "max_position_notional": Decimal(20), "min_notional": Decimal(2),
+        "max_bins_per_event": 3, "min_probability": Decimal("0.20"), "max_entry_price": Decimal("0.70"),
+        "min_expected_return": Decimal("0.30"), "take_profit_bid": Decimal("0.90"), "overpriced_margin": Decimal("0.15"),
+        "cut_probability": Decimal("0.10"), "books": get_books,
+    }
     params.update(overrides)
     return DistributionLane(**params)
 
@@ -92,8 +92,8 @@ async def test_lane_buys_the_top_cheap_bins_of_an_event_sized_by_probability() -
     assert set(lane.ledger.positions) == {"t30", "t31"}
     p30, p31 = lane.ledger.positions["t30"], lane.ledger.positions["t31"]
     # $30 event budget split 0.55:0.33, capped at $20 per position.
-    assert Decimal("18") < p30.shares * p30.avg_price <= Decimal("20.2")
-    assert Decimal("10") < p31.shares * p31.avg_price < Decimal("12.5")
+    assert Decimal(18) < p30.shares * p30.avg_price <= Decimal("20.2")
+    assert Decimal(10) < p31.shares * p31.avg_price < Decimal("12.5")
     assert lane.ledger.cash < Decimal(300)
     assert str(bins[0].event_key) in lane.ledger.entered_events
     # The event is not re-entered on the next cycle.
@@ -154,7 +154,7 @@ async def _async(value):
 
 def test_ledger_round_trips_through_its_checkpoint() -> None:
     now = datetime(2026, 9, 15, 12, tzinfo=UTC)
-    ledger = DistLedger(budget=Decimal(300), cash=Decimal("270"))
+    ledger = DistLedger(budget=Decimal(300), cash=Decimal(270))
     ledger.started_at = now
     ledger.entered_events["('RPLL', datetime.date(2026, 9, 16), 'maximum')"] = now.isoformat()
     from weather_trader.paper.distribution import DistPosition, DistTrade
@@ -167,7 +167,7 @@ def test_ledger_round_trips_through_its_checkpoint() -> None:
                                    price=Decimal("0.34"), pnl=None, probability=Decimal("0.55"), at=now,
                                    reason="distribution_entry"))
     restored = DistLedger.restore(ledger.snapshot(), Decimal(300))
-    assert restored.cash == Decimal("270")
+    assert restored.cash == Decimal(270)
     assert restored.positions["t30"].local_date == DAY
     assert restored.trades[0].pnl is None
     assert restored.entered_events == ledger.entered_events

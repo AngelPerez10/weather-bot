@@ -10,6 +10,7 @@ from paper_engine_helpers import (
     _forecast_yes_candidate,
     _one_sided_candidate,
     _open_entry_order,
+    _other_contract,
 )
 
 from weather_trader.config import Settings
@@ -105,13 +106,7 @@ def test_anomaly_lane_order_is_capped_by_its_own_notional_limit() -> None:
 def test_daily_entry_limit_counts_active_entry_orders() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     first = _candidate(now, ".94", ".95")
-    second = replace(
-        first,
-        market=first.market.model_copy(
-            update={"market_id": "market-2", "slug": "paris-23-below-2"}
-        ),
-        spec=first.spec.model_copy(update={"market_id": "market-2"}),
-    )
+    second = _other_contract(first, "market-2", "paris-23-below-2")
     engine = PaperTradingEngine(
         Settings(
             execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
@@ -137,13 +132,7 @@ def test_daily_entry_limit_counts_active_entry_orders() -> None:
 def test_zero_daily_entry_limit_allows_multiple_active_entry_orders() -> None:
     now = datetime(2026, 8, 7, 20, tzinfo=UTC)
     first = _candidate(now, ".94", ".95")
-    second = replace(
-        first,
-        market=first.market.model_copy(
-            update={"market_id": "market-unlimited-2", "slug": "paris-unlimited-2"}
-        ),
-        spec=first.spec.model_copy(update={"market_id": "market-unlimited-2"}),
-    )
+    second = _other_contract(first, "market-unlimited-2", "paris-unlimited-2")
     engine = PaperTradingEngine(
         Settings(
             execution_mode="paper", paper_first_mover_primary_confirmation_seconds=0,
@@ -1043,7 +1032,6 @@ def test_high_confidence_forecast_entries_size_double_and_the_ladder_climbs_and_
         )
     )
     now = datetime(2026, 9, 15, 20, tzinfo=UTC)
-    sig = engine.signals  # unused; build signals directly
     from weather_trader.paper import PaperSignal
 
     def signal(p: str) -> PaperSignal:
@@ -1065,7 +1053,7 @@ def test_high_confidence_forecast_entries_size_double_and_the_ladder_climbs_and_
     assert engine._probabilistic_cap(signal("0.995")) == Decimal(15)
 
     engine._record_ladder_outcome(Decimal("0.2"))
-    engine._record_ladder_outcome(Decimal("-1"))
+    engine._record_ladder_outcome(Decimal(-1))
     assert engine.sizing_level == 0 and engine.sizing_consecutive_wins == 0
     assert engine._probabilistic_cap(signal("0.985")) == Decimal(5)
 

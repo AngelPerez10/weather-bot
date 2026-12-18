@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ssl
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
@@ -364,9 +365,9 @@ class PaperRepository:
         self,
         *,
         before: datetime,
-        keep_order_ids: set[str] = frozenset(),
-        keep_position_ids: set[str] = frozenset(),
-        keep_fill_ids: set[str] = frozenset(),
+        keep_order_ids: AbstractSet[str] = frozenset(),
+        keep_position_ids: AbstractSet[str] = frozenset(),
+        keep_fill_ids: AbstractSet[str] = frozenset(),
     ) -> None:
         """Remove old paper audit rows while preserving live state and recent fills."""
 

@@ -16,11 +16,11 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+from paper_engine_helpers import _candidate
+
 from weather_trader.config import Settings
 from weather_trader.paper import PaperTradingEngine
 from weather_trader.signals.temperature_market import QuestionTemperatureRange
-
-from paper_engine_helpers import _candidate
 
 _BETWEEN_68_69_F = QuestionTemperatureRange(
     lower=Decimal(68), upper=Decimal(69), unit="F", kind="maximum"
@@ -28,20 +28,20 @@ _BETWEEN_68_69_F = QuestionTemperatureRange(
 
 
 def _settings(**overrides: object) -> Settings:
-    base: dict[str, object] = dict(
-        execution_mode="paper",
-        paper_first_mover_primary_confirmation_seconds=0,
-        paper_first_mover_single_source_confirmation_seconds=0,
-        paper_require_primary_source_confirmation=True,
-        paper_require_monotonic_confirmation=True,
-        paper_monotonic_flash_entry=True,
-        paper_first_mover_secondary_enabled=True,
-        paper_first_mover_single_source_enabled=True,
-        paper_first_mover_max_observation_lag_seconds=900,
-        paper_monotonic_entry_floor=Decimal("0.001"),
-        paper_anomaly_entry_floor=Decimal("0.001"),
-        paper_quarantined_station_ids="",
-    )
+    base: dict[str, object] = {
+        "execution_mode": "paper",
+        "paper_first_mover_primary_confirmation_seconds": 0,
+        "paper_first_mover_single_source_confirmation_seconds": 0,
+        "paper_require_primary_source_confirmation": True,
+        "paper_require_monotonic_confirmation": True,
+        "paper_monotonic_flash_entry": True,
+        "paper_first_mover_secondary_enabled": True,
+        "paper_first_mover_single_source_enabled": True,
+        "paper_first_mover_max_observation_lag_seconds": 900,
+        "paper_monotonic_entry_floor": Decimal("0.001"),
+        "paper_anomaly_entry_floor": Decimal("0.001"),
+        "paper_quarantined_station_ids": "",
+    }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]
 
@@ -58,14 +58,14 @@ def _seattle_candidate(
 ):
     candidate = _candidate(now, bid, ask, bid_size="200", ask_size="200")
     spec = candidate.spec.model_copy(
-        update=dict(
-            station_id="KSEA",
-            city="Seattle",
-            unit="F",
-            resolution_source="https://www.weather.gov/wrh/timeseries?site=ksea",
-            hourly_data_only=hourly_data_only,
-            resolution_basis_conflict=resolution_basis_conflict,
-        )
+        update={
+            "station_id": "KSEA",
+            "city": "Seattle",
+            "unit": "F",
+            "resolution_source": "https://www.weather.gov/wrh/timeseries?site=ksea",
+            "hourly_data_only": hourly_data_only,
+            "resolution_basis_conflict": resolution_basis_conflict,
+        }
     )
     synoptic = replace(
         candidate.extrema,
@@ -80,12 +80,12 @@ def _seattle_candidate(
     return replace(
         candidate,
         market=candidate.market.model_copy(
-            update=dict(
-                question=(
+            update={
+                "question": (
                     "Will the highest temperature in Seattle be between "
                     "68-69°F on September 2?"
                 )
-            )
+            }
         ),
         spec=spec,
         represented=_BETWEEN_68_69_F,
@@ -183,7 +183,7 @@ def test_secondary_seal_may_not_enter_against_a_near_zero_market() -> None:
 def test_market_divergence_gate_can_be_disabled() -> None:
     now = datetime(2026, 8, 7, 18, 0, tzinfo=UTC)
     engine = PaperTradingEngine(
-        _settings(paper_monotonic_min_market_agreement_price=Decimal("0"))
+        _settings(paper_monotonic_min_market_agreement_price=Decimal(0))
     )
 
     engine.cycle(

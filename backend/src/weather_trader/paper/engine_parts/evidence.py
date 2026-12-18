@@ -279,7 +279,8 @@ class EvidenceLayer(ForecastGatesLayer):
         observed = primary.latest_observed_at or primary.latest_received_at
         fresh_at = max(observed, primary.freshness_observed_at or observed)
         return bool(
-            not spec.resolution_basis_conflict
+            not candidate.source_unverified(now)
+            and not spec.resolution_basis_conflict
             and not spec.ambiguities
             and spec.resolution_source
             and spec.rules_hash == candidate.market.rule_hash
