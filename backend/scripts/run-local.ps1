@@ -45,6 +45,11 @@ $local = [ordered]@{
     WEATHER_TRADER_PAPER_DEPLOY_LIMIT                         = "1000"
     # Conservar los umbrales nominales de riesgo de la banca de 300 USD.
     WEATHER_TRADER_PAPER_DAILY_LOSS_FRACTION                  = "0.015"
+    WEATHER_TRADER_PAPER_LIMIT_OPEN_DAILY_RISK                = "true"
+    # El tope diario de 15 USD permite hasta 5 USD por nueva compra con comisión.
+    # Siempre se exige también el lote mínimo del libro.
+    WEATHER_TRADER_PAPER_DAILY_RISK_SLOTS                     = "3"
+    WEATHER_TRADER_PAPER_MIN_ORDER_NOTIONAL                   = "5"
     WEATHER_TRADER_PAPER_STATION_DAY_LOSS_FRACTION            = "0.03"
     # Sólo operar tras una lectura decisiva de la fuente del contrato.
     WEATHER_TRADER_PAPER_REQUIRE_CONTRACTUAL_SEAL             = "true"
@@ -73,6 +78,8 @@ $local = [ordered]@{
     WEATHER_TRADER_PAPER_PROBABILISTIC_RECENT_HISTORY_DAYS     = "7"
     WEATHER_TRADER_PAPER_PROBABILISTIC_MAX_ENSEMBLE_SHARE_ALREADY_WRONG = "0.25"
     WEATHER_TRADER_PAPER_TAKER_SIMULATION_LATENCY_MS           = "250"
+    # Agrupar los cambios del libro sin alterar la latencia simulada de la compra.
+    WEATHER_TRADER_PAPER_MARKET_REACTOR_COALESCE_MS           = "20"
     # Resolution URLs the health check may prove reachable. Since Nov 2026 the
     # daily markets name aviationweather.gov; the rest are the older wordings.
     WEATHER_TRADER_ALLOWED_RESOLUTION_HOSTS                   = "aviationweather.gov,www.weather.gov,www.wunderground.com,weather.gov.hk,www.weather.gov.hk"
@@ -89,6 +96,7 @@ $local = [ordered]@{
     # Registro de la carrera: libro del token ganador en el instante en que un
     # reporte decide un rango (punto 1, 2026-11-24). Pocas filas al día.
     WEATHER_TRADER_PAPER_RACE_LOG_PATH                        = (Join-Path $DataDir "race-log.jsonl")
+    WEATHER_TRADER_PAPER_CONFIRMATION_STUDY_PATH              = (Join-Path $DataDir "confirmation-study.sqlite3")
     WEATHER_TRADER_MIRROR_CHECKPOINT_PATH                     = (Join-Path $DataDir "mirror-state.json")
     WEATHER_TRADER_DISTRIBUTION_CHECKPOINT_PATH               = (Join-Path $DataDir "distribution-state.json")
     WEATHER_TRADER_WEATHER_CACHE_CHECKPOINT_PATH              = (Join-Path $DataDir "weather-cache.json")

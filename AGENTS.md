@@ -23,9 +23,16 @@
 - Si una tarea exige conocer un secreto, indica únicamente el nombre de la variable y pide al usuario que la configure. Valida después mediante `/healthz` o endpoints redactados.
 - No uses `Invoke-Expression`, scripts PowerShell temporales, comandos codificados ni patrones `curl | sh`. Usa scripts versionados del repositorio y comandos explícitos.
 
-## Estado e intención actuales (actualizado 2026-12-18)
+## Estado e intención actuales (actualizado 2026-12-18, perfil local y diagnóstico)
 
 - El perfil vigente es el de `backend/scripts/run-local.ps1` en Windows, sólo paper. El objetivo es proteger el capital y evaluar el resultado neto después de comisiones. Prioriza aciertos aunque disminuya el volumen. No prometas rentabilidad ni aciertos garantizados.
+- En local, `paper_limit_open_daily_risk=true` descuenta del margen diario de 15 USD las pérdidas netas de hoy, el coste abierto y las compras pendientes con comisiones. `paper_daily_risk_slots=3` fija el máximo de 5 USD por compra con comisión. El mínimo nominal habitual es 5 USD. Mantén el lote del mercado y el límite por estación y fecha. Una señal descartada al asignar dinero debe registrar su motivo, presupuesto y mínimo aplicable.
+- La detección rápida combina avisos CLOB y una página reciente de Gamma. Sólo la actualización completa retira mercados. Los libros REST se actualizan en segundo plano y cada compra exige que la verificación de la URL siga vigente. Ver `backend/docs/local.md`.
+- Las consultas METAR y las verificaciones de enlaces de Aviation Weather comparten un máximo de 90 solicitudes por minuto. Se prioriza el día local actual. Un rechazo explícito de fecha futura queda pendiente hasta que se verifique el enlace exacto. Un cambio de incremento mínimo de precio invalida el libro mientras se confirman sus reglas por REST.
+- Ante un HTTP 429 de AWC, respeta `Retry-After` en el proveedor y devuelve el control a las otras tareas sin dejar el cargador bloqueado. Expón la pausa y el reintento en salud y diagnóstico. Nunca presentes un intento fallido como una lectura actualizada.
+- El WebSocket añade y retira identificadores sin reiniciar conexiones sanas. Conserva la secuencia por resultado cuando esté disponible y exige una instantánea nueva si pierde un mensaje. El perfil local agrupa cambios durante 20 ms y simula 250 ms de latencia de compra. Revalida la identidad del contrato en las órdenes pendientes.
+- Las altas nuevas se agrupan por cierre local. Sólo se puede combinar la liquidez de dos lados con ambos libros sincronizados, vigentes y con reglas de lote verificadas. Usa la confirmación más antigua de los dos. El reloj del ciclo no puede renovar un precio.
+- El registro v2 mide la primera observación contractual que decide un rango. La comparación de 0, 2, 5 y 20 segundos persiste en `confirmation-study.sqlite3`, separada de la cartera. Nunca mezcles sus resultados con el historial de la cuenta. Consulta `/v1/paper/diagnostics`.
 - Banca y límite base de inversión de 1.000 USD en total. El aporte al restaurar la base anterior de 300 USD se hace una sola vez según `account.starting_bankroll`. Nunca se cuenta como ganancia. Se conservan la reserva de 20 USD más el 10 % del beneficio neto positivo, la pausa diaria a −15 USD realizados y el límite modelado por estación y fecha del 3 % de la banca ajustada.
 - `paper_require_contractual_seal=true` exige que la fuente del contrato determine el lado elegido al enviar y ejecutar una compra. No se admiten pronósticos ni lecturas secundarias solas. Open-Meteo y NBM están apagados en local. Comprueba el perfil y la cuenta según `backend/docs/local.md`. Las muestras tardías del libro se registran aparte de las inmediatas.
 
@@ -191,7 +198,7 @@ Primero **declinué** marcarla como ganada (mismo argumento de siempre: es histo
 - El acceso SSH de Claude usa una llave propia y dedicada (`~/.ssh/claude_weathertrader`), añadida como línea independiente en `authorized_keys` junto a la llave personal del usuario — cualquiera de las dos puede revocarse sin afectar la otra. `ufw` sólo permite entrante en el puerto 22; el puerto 8080 de la API sólo es alcanzable vía túnel SSH o `curl` local en el VPS.
 - Esa misma llave es cómo la IA **ve** el bot en vivo, no sólo cómo lo despliega: túnel a `/healthz` para el resumen agregado del ciclo, más comandos SSH directos (logs, `paper-state.json` para el precio real de cada orden abierta, y el libro público de Polymarket para saber si una orden no llena por precio o porque no hay vendedor). Procedimiento completo y comandos listos para copiar en `backend/docs/operations.md` → "Diagnóstico remoto".
 - El repositorio ya tiene remoto `origin` en GitHub (`AngelPerez10/Weather-bot`) y debe mantenerse sincronizado: haz `git push origin main` como parte normal de cualquier cambio que el usuario pida subir, sin asumir que el remoto no existe.
-- Panel local (`frontend/`): requiere túnel SSH (`ssh -N -L 8080:127.0.0.1:8080 root@185.99.255.238`) más `corepack pnpm exec vite --host 127.0.0.1`; ver `frontend/README.md` (su IP/llave de ejemplo están desactualizadas, usa el VPS y la llave dedicada de arriba).
+- El panel local se inicia con `backend/scripts/run-panel.ps1` y pnpm. Se conecta directamente a la API local. Ver `frontend/README.md`.
 - Frontend: Vite/React en `frontend/`. Conserva el diseño existente salvo petición expresa; adapta campos y datos sin rediseñar por iniciativa propia.
 - Los documentos de `backend/docs/` ayudan, pero pueden quedar atrasados. Para afirmar qué está implementado, confirma primero el código, las pruebas y `/healthz`.
 
@@ -211,7 +218,7 @@ Primero **declinué** marcarla como ganada (mismo argumento de siempre: es histo
 ## Validación y operación
 
 - Pruebas backend: desde `backend`, ejecuta `python -m pytest -q`; usa Ruff/MyPy según el alcance.
-- Frontend: `corepack pnpm typecheck` y `corepack pnpm build`.
+- Usa pnpm en el frontend. Ejecuta `pnpm typecheck`, `pnpm test` y `pnpm build`. Cada archivo de código propio debe tener como máximo 2.000 líneas.
 - Tras un despliegue autorizado, comprueba `systemctl is-active weather-trader.service` y `curl -fsS http://127.0.0.1:8080/healthz` por SSH sin inspeccionar secretos.
 - Verifica como mínimo: estado general, modo paper, conexión WebSocket, frescura de libros, ciclo/reacción, errores meteorológicos, persistencia, resolución, posiciones huérfanas y blockers de shadow-live.
 - No confundas `Comprar No 99¢` mostrado por la interfaz con un comprador ejecutable a 99¢: inspecciona bid, ask, profundidad y cola del token correcto.
